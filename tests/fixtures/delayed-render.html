@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>delayed render</title></head>
+<body>
+  <button id="early">Early button</button>
+  <div id="slot"></div>
+  <script>
+    setTimeout(() => {
+      const b = document.createElement('button');
+      b.id = 'late';
+      b.textContent = 'Late appearing button';
+      document.getElementById('slot').appendChild(b);
+    }, 800);
+  </script>
+</body></html>

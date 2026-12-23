@@ -114,6 +114,10 @@
         if (tag === 'IFRAME') {
           let doc = null, xorigin = false;
           try { doc = el.contentDocument; } catch (e) { xorigin = true; }
+          // WKWebView returns null (not a throw) for cross-origin access
+          // (Q/spike verdict): a src-bearing frame with no readable
+          // document is unseen, never silently skipped.
+          if (!xorigin && !doc && el.src && !el.src.startsWith('about:') && !el.src.startsWith('data:')) xorigin = true;
           if (xorigin) {
             unseen.push({ kind: 'cross_origin_iframe', src: el.src || '', rect: rectOf(el) });
           } else if (doc && doc.documentElement) {

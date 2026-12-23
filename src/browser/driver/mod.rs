@@ -330,7 +330,10 @@ mod tests {
     #[test]
     fn malformed_shapes_are_typed_errors_not_panics() {
         assert!(matches!(decode_envelope(""), Err(DriverError::Js(_))));
-        assert!(matches!(decode_envelope("not json"), Err(DriverError::Js(_))));
+        assert!(matches!(
+            decode_envelope("not json"),
+            Err(DriverError::Js(_))
+        ));
         assert!(matches!(decode_envelope("null"), Err(DriverError::Js(_))));
         assert!(matches!(decode_envelope("{}"), Err(DriverError::Js(_))));
         assert!(matches!(
@@ -360,6 +363,17 @@ mod tests {
         assert!(matches!(snap.unseen[0], Unseen::ClosedShadowRoot { .. }));
         assert!(matches!(snap.unseen[1], Unseen::Canvas { .. }));
         assert!(matches!(snap.unseen[2], Unseen::CrossOriginIframe { .. }));
+    }
+
+    #[test]
+    fn off_viewport_order_preserved_as_delivered() {
+        // Decoder never reorders: the prelude already sorts viewport-first.
+        let body = envelope(
+            r#"{"nodes":[{"ref_id":"e1","role":"button","name":"Visible","value":null,"disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false},{"ref_id":"e2","role":"button","name":"Below fold","value":null,"disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false}],"truncated":null,"unseen":[]}"#,
+        );
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.nodes[0].name, "Visible");
+        assert_eq!(snap.nodes[1].name, "Below fold");
     }
 
     #[test]

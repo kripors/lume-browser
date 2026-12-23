@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>xorigin parent</title></head>
+<body>
+  <button id="parent-btn">Parent button</button>
+  <!-- Port B is substituted by the harness fixture server (see harness.rs). -->
+  <iframe id="xorigin" src="http://127.0.0.1:__LUME_PORT_B__/xorigin-embed.html" width="300" height="120"></iframe>
+  <iframe id="srcdoc" srcdoc="<button>Srcdoc control button</button>" width="300" height="80"></iframe>
+</body></html>

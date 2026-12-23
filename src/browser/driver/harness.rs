@@ -105,12 +105,7 @@ fn serve_fixtures() {
     }
 }
 
-fn serve_one(
-    s: &mut std::net::TcpStream,
-    dir: &std::path::Path,
-    port_a: u16,
-    port_b: u16,
-) {
+fn serve_one(s: &mut std::net::TcpStream, dir: &std::path::Path, port_a: u16, port_b: u16) {
     use std::io::Read;
     let mut buf = [0u8; 4096];
     let n = s.read(&mut buf).unwrap_or(0);
