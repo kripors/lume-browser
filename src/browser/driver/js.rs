@@ -14,10 +14,11 @@ use tao::window::Window;
 
 use super::super::tabs::TabId;
 use super::{
-    ClickOutcome, DriverError, FillOutcome, NAV_TIMEOUT_DEFAULT, NavOutcome, PageDriver,
-    RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT, RefId, ScrollOutcome, ScrollTarget, Snapshot,
-    WAIT_POLL_INTERVAL, WaitCondition, clamp_wait_timeout, decode_envelope, decode_snapshot,
-    navigation_url_allowed, strip_fragment,
+    ClickOutcome, DriverError, ExtractLimits, Extracted, FillOutcome, NAV_TIMEOUT_DEFAULT,
+    NavOutcome, PageDriver, RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT, RefId, ScrollOutcome,
+    ScrollTarget, Snapshot, WAIT_POLL_INTERVAL, WaitCondition, clamp_extract_limit,
+    clamp_wait_timeout, decode_envelope, decode_extract, decode_snapshot, navigation_url_allowed,
+    strip_fragment,
 };
 
 /// Document-start prelude (init script + attachShadow recorder).
@@ -352,12 +353,7 @@ impl JsPageDriver {
     /// Poll host nav state (caller thread) until this navigation's
     /// Finished is observed, it fails, or NAV_TIMEOUT_DEFAULT elapses.
     /// Never hangs, never claims completion not observed (TOOL-04).
-    fn wait_nav(
-        &self,
-        tab: TabId,
-        before_finished_seq: u64,
-        requested_url: &str,
-    ) -> NavOutcome {
+    fn wait_nav(&self, tab: TabId, before_finished_seq: u64, requested_url: &str) -> NavOutcome {
         let deadline = Instant::now() + NAV_TIMEOUT_DEFAULT;
         loop {
             let snap = self.shared.nav_snapshot(tab);
@@ -604,12 +600,7 @@ impl PageDriver for JsPageDriver {
         Ok(self.wait_nav(tab, before.finished_seq, &requested))
     }
 
-    fn wait(
-        &self,
-        tab: TabId,
-        cond: WaitCondition,
-        timeout: Duration,
-    ) -> Result<(), DriverError> {
+    fn wait(&self, tab: TabId, cond: WaitCondition, timeout: Duration) -> Result<(), DriverError> {
         // Unknown / previous-generation ref: StaleRef immediately, no polling.
         if let WaitCondition::RefPresent(r) = &cond {
             self.check_ref(tab, r)?;
@@ -628,7 +619,9 @@ impl PageDriver for JsPageDriver {
         let script = self.verb_script(format!("probe({cond_json})"));
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let probe_timeout = remaining.max(Duration::from_millis(100)).min(DRIVER_TIMEOUT);
+            let probe_timeout = remaining
+                .max(Duration::from_millis(100))
+                .min(DRIVER_TIMEOUT);
             match self.dispatch_with_timeout(tab, script.clone(), probe_timeout) {
                 Ok(body) => match decode_envelope(&body) {
                     Ok(v) => {
@@ -660,5 +653,11 @@ impl PageDriver for JsPageDriver {
             }
             std::thread::sleep(WAIT_POLL_INTERVAL.min(remaining));
         }
+    }
+
+    fn extract(&self, tab: TabId, limits: ExtractLimits) -> Result<Extracted, DriverError> {
+        let limit = clamp_extract_limit(limits.max_chars);
+        let body = self.dispatch(tab, self.verb_script(format!("extract({limit})")))?;
+        decode_extract(&body, limit)
     }
 }

@@ -644,7 +644,11 @@ impl Shared {
             }
         }
         let cur = self.tab_url(id);
-        self.0.lock().unwrap().driver_shared.note_nav_started(id, &cur);
+        self.0
+            .lock()
+            .unwrap()
+            .driver_shared
+            .note_nav_started(id, &cur);
         self.with_page(id, |view| {
             let _ = view.reload();
         });

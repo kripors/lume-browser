@@ -89,6 +89,51 @@ pub fn wait_text_matches(collapsed_haystack: &str, needle: &str) -> bool {
     !needle.is_empty() && collapsed_haystack.contains(needle)
 }
 
+/// Extract char budgets (TOOL-07): counted in Unicode scalar values
+/// (Rust `chars`), enforced host-side after decode.
+pub const EXTRACT_DEFAULT_CHARS: usize = 10_000;
+pub const EXTRACT_MAX_CHARS: usize = 50_000;
+/// Meta keys extract may report (allowlist, TOOL-07).
+pub const EXTRACT_META_KEYS: [&str; 4] = ["og:title", "og:description", "description", "canonical"];
+
+/// Clamp an extract limit: 0 => default, above max => max.
+pub fn clamp_extract_limit(max_chars: usize) -> usize {
+    if max_chars == 0 {
+        EXTRACT_DEFAULT_CHARS
+    } else {
+        max_chars.min(EXTRACT_MAX_CHARS)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractLimits {
+    pub max_chars: usize,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self { max_chars: 0 }
+    }
+}
+
+/// Structured data from extract (TOOL-07): ld+json blocks parsed as inert
+/// JSON values, plus allowlisted meta tags. Never executed/interpreted.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StructuredData {
+    pub json_ld: Vec<serde_json::Value>,
+    pub meta: std::collections::BTreeMap<String, String>,
+}
+
+/// Bounded cleaned page text (TOOL-07). Input field values (password or
+/// otherwise) never appear here — text content only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Extracted {
+    pub text: String,
+    pub structured: StructuredData,
+    pub truncated: bool,
+    pub omitted_chars: usize,
+}
+
 /// Outcome of a host-side navigation (TOOL-04). `completed` reflects an
 /// observed wry page-load Finished (or an already-finished document for
 /// same-document/bounds transitions), never a guess.
@@ -265,6 +310,82 @@ pub trait PageDriver: Send + Sync {
         cond: WaitCondition,
         timeout: std::time::Duration,
     ) -> Result<(), DriverError>;
+    fn extract(&self, tab: TabId, limits: ExtractLimits) -> Result<Extracted, DriverError>;
+}
+
+/// Strip control chars except newline/tab (TOOL-07 host re-enforcement).
+pub fn strip_control_chars(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
+}
+
+/// Decode an extract envelope defensively (TOOL-07): the char cap is
+/// re-enforced by Unicode scalar count even if page JS lied, control
+/// chars other than \n/\t are stripped, meta keys are allowlist-filtered,
+/// and structured entries beyond the size budget are dropped.
+pub fn decode_extract(body: &str, limit: usize) -> Result<Extracted, DriverError> {
+    let limit = clamp_extract_limit(limit);
+    let value = decode_envelope(body)?;
+    let raw_text = value
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let declared_omitted = value
+        .get("omitted_chars")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let cleaned = strip_control_chars(&raw_text);
+    let count = cleaned.chars().count();
+    let excess = count.saturating_sub(limit);
+    let text: String = cleaned.chars().take(limit).collect();
+    let omitted_chars = declared_omitted + excess;
+    let truncated = omitted_chars > 0
+        || value
+            .get("truncated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+    // Rebuild structured data from untrusted JSON: size budget in chars
+    // of serialized form, allowlisted meta keys only.
+    let mut structured = StructuredData::default();
+    let mut budget_used: usize = 0;
+    if let Some(arr) = value
+        .get("structured")
+        .and_then(|s| s.get("json_ld"))
+        .and_then(|v| v.as_array())
+    {
+        for entry in arr {
+            let size = serde_json::to_string(entry)
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            if budget_used + size > limit && !structured.json_ld.is_empty() {
+                break;
+            }
+            budget_used += size;
+            structured.json_ld.push(entry.clone());
+        }
+    }
+    if let Some(obj) = value
+        .get("structured")
+        .and_then(|s| s.get("meta"))
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in obj {
+            if EXTRACT_META_KEYS.contains(&k.as_str())
+                && let Some(s) = v.as_str()
+            {
+                structured.meta.insert(k.clone(), strip_control_chars(s));
+            }
+        }
+    }
+    Ok(Extracted {
+        text,
+        structured,
+        truncated,
+        omitted_chars,
+    })
 }
 
 /// TOOL-04 host scheme policy (mirrors the Phase 1 navigation handler in
@@ -272,7 +393,9 @@ pub trait PageDriver: Send + Sync {
 /// Anything else (notably `javascript:`) is `NavigationFailed` before
 /// any webview call.
 pub fn navigation_url_allowed(url: &str) -> bool {
-    let Ok(u) = url::Url::parse(url) else { return false };
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
     match u.scheme() {
         "http" | "https" => u.host_str().is_some_and(|h| !h.is_empty()),
         "file" | "about" | "data" => true,
@@ -627,10 +750,7 @@ mod tests {
             assert!(!navigation_url_allowed(bad), "{bad}");
         }
         assert_eq!(clamp_nav_timeout(Duration::ZERO), NAV_TIMEOUT_DEFAULT);
-        assert_eq!(
-            clamp_nav_timeout(Duration::from_secs(99)),
-            NAV_TIMEOUT_CAP
-        );
+        assert_eq!(clamp_nav_timeout(Duration::from_secs(99)), NAV_TIMEOUT_CAP);
         assert_eq!(strip_fragment("https://a.b/c#d"), "https://a.b/c");
         assert_eq!(strip_fragment("https://a.b/c"), "https://a.b/c");
         let o = NavOutcome {
@@ -668,10 +788,7 @@ mod tests {
         // Serde round-trip + kind strings + WaitTimeout code.
         for (c, kind) in [
             (WaitCondition::Loaded, "loaded"),
-            (
-                WaitCondition::TextPresent("x".into()),
-                "text_present",
-            ),
+            (WaitCondition::TextPresent("x".into()), "text_present"),
             (WaitCondition::RefPresent(RefId::new(1)), "ref_present"),
         ] {
             assert_eq!(c.kind(), kind);
@@ -681,6 +798,50 @@ mod tests {
         let e = DriverError::WaitTimeout("text_present".into());
         assert_eq!(e.code(), "wait_timeout");
         assert!(e.to_string().contains("text_present"));
+    }
+
+    #[test]
+    fn extract_caps_astral_control_and_empty_truths() {
+        assert_eq!(clamp_extract_limit(0), EXTRACT_DEFAULT_CHARS);
+        assert_eq!(clamp_extract_limit(999_999), EXTRACT_MAX_CHARS);
+        assert_eq!(clamp_extract_limit(10), 10);
+        // Astral chars count 1 and are never split at the cap.
+        let body = envelope(
+            r#"{"text":"ab🦀cd","truncated":false,"omitted_chars":0,"structured":{"json_ld":[],"meta":{}}}"#,
+        );
+        let ex = decode_extract(&body, 3).unwrap();
+        assert_eq!(ex.text, "ab🦀");
+        assert_eq!(ex.text.chars().count(), 3);
+        // Page JS lied about its own cap: host re-enforces.
+        let body = envelope(
+            r#"{"text":"0123456789ABCDEF","truncated":false,"omitted_chars":0,"structured":{"json_ld":[],"meta":{}}}"#,
+        );
+        let ex = decode_extract(&body, 10).unwrap();
+        assert_eq!(ex.text, "0123456789");
+        assert!(ex.truncated);
+        assert_eq!(ex.omitted_chars, 6);
+        // Control chars stripped except newline/tab.
+        assert_eq!(strip_control_chars("a\u{0}b\u{7}c\nd\te\r"), "abc\nd\te");
+        // Empty page: empty text, no truncation, empty structured (never error).
+        let body = envelope(
+            r#"{"text":"","truncated":false,"omitted_chars":0,"structured":{"json_ld":[],"meta":{}}}"#,
+        );
+        let ex = decode_extract(&body, 0).unwrap();
+        assert_eq!(ex.text, "");
+        assert!(!ex.truncated);
+        assert_eq!(ex.omitted_chars, 0);
+        assert!(ex.structured.json_ld.is_empty() && ex.structured.meta.is_empty());
+        // Meta allowlist: robots dropped, og kept; ld+json passes as data.
+        let body = envelope(
+            r#"{"text":"x","truncated":true,"omitted_chars":4,"structured":{"json_ld":[{"headline":"H"}],"meta":{"og:title":"T","robots":"noindex","description":"D"}}}"#,
+        );
+        let ex = decode_extract(&body, 50_000).unwrap();
+        assert_eq!(ex.structured.json_ld.len(), 1);
+        assert_eq!(ex.structured.meta.len(), 2);
+        assert_eq!(ex.structured.meta.get("og:title").unwrap(), "T");
+        assert!(!ex.structured.meta.contains_key("robots"));
+        assert!(ex.truncated);
+        assert_eq!(ex.omitted_chars, 4);
     }
 
     #[test]

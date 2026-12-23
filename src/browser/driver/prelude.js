@@ -375,6 +375,79 @@
     } catch (e) { return fail(String(e && e.message ? e.message : e)); }
   }
 
+  // TOOL-07 extract: bounded cleaned text (block boundaries to newlines,
+  // whitespace runs collapsed, script/style/noscript/svg/input subtrees
+  // and display:none / aria-hidden subtrees skipped — input VALUES can
+  // never appear) plus ld+json/meta structured data. Truncation counts
+  // code points (for...of), never UTF-16 units, so astral chars are 1.
+  function extract(maxChars) {
+    try {
+      const limit = Math.max(0, (maxChars | 0) || 0);
+      const meta = {};
+      const metaSel = [
+        ['og:title', 'meta[property="og:title"]', 'content'],
+        ['og:description', 'meta[property="og:description"]', 'content'],
+        ['description', 'meta[name="description"]', 'content'],
+        ['canonical', 'link[rel="canonical"]', 'href'],
+      ];
+      for (const [key, sel, attr] of metaSel) {
+        const el = document.querySelector(sel);
+        const v = el && el.getAttribute(attr);
+        if (v) meta[key] = v;
+      }
+      const jsonLd = [];
+      let ldChars = 0;
+      const scripts = document.querySelectorAll('script[type="application/ld+json"]');
+      for (const s of scripts) {
+        ldChars += (s.textContent || '').length;
+        if (ldChars > 50000) break;
+        try { jsonLd.push(JSON.parse(s.textContent || '')); } catch (e) { /* failures skipped */ }
+      }
+      const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'INPUT', 'TEXTAREA', 'SELECT']);
+      const BLOCK = new Set(['P', 'DIV', 'LI', 'UL', 'OL', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'NAV', 'TABLE', 'TR', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+      let out = '';
+      function walk(node) {
+        if (node.nodeType === 3) {
+          out += String(node.textContent || '').replace(/[ \t\r\n\f\v]+/g, ' ');
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const tag = node.tagName;
+        if (SKIP.has(tag)) return;
+        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return;
+        if (node.hidden) return;
+        try {
+          const cs = (node.ownerDocument.defaultView || window).getComputedStyle(node);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return;
+        } catch (e) {}
+        if (tag === 'BR') { out += '\n'; return; }
+        const block = BLOCK.has(tag);
+        if (block) out += '\n';
+        for (const child of node.childNodes) walk(child);
+        if (block) out += '\n';
+      }
+      if (document.body) walk(document.body);
+      let full = out.replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{2,}/g, '\n\n');
+      full = full.replace(/^\n+/, '').replace(/\n+$/, '').replace(/^ +/, '').replace(/ +$/, '');
+      let text = '';
+      let omitted = 0;
+      let count = 0;
+      for (const ch of full) {
+        if (count < limit) { text += ch; count++; }
+        else omitted++;
+      }
+      return {
+        ok: true,
+        value: {
+          text,
+          truncated: omitted > 0,
+          omitted_chars: omitted,
+          structured: { json_ld: jsonLd, meta },
+        },
+      };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
+  }
+
   function snapshot() {
     try {
       const visible = [], offViewport = [], unseen = [];
@@ -472,5 +545,5 @@
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
   }
-  window.__lume_page_driver = { snapshot, click, fill, scroll, evidence, probe };
+  window.__lume_page_driver = { snapshot, click, fill, scroll, evidence, probe, extract };
 })();

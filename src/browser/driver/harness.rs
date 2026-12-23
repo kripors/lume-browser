@@ -150,6 +150,16 @@ pub fn run_harness(driver: JsPageDriver) {
                         .to_string()
                 }
             },
+            ("extract", Some(tab)) => {
+                let max_chars = req.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                match driver.extract(
+                    tab,
+                    super::ExtractLimits { max_chars },
+                ) {
+                    Ok(out) => json!({"ok": true, "value": out}).to_string(),
+                    Err(e) => error_line(&e),
+                }
+            }
             ("eval", Some(tab)) => {
                 let script = req.get("script").and_then(|v| v.as_str()).unwrap_or("");
                 match driver.evaluate(tab, script) {

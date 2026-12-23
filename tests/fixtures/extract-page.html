@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>extract fixture</title>
+<meta property="og:title" content="Extract Fixture Title">
+<meta property="og:description" content="Fixture description here">
+<meta name="description" content="Plain description">
+<meta name="robots" content="noindex">
+<link rel="canonical" href="https://example.com/extract-page">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Article","headline":"Fixture Article"}
+</script>
+<style>.secret-style-text { color: red; }</style>
+</head>
+<body>
+  <h1>Main Heading</h1>
+  <p>First paragraph with enough text to truncate from.</p>
+  <p>Second paragraph 🦀 astral crab.</p>
+  <ul><li>List item one</li><li>List item two</li></ul>
+  <p>Line<br>break here</p>
+  <div style="display:none">HIDDEN-DISPLAY-TEXT</div>
+  <div aria-hidden="true">ARIA-HIDDEN-TEXT</div>
+  <label>Password <input type="password" value="hunter2-secret"></label>
+  <label>Name <input type="text" value="visible-input-value"></label>
+  <script>var scriptSecretText = "SCRIPT-TEXT-SHOULD-NOT-APPEAR";</script>
+</body></html>
