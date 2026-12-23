@@ -121,12 +121,12 @@ function renderTabs() {
   let activeEl = null;
   for (const tab of tabs.values()) {
     const el = document.createElement("div");
-    el.className = "tab" + (tab.id === activeId ? " active" : "");
+    el.className = "tab" + (tab.id === activeId ? " active" : "") + (tab.sleeping ? " sleeping" : "");
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", tab.id === activeId ? "true" : "false");
     el.draggable = true;
     el.dataset.tabId = String(tab.id);
-    el.title = tab.title || "";
+    el.title = (tab.title || "") + (tab.sleeping ? " (sleeping)" : "");
     el.appendChild(faviconNode(tab));
     const t = document.createElement("span");
     t.className = "tab-title";

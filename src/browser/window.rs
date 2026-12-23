@@ -18,6 +18,7 @@ use wry::WebViewBuilderExtUnix;
 use super::address::{display_url, is_secure, resolve_input};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
 use super::shortcuts::{ShortcutAction, cheat_sheet_rows};
+use super::sleep::{PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible, sleep_threshold};
 use super::tabs::{TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
 
@@ -86,6 +87,8 @@ struct PageRuntime {
     showing_error: bool,
     load_started: Option<Instant>,
     last_progress: f64,
+    last_probe_at: Option<Instant>,
+    restore_scroll: Option<f64>,
 }
 
 struct State {
@@ -144,6 +147,7 @@ impl Shared {
                     zoom: t.zoom,
                     can_go_back: t.can_go_back,
                     can_go_forward: t.can_go_forward,
+                    sleeping: t.sleeping,
                 })
                 .collect();
             (tabs, state.model.active_id().map(|id| id.0))
@@ -254,23 +258,7 @@ impl Shared {
                     wry::PageLoadEvent::Finished => finished.on_finished(id),
                 })
                 .with_ipc_handler(move |request: Request<String>| {
-                    #[derive(serde::Deserialize)]
-                    struct FaviconMsg {
-                        #[serde(rename = "type")]
-                        kind: String,
-                        url: Option<String>,
-                    }
-                    if let Ok(msg) = serde_json::from_str::<FaviconMsg>(request.body())
-                        && msg.kind == "favicon"
-                    {
-                        ipc.on_favicon_message(id, msg.url);
-                        return;
-                    }
-                    if parse_command(request.body()) == Some(ChromeCommand::Retry)
-                        || request.body().trim() == "retry"
-                    {
-                        ipc.reload_tab(id);
-                    }
+                    ipc.on_page_message(id, request.body());
                 }),
             window,
             page_bounds(size),
@@ -302,6 +290,16 @@ impl Shared {
     }
 
     fn activate_tab(&self, id: TabId) {
+        // Focus loss: capture the outgoing tab's scroll position (D-14).
+        if let Some(prev) = self.active_id().filter(|p| *p != id) {
+            self.with_page(prev, |view| {
+                let _ = view.evaluate_script(SCROLL_JS);
+            });
+        }
+        // Activating a sleeping tab recreates its webview (SHELL-04).
+        if self.0.lock().unwrap().model.get(id).is_some_and(|t| t.sleeping) {
+            self.wake_tab(id);
+        }
         {
             let mut state = self.0.lock().unwrap();
             if !state.model.activate(id) {
@@ -506,6 +504,13 @@ impl Shared {
         if is_active {
             self.emit_active();
         }
+        // Wake/restore: re-apply the saved scroll position once committed.
+        let restore = self.0.lock().unwrap().pages.get_mut(&id).and_then(|p| p.restore_scroll.take());
+        if let Some(y) = restore {
+            self.with_page(id, |view| {
+                let _ = view.evaluate_script(&format!("window.scrollTo(0,{y})"));
+            });
+        }
         self.extract_favicon(id);
     }
 
@@ -529,6 +534,158 @@ impl Shared {
         self.with_page(id, |view| {
             let _ = view.evaluate_script(script);
         });
+    }
+
+    /// Page IPC dispatch: favicon extraction, sleep probe, scroll capture.
+    /// Probe/scroll payloads are hints only — decoded defensively, and a
+    /// failed probe simply never sleeps that tab this sweep.
+    fn on_page_message(&self, id: TabId, body: &str) {
+        #[derive(serde::Deserialize)]
+        struct FaviconMsg {
+            #[serde(rename = "type")]
+            kind: String,
+            url: Option<String>,
+        }
+        if let Ok(msg) = serde_json::from_str::<FaviconMsg>(body)
+            && msg.kind == "favicon"
+        {
+            self.on_favicon_message(id, msg.url);
+            return;
+        }
+        if body.contains("sleep_probe") {
+            self.on_probe_result(id, decode_probe(body));
+            return;
+        }
+        if body.contains("scroll_y")
+            && let Some(y) = decode_scroll(body)
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.scroll_y = y;
+            }
+            return;
+        }
+        if parse_command(body) == Some(ChromeCommand::Retry) || body.trim() == "retry" {
+            self.reload_tab(id);
+        }
+    }
+
+    fn on_probe_result(&self, id: TabId, probe: Option<super::sleep::SleepProbe>) {
+        let now = Instant::now();
+        let eligible = {
+            let state = self.0.lock().unwrap();
+            let Some(tab) = state.model.get(id) else { return };
+            let probe = probe.as_ref();
+            // Probe is advisory only; its scroll value is a hint (already
+            // captured before any drop, order per reversibility gate 2).
+            is_sleep_eligible(tab, state.model.active_id(), probe, now)
+        };
+        if let Some(probe) = probe {
+            let mut state = self.0.lock().unwrap();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.scroll_y = probe.scroll_y;
+            }
+        }
+        if eligible {
+            self.sleep_tab(id);
+        }
+    }
+
+    /// Sleep = drop the WebView (never `set_visible(false)` — that is only
+    /// tab-switch flicker). URL/title/favicon/scroll are already in TabState
+    /// (probe just refreshed scroll) before the drop.
+    fn sleep_tab(&self, id: TabId) {
+        let mut state = self.0.lock().unwrap();
+        if state.model.active_id() == Some(id) {
+            return;
+        }
+        let Some(tab) = state.model.get_mut(id) else { return };
+        if tab.sleeping {
+            return;
+        }
+        tab.mark_sleeping();
+        tab.loading = false;
+        if let Some(page) = state.pages.get_mut(&id) {
+            page.view = None; // dropping the WebView is the sleep
+            page.committed = false;
+            page.load_started = None;
+            page.last_probe_at = None;
+            page.restore_scroll = None;
+        }
+        drop(state);
+        self.emit_tabs();
+    }
+
+    /// Recreate a sleeping tab's webview at its saved URL; scroll is
+    /// restored after the load commits (on_finished).
+    fn wake_tab(&self, id: TabId) {
+        let (window, size, url, scroll_y) = {
+            let state = self.0.lock().unwrap();
+            let Some(tab) = state.model.get(id) else { return };
+            if !tab.sleeping {
+                return;
+            }
+            (state.window.clone(), state.size, tab.url.clone(), tab.scroll_y)
+        };
+        let Some(window) = window else { return };
+        match self.create_page(&window, size, id) {
+            Ok(view) => {
+                let _ = view.set_visible(false);
+                let mut state = self.0.lock().unwrap();
+                if let Some(t) = state.model.get_mut(id) {
+                    t.mark_awake();
+                }
+                let page = state.pages.entry(id).or_default();
+                page.view = Some(view);
+                if scroll_y > 0.0 && !url.is_empty() {
+                    page.restore_scroll = Some(scroll_y);
+                }
+            }
+            Err(e) => tracing::error!("failed to recreate sleeping tab webview: {e}"),
+        }
+        if !url.is_empty() {
+            self.navigate_to(id, url);
+        }
+        self.sync_visibility();
+        self.emit_tabs();
+    }
+
+    /// Periodic sweep (main thread, from poll): probe tabs inactive past
+    /// the threshold. Media/dirty tabs are re-probed at most every 5s;
+    /// clean eligible tabs sleep on the probe reply.
+    fn sweep_sleep_eligible(&self) {
+        let now = Instant::now();
+        let threshold = sleep_threshold();
+        let candidates: Vec<TabId> = {
+            let state = self.0.lock().unwrap();
+            let active = state.model.active_id();
+            state
+                .model
+                .tabs()
+                .iter()
+                .filter(|t| {
+                    !t.sleeping
+                        && t.live
+                        && Some(t.id) != active
+                        && now.duration_since(t.last_active_at) >= threshold
+                })
+                .filter(|t| {
+                    state.pages.get(&t.id).is_some_and(|p| {
+                        p.view.is_some()
+                            && p.last_probe_at.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5))
+                    })
+                })
+                .map(|t| t.id)
+                .collect()
+        };
+        for id in candidates {
+            if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+                page.last_probe_at = Some(now);
+            }
+            self.with_page(id, |view| {
+                let _ = view.evaluate_script(PROBE_JS);
+            });
+        }
     }
 
     fn on_favicon_message(&self, id: TabId, url: Option<String>) {
@@ -747,6 +904,7 @@ impl Shared {
     /// Per-tick hook: commit-timeout failure detection + active-tab progress.
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
+        self.sweep_sleep_eligible();
         let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
         for id in tab_ids {
             let (deadline_hit, committed) = {

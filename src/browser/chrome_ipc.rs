@@ -39,6 +39,7 @@ pub struct TabInfo {
     pub zoom: f64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    pub sleeping: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

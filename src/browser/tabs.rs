@@ -2,6 +2,8 @@
 //! TabId allocation is monotonic and order is explicit: Plan 03 session
 //! rows persist both, so ids must never be reused within a run.
 
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 
 use super::zoom::ACTUAL_SIZE;
@@ -26,6 +28,14 @@ pub struct TabState {
     pub zoom: f64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// Sleep state (SHELL-04): a sleeping tab has no live webview.
+    pub sleeping: bool,
+    /// True while a page webview exists for this tab (invariant: `live == !sleeping`).
+    pub live: bool,
+    /// When the tab last stopped being the active one (sleep clock).
+    pub last_active_at: Instant,
+    pub scroll_y: f64,
+    pub favicon_bytes: Vec<u8>,
 }
 
 impl TabState {
@@ -40,7 +50,22 @@ impl TabState {
             zoom: ACTUAL_SIZE,
             can_go_back: false,
             can_go_forward: false,
+            sleeping: false,
+            live: true,
+            last_active_at: Instant::now(),
+            scroll_y: 0.0,
+            favicon_bytes: Vec::new(),
         }
+    }
+
+    pub fn mark_sleeping(&mut self) {
+        self.sleeping = true;
+        self.live = false;
+    }
+
+    pub fn mark_awake(&mut self) {
+        self.sleeping = false;
+        self.live = true;
     }
 }
 
@@ -131,11 +156,29 @@ impl TabModel {
 
     pub fn activate(&mut self, id: TabId) -> bool {
         if self.index_of(id).is_some() {
+            let now = Instant::now();
+            // Sleep clock (D-05): starts when a tab stops being active.
+            if let Some(prev) = self.active.filter(|p| *p != id)
+                && let Some(tab) = self.get_mut(prev)
+            {
+                tab.last_active_at = now;
+            }
+            if let Some(tab) = self.get_mut(id) {
+                tab.last_active_at = now;
+            }
             self.active = Some(id);
             true
         } else {
             false
         }
+    }
+
+    /// Session restore (SHELL-05): replace contents wholesale, keeping ids
+    /// monotonic (next allocation is past the largest restored id).
+    pub fn restore(&mut self, tabs: Vec<TabState>, active: Option<TabId>) {
+        self.next_id = tabs.iter().map(|t| t.id.0).max().map_or(1, |m| m + 1);
+        self.tabs = tabs;
+        self.active = active.filter(|id| self.index_of(*id).is_some());
     }
 
     pub fn move_tab(&mut self, id: TabId, new_index: usize) -> bool {
