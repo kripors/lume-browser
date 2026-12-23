@@ -687,8 +687,11 @@
         for (const child of el.children) visit(child, view);
       }
       visit(document.documentElement, window);
-      // Closed shadow roots: recorder first (Q2), heuristic fallback for
-      // hyphenated hosts with an unreadable shadowRoot and a real rect.
+      // Closed shadow roots: recorder only (Q2, proven). The former
+      // hyphenated-tag heuristic flagged every custom element without a
+      // shadow root (false positives on github.com/angular.dev) and is
+      // removed. Known blind spot: closed DECLARATIVE shadow roots
+      // created by the HTML parser are not detected.
       // Only connected hosts are reported; dead/removed entries are pruned.
       for (let i = shadowHosts.length - 1; i >= 0; i--) {
         const el = shadowHosts[i].ref && shadowHosts[i].ref.deref();
@@ -697,17 +700,6 @@
           recordedClosed.add(el);
           unseen.push({ kind: 'closed_shadow_root', host: hostDesc(el) });
         }
-      }
-      const els = document.querySelectorAll('*');
-      for (const el of els) {
-        if (recordedClosed.has(el)) continue;
-        const tag = el.tagName || '';
-        if (!tag.includes('-')) continue;
-        let sr = null;
-        try { sr = el.shadowRoot; } catch (e) {}
-        if (sr) continue;
-        const r = rectOf(el);
-        if (r.width > 0 && r.height > 0) unseen.push({ kind: 'closed_shadow_root', host: hostDesc(el) });
       }
       const ordered = visible.concat(offViewport);
       const kept = ordered.slice(0, CAP);
