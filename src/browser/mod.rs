@@ -1,3 +1,6 @@
 pub mod address;
 pub mod chrome_ipc;
+pub mod shortcuts;
+pub mod tabs;
 pub mod window;
+pub mod zoom;
