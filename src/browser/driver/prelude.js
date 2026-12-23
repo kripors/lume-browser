@@ -435,6 +435,72 @@
   // visible innerText (no folding, no normalization); empty needle
   // never matches. RefPresent reports presence + whether the ref is
   // known to the current page-side map at all.
+  // Shared visible-text walker for probe/extract (TOOL-05/07): traverses
+  // open shadow roots and same-origin iframes like snapshot does, resolves
+  // <slot> assigned nodes exactly once (seen-set; light children already
+  // walked via a slot are skipped), and skips script/style/noscript/svg/
+  // form-control subtrees plus hidden/aria-hidden subtrees. tagName is
+  // upper-cased first: in HTML documents SVG elements report lowercase.
+  const TEXT_SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'INPUT', 'TEXTAREA', 'SELECT']);
+  const TEXT_BLOCK = new Set(['P', 'DIV', 'LI', 'UL', 'OL', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'NAV', 'TABLE', 'TR', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+  function walkText(node, emitText, emitBreak, seen, budget) {
+    if (!node || (budget && budget.n-- <= 0)) return;
+    if (node.nodeType === 3) {
+      if (seen.has(node)) return;
+      seen.add(node);
+      emitText(String(node.textContent || ''));
+      return;
+    }
+    if (node.nodeType === 9 || node.nodeType === 11) {
+      for (const child of node.childNodes) walkText(child, emitText, emitBreak, seen, budget);
+      return;
+    }
+    if (node.nodeType !== 1 || seen.has(node)) return;
+    seen.add(node);
+    const tag = String(node.tagName || '').toUpperCase();
+    if (TEXT_SKIP.has(tag)) return;
+    if (tag === 'IFRAME') {
+      let d = null;
+      try { d = node.contentDocument; } catch (e) {}
+      if (d && d.body) {
+        emitBreak();
+        walkText(d.body, emitText, emitBreak, seen, budget);
+        emitBreak();
+      }
+      return;
+    }
+    if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return;
+    if (node.hidden) return;
+    try {
+      const cs = (node.ownerDocument.defaultView || window).getComputedStyle(node);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return;
+    } catch (e) {}
+    if (tag === 'SLOT') {
+      let assigned = [];
+      try { assigned = node.assignedNodes ? node.assignedNodes({ flatten: true }) : []; } catch (e) {}
+      const kids = assigned && assigned.length ? assigned : node.childNodes;
+      for (const child of kids) walkText(child, emitText, emitBreak, seen, budget);
+      return;
+    }
+    if (tag === 'BR') { emitBreak(); return; }
+    const block = TEXT_BLOCK.has(tag);
+    if (block) emitBreak();
+    let sr = null;
+    try { sr = node.shadowRoot; } catch (e) {}
+    if (sr) {
+      for (const child of sr.childNodes) walkText(child, emitText, emitBreak, seen, budget);
+    }
+    for (const child of node.childNodes) walkText(child, emitText, emitBreak, seen, budget);
+    if (block) emitBreak();
+  }
+  function visibleTextCollapsed() {
+    const parts = [];
+    if (document.body) {
+      walkText(document.body, (t) => parts.push(t), () => parts.push(' '), new Set(), { n: 200000 });
+    }
+    return parts.join(' ').replace(/[ \t\n\r\f\v]+/g, ' ');
+  }
+
   function probe(cond) {
     try {
       const kind = cond && cond.kind;
@@ -447,7 +513,7 @@
       if (kind === 'text_present') {
         const needle = String(cond.value == null ? '' : cond.value);
         if (!needle) return { ok: true, value: { present: false, known: true } };
-        const hay = ((document.body && document.body.innerText) || '').replace(/[ \t\n\r\f\v]+/g, ' ');
+        const hay = visibleTextCollapsed();
         return { ok: true, value: { present: hay.includes(needle), known: true } };
       }
       if (kind === 'loaded') {
@@ -485,30 +551,16 @@
         if (ldChars > 50000) break;
         try { jsonLd.push(JSON.parse(s.textContent || '')); } catch (e) { /* failures skipped */ }
       }
-      const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'INPUT', 'TEXTAREA', 'SELECT']);
-      const BLOCK = new Set(['P', 'DIV', 'LI', 'UL', 'OL', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'NAV', 'TABLE', 'TR', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
       let out = '';
-      function walk(node) {
-        if (node.nodeType === 3) {
-          out += String(node.textContent || '').replace(/[ \t\r\n\f\v]+/g, ' ');
-          return;
-        }
-        if (node.nodeType !== 1) return;
-        const tag = node.tagName;
-        if (SKIP.has(tag)) return;
-        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return;
-        if (node.hidden) return;
-        try {
-          const cs = (node.ownerDocument.defaultView || window).getComputedStyle(node);
-          if (cs.display === 'none' || cs.visibility === 'hidden') return;
-        } catch (e) {}
-        if (tag === 'BR') { out += '\n'; return; }
-        const block = BLOCK.has(tag);
-        if (block) out += '\n';
-        for (const child of node.childNodes) walk(child);
-        if (block) out += '\n';
+      if (document.body) {
+        walkText(
+          document.body,
+          (t) => { out += t.replace(/[ \t\r\n\f\v]+/g, ' '); },
+          () => { out += '\n'; },
+          new Set(),
+          { n: 200000 }
+        );
       }
-      if (document.body) walk(document.body);
       let full = out.replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{2,}/g, '\n\n');
       full = full.replace(/^\n+/, '').replace(/\n+$/, '').replace(/^ +/, '').replace(/ +$/, '');
       let text = '';
