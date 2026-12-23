@@ -1,6 +1,11 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>scroll container</title>
-<style>#scroller { height: 120px; overflow-y: auto; border: 1px solid #333; }</style>
+<style>
+  #scroller { height: 120px; width: 180px; overflow-y: auto; border: 1px solid #333; }
+  /* Block buttons stack vertically so the container overflows at any
+     window width (inline buttons sat side-by-side and never overflowed). */
+  #scroller button { display: block; margin-bottom: 8px; }
+</style>
 </head>
 <body>
   <button id="top-btn">Above scroller</button>

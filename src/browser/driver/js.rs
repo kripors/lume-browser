@@ -14,8 +14,8 @@ use tao::window::Window;
 
 use super::super::tabs::TabId;
 use super::{
-    ClickOutcome, DriverError, FillOutcome, PageDriver, RETRY_TRUSTED_HINT, RefId, ScrollOutcome,
-    ScrollTarget, Snapshot, decode_envelope, decode_snapshot,
+    ClickOutcome, DriverError, FillOutcome, PageDriver, RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT,
+    RefId, ScrollOutcome, ScrollTarget, Snapshot, decode_envelope, decode_snapshot,
 };
 
 /// Document-start prelude (init script + attachShadow recorder).
@@ -148,13 +148,22 @@ impl JsPageDriver {
     /// which wakes sleeping tabs (ensure-live) before evaluating — never
     /// against a destroyed webview (Pitfall 7).
     fn dispatch(&self, tab: TabId, script: String) -> Result<String, DriverError> {
+        self.dispatch_with_timeout(tab, script, DRIVER_TIMEOUT)
+    }
+
+    fn dispatch_with_timeout(
+        &self,
+        tab: TabId,
+        script: String,
+        timeout: Duration,
+    ) -> Result<String, DriverError> {
         self.shared.inc(tab);
         let _guard = InFlightGuard {
             shared: self.shared.clone(),
             tab,
         };
         let (reply, rx) = mpsc::channel();
-        let deadline = Instant::now() + DRIVER_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         self.tx
             .send(DriverCommand {
                 tab,
@@ -165,8 +174,44 @@ impl JsPageDriver {
             .map_err(|_| DriverError::TabNotFound)?;
         // Wake the tao loop so poll() drains the queue on the main thread.
         self.window.request_redraw();
-        rx.recv_timeout(DRIVER_TIMEOUT)
-            .map_err(|_| DriverError::Timeout)?
+        rx.recv_timeout(timeout).map_err(|_| DriverError::Timeout)?
+    }
+
+    /// Top-frame href via a raw (non-envelope) evaluation, for the D-06
+    /// navigation-as-evidence check. None when unavailable.
+    fn top_href(&self, tab: TabId, timeout: Duration) -> Option<String> {
+        let body = self
+            .dispatch_with_timeout(tab, "location.href".to_string(), timeout)
+            .ok()?;
+        serde_json::from_str::<String>(body.trim()).ok()
+    }
+
+    /// D-06 evidence window: wait RETRY_HINT_WINDOW on the CALLER thread
+    /// (never the tao main thread), then read the page-side observer.
+    /// Navigation within the window is evidence: the new document has no
+    /// armed state (evidence() reports true), an href change confirms it,
+    /// and an evidence dispatch that cannot complete because the tab is
+    /// mid-load is treated as evidence only when the href moved.
+    fn wait_for_evidence(&self, tab: TabId, href_before: Option<String>) -> bool {
+        std::thread::sleep(RETRY_HINT_WINDOW);
+        let script = self.verb_script("evidence()".to_string());
+        match self.dispatch_with_timeout(tab, script, Duration::from_secs(3)) {
+            Ok(body) => match decode_envelope(&body) {
+                Ok(v) => v.get("evidence").and_then(|x| x.as_bool()).unwrap_or(false),
+                Err(_) => self.href_moved(tab, href_before),
+            },
+            Err(_) => self.href_moved(tab, href_before),
+        }
+    }
+
+    fn href_moved(&self, tab: TabId, href_before: Option<String>) -> bool {
+        match (href_before, self.top_href(tab, Duration::from_secs(2))) {
+            (Some(a), Some(b)) => a != b,
+            // Href unreadable on both sides (still loading): the verb
+            // dispatched events and the document is in flux — count it.
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     fn verb_script(&self, call: String) -> String {
@@ -286,9 +331,19 @@ impl PageDriver for JsPageDriver {
             return Err(DriverError::TrustedInputUnavailable);
         }
         self.check_ref(tab, r)?;
+        // Hold the D-14 sleep exemption across the evidence window too.
+        let _guard = InFlightGuard {
+            shared: self.shared.clone(),
+            tab,
+        };
+        let href_before = self.top_href(tab, Duration::from_secs(3));
         let call = format!("click({})", serde_json::to_string(&r.0).unwrap());
         let body = self.dispatch(tab, self.verb_script(call))?;
-        self.decode_verb(&body)
+        let mut outcome: ClickOutcome = self.decode_verb(&body)?;
+        if !self.wait_for_evidence(tab, href_before) && outcome.hint.is_none() {
+            outcome.hint = Some(RETRY_TRUSTED_HINT.into());
+        }
+        Ok(outcome)
     }
 
     fn fill(
@@ -302,6 +357,11 @@ impl PageDriver for JsPageDriver {
             return Err(DriverError::TrustedInputUnavailable);
         }
         self.check_ref(tab, r)?;
+        let _guard = InFlightGuard {
+            shared: self.shared.clone(),
+            tab,
+        };
+        let href_before = self.top_href(tab, Duration::from_secs(3));
         let call = format!(
             "fill({}, {})",
             serde_json::to_string(&r.0).unwrap(),
@@ -313,8 +373,19 @@ impl PageDriver for JsPageDriver {
             .get("readback")
             .and_then(|x| x.as_str())
             .ok_or(DriverError::Js("fill: missing readback".into()))?;
-        let evidence = v.get("evidence").and_then(|x| x.as_bool()).unwrap_or(false);
-        check_fill_readback(value, readback, evidence)
+        // Synchronous read-back decides acceptance; the D-06 hint is
+        // decided by the post-dispatch evidence window, not by our own
+        // focus()/value-set.
+        check_fill_readback(value, readback, true)?;
+        let evidence = self.wait_for_evidence(tab, href_before);
+        Ok(FillOutcome {
+            accepted: true,
+            hint: if evidence {
+                None
+            } else {
+                Some(RETRY_TRUSTED_HINT.into())
+            },
+        })
     }
 
     fn scroll(&self, tab: TabId, target: ScrollTarget) -> Result<ScrollOutcome, DriverError> {

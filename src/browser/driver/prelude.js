@@ -70,7 +70,13 @@
   function roleFor(el) {
     const explicit = el.getAttribute && clean(el.getAttribute('role'));
     if (explicit) return explicit.split(' ')[0];
-    if (el.isContentEditable) return 'textbox';
+    // Only the editing host is a textbox; isContentEditable is inherited
+    // by every descendant, which keeps its normal role (or none).
+    if (el.isContentEditable) {
+      const host = el.closest ? el.closest('[contenteditable]:not([contenteditable="false"])') : null;
+      if (host === el) return 'textbox';
+      if (!host && el.ownerDocument && el.ownerDocument.designMode === 'on' && el.ownerDocument.body === el) return 'textbox';
+    }
     const tag = el.tagName;
     if (tag === 'A') return el.hasAttribute('href') ? 'link' : null;
     if (tag === 'BUTTON') return 'button';
@@ -113,16 +119,86 @@
   }
   function highlight(el) {
     // D-13: own shadow root, pointer-events none, ~600 ms, no ref label.
+    // Built with createElement + CSSOM only: no <style> element, no
+    // innerHTML, no cssText attribute value a strict style-src CSP or
+    // Trusted Types policy could block.
     try {
       const doc = el.ownerDocument;
       const r = el.getBoundingClientRect();
       const host = doc.createElement('div');
-      host.style.cssText = 'position:fixed;left:' + r.x + 'px;top:' + r.y + 'px;width:' + r.width + 'px;height:' + r.height + 'px;pointer-events:none;z-index:2147483647;margin:0;padding:0';
+      host.setAttribute('data-lume-highlight', '');
+      const hs = host.style;
+      hs.position = 'fixed';
+      hs.left = r.x + 'px'; hs.top = r.y + 'px';
+      hs.width = r.width + 'px'; hs.height = r.height + 'px';
+      hs.pointerEvents = 'none';
+      hs.zIndex = '2147483647';
+      hs.margin = '0'; hs.padding = '0';
       const sr = host.attachShadow({ mode: 'open' });
-      sr.innerHTML = '<style>:host{display:block;width:100%;height:100%}div{width:100%;height:100%;box-sizing:border-box;outline:2px solid #4da3ff;outline-offset:2px}</style><div></div>';
+      const box = doc.createElement('div');
+      const bs = box.style;
+      bs.width = '100%'; bs.height = '100%'; bs.boxSizing = 'border-box';
+      bs.outline = '2px solid #4da3ff'; bs.outlineOffset = '2px';
+      sr.appendChild(box);
       (doc.body || doc.documentElement).appendChild(host);
       setTimeout(() => { try { host.remove(); } catch (e) {} }, 600);
     } catch (e) {}
+  }
+  // D-06 acceptance evidence: a MutationObserver plus focus/value
+  // baselines captured after the driver's own highlight/focus/value-set,
+  // so our own actions never count. Read once by evidence() below.
+  function armEvidence(el, trackValue) {
+    try {
+      const doc = el.ownerDocument;
+      const view = doc.defaultView || window;
+      const root = el.getRootNode ? el.getRootNode() : doc;
+      const active = (root && root.activeElement) || doc.activeElement;
+      let baseline = null;
+      if (trackValue) {
+        try { baseline = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') ? String(el.value != null ? el.value : '') : (el.textContent || ''); } catch (e) {}
+      }
+      const st = { flag: false, doc, root, el, baselineFocus: active, baseline, trackValue: !!trackValue, obs: null };
+      const inHighlight = (n) => {
+        try { return !!(n && n.nodeType === 1 && n.closest && n.closest('[data-lume-highlight]')); } catch (e) { return false; }
+      };
+      const obs = new view.MutationObserver((muts) => {
+        for (const m of muts) {
+          if (inHighlight(m.target)) continue;
+          let own = false;
+          const nodes = (m.addedNodes && [...m.addedNodes]) || [];
+          const removed = (m.removedNodes && [...m.removedNodes]) || [];
+          for (const n of nodes.concat(removed)) if (inHighlight(n) || (n.nodeType === 1 && n.hasAttribute && n.hasAttribute('data-lume-highlight'))) { own = true; break; }
+          if (!own) { st.flag = true; return; }
+        }
+      });
+      obs.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+      st.obs = obs;
+      if (window.__lume_evidence && window.__lume_evidence.obs) { try { window.__lume_evidence.obs.disconnect(); } catch (e) {} }
+      window.__lume_evidence = st;
+    } catch (e) {}
+  }
+  function evidence() {
+    try {
+      const st = window.__lume_evidence;
+      // No armed state in this document: it navigated/reloaded since the
+      // verb, which is itself acceptance evidence.
+      if (!st) return { ok: true, value: { evidence: true } };
+      window.__lume_evidence = null;
+      try { if (st.obs) st.obs.disconnect(); } catch (e) {}
+      let ev = !!st.flag;
+      try {
+        const active = (st.root && st.root.activeElement) || st.doc.activeElement;
+        if (active !== st.baselineFocus) ev = true;
+      } catch (e) {}
+      if (st.trackValue) {
+        try {
+          const el = st.el;
+          const cur = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') ? String(el.value != null ? el.value : '') : (el.textContent || '');
+          if (cur !== st.baseline) ev = true;
+        } catch (e) {}
+      }
+      return { ok: true, value: { evidence: ev } };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
   }
   // Returns an error string, or null when the target is actionable. D-09.
   function prepare(el) {
@@ -131,13 +207,35 @@
     const r = el.getBoundingClientRect();
     if (!el.getClientRects || el.getClientRects().length === 0 || r.width === 0 || r.height === 0) return 'not_actionable:zero-rect';
     const doc = el.ownerDocument;
-    const view = doc.defaultView || window;
-    const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
-    let hit = null;
-    try { hit = doc.elementsFromPoint(cx, cy)[0] || null; } catch (e) {}
-    if (hit && hit !== el && !el.contains(hit)) {
-      const nm = nameFor(hit, roleFor(hit));
-      return 'obscured:' + hostDesc(hit) + (nm ? ' "' + nm + '"' : '');
+    let cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    // D-09 across shadow/iframe boundaries: hit-test first in the
+    // target's own root (document.elementsFromPoint only returns the
+    // shadow host for shadow targets), then ascend host-by-host /
+    // frame-by-frame checking that nothing paints above the portal
+    // element (shadow host or iframe element) at the point.
+    const stackAt = (root, x, y) => {
+      try { return (root && root.elementsFromPoint && root.elementsFromPoint(x, y)) || []; } catch (e) { return []; }
+    };
+    const rootOf = (n) => { try { return (n.getRootNode && n.getRootNode()) || n.ownerDocument; } catch (e) { return n.ownerDocument; } };
+    let root = rootOf(el);
+    const inner = stackAt(root, cx, cy)[0] || null;
+    if (inner && inner !== el && !el.contains(inner)) {
+      const nm = nameFor(inner, roleFor(inner));
+      return 'obscured:' + hostDesc(inner) + (nm ? ' "' + nm + '"' : '');
+    }
+    let curRoot = root;
+    while (curRoot && curRoot.host) {
+      const portal = curRoot.host;
+      if (portal.tagName === 'IFRAME') { const pr = rectOf(portal); cx += pr.x; cy += pr.y; }
+      const outer = rootOf(portal);
+      const stack = stackAt(outer, cx, cy);
+      const idx = stack.indexOf(portal);
+      if (idx > 0) {
+        const cover = stack[0];
+        const nm = nameFor(cover, roleFor(cover));
+        return 'obscured:' + hostDesc(cover) + (nm ? ' "' + nm + '"' : '');
+      }
+      curRoot = outer;
     }
     return null;
   }
@@ -149,6 +247,7 @@
       if (err) return fail(err);
       highlight(el);
       try { if (el.focus) el.focus(); } catch (e) {}
+      armEvidence(el, true);
       const r = el.getBoundingClientRect();
       const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
       const view = el.ownerDocument.defaultView || window;
@@ -177,12 +276,14 @@
       if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
         const want = value === 'true';
         try { el.focus(); } catch (e) {}
+        armEvidence(el, true);
         if (!!el.checked !== want) el.click();
         readback = String(!!el.checked);
       } else if (tag === 'SELECT') {
         try { el.focus(); } catch (e) {}
         el.value = value;
         if ('selectedIndex' in el && el.selectedIndex < 0) { /* no such option: readback mismatch decides */ }
+        armEvidence(el, true);
         el.dispatchEvent(new Event('change', { bubbles: true }));
         el.dispatchEvent(new Event('input', { bubbles: true }));
         readback = el.value != null ? String(el.value) : '';
@@ -193,11 +294,14 @@
         range.selectNodeContents(el);
         sel.removeAllRanges(); sel.addRange(range);
         el.ownerDocument.execCommand('insertText', false, value);
+        // Armed after execCommand: our own insertion must not count.
+        armEvidence(el, true);
         readback = el.textContent || '';
       } else if (tag === 'INPUT' || tag === 'TEXTAREA') {
         try { el.focus(); } catch (e) {}
         const set = nativeSetter(el);
         if (set) set.call(el, value); else el.value = value;
+        armEvidence(el, true);
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         readback = el.value != null ? String(el.value) : '';
@@ -341,5 +445,5 @@
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
   }
-  window.__lume_page_driver = { snapshot, click, fill, scroll };
+  window.__lume_page_driver = { snapshot, click, fill, scroll, evidence };
 })();

@@ -22,10 +22,11 @@ pub const TRUNCATED_HINT: &str = "scroll or scope";
 /// evidence shortly after dispatch. Advisory only — the driver never
 /// escalates to trusted input on its own (Plan 04 wires CGEvent).
 pub const RETRY_TRUSTED_HINT: &str = "retry_trusted";
-/// No-effect heuristic window (RESEARCH Assumption A3): evidence is
-/// sampled synchronously in the prelude; this bounds how long a caller
-/// should consider the outcome unsettled. Tunable on benchmark evidence.
-#[allow(dead_code)] // 02-02 advisory window; sampled synchronously today
+/// No-effect heuristic window (RESEARCH Assumption A3): after a synthetic
+/// click/fill the host waits this long on the caller thread, then reads
+/// the prelude's evidence observer (mutation/focus/value/navigation).
+/// No evidence in the window => advisory `retry_trusted` hint (D-06).
+/// Tunable on benchmark evidence.
 pub const RETRY_HINT_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Scroll destination for `PageDriver::scroll` (TOOL-06).
