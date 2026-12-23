@@ -1,0 +1,3 @@
+mod browser;
+
+fn main() {}
