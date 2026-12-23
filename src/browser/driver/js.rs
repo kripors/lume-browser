@@ -214,6 +214,23 @@ pub fn blocks_sleep(in_flight: bool) -> bool {
     in_flight
 }
 
+/// Late revert check, run after `RETRY_HINT_WINDOW`: a page that
+/// silently restores the pre-fill value (e.g. an `input` listener
+/// clearing the field) must not leave a claimed `accepted:true`.
+/// Only the exact pre-fill value counts as a revert — a page that
+/// reformats to something else (input masks) is not an error here —
+/// and refilling the value the field already held is never a revert.
+pub fn check_late_revert(
+    requested: &str,
+    pre_fill: &str,
+    late: &str,
+) -> Result<(), DriverError> {
+    if late.trim() == pre_fill.trim() && late.trim() != requested.trim() {
+        return Err(DriverError::FillNotAccepted);
+    }
+    Ok(())
+}
+
 /// Host read-back verification for fill (TOOL-03): mismatch is a typed
 /// `fill_not_accepted`, never a claimed success. A match without
 /// acceptance evidence carries the advisory `retry_trusted` hint (D-06);
@@ -386,6 +403,15 @@ impl JsPageDriver {
             Some(set) if !set.contains(r) => Err(DriverError::StaleRef),
             _ => Ok(()),
         }
+    }
+
+    /// Current field value by ref (late-revert check). None when the
+    /// read cannot complete; never an error the caller must surface.
+    fn read_value(&self, tab: TabId, r: &RefId) -> Option<String> {
+        let call = format!("readValue({})", serde_json::to_string(&r.0).unwrap());
+        let body = self.dispatch(tab, self.verb_script(call)).ok()?;
+        let v = decode_envelope(&body).ok()?;
+        v.get("value").and_then(|x| x.as_str()).map(str::to_string)
     }
 
     fn decode_verb<T: serde::de::DeserializeOwned>(&self, body: &str) -> Result<T, DriverError> {
@@ -575,6 +601,27 @@ mod tests {
     }
 
     #[test]
+    fn late_revert_only_exact_pre_fill_value() {
+        // Page clears the field 50 ms after the fill: back to the
+        // pre-fill "" while the requested value differs -> reject.
+        assert!(matches!(
+            check_late_revert("hello", "", ""),
+            Err(DriverError::FillNotAccepted)
+        ));
+        // Reverted to a non-empty pre-fill value -> reject.
+        assert!(matches!(
+            check_late_revert("hello", "old", "old"),
+            Err(DriverError::FillNotAccepted)
+        ));
+        // Value held -> ok.
+        assert!(check_late_revert("hello", "", "hello").is_ok());
+        // Input mask reformatted it to something else -> not a revert.
+        assert!(check_late_revert("1234", "", "12-34").is_ok());
+        // Refilling the value already held is never a revert.
+        assert!(check_late_revert("same", "same", "same").is_ok());
+    }
+
+    #[test]
     fn failed_state_survives_error_page_finished() {
         let shared = DriverShared::default();
         let tab = TabId(7);
@@ -711,6 +758,9 @@ impl PageDriver for JsPageDriver {
             tab,
         };
         let href_before = self.top_href(tab, Duration::from_secs(3));
+        // Pre-fill value for the late-revert check after the evidence
+        // window; unreadable pre-value skips that check, never the fill.
+        let pre_fill = self.read_value(tab, r);
         let call = format!(
             "fill({}, {})",
             serde_json::to_string(&r.0).unwrap(),
@@ -727,6 +777,11 @@ impl PageDriver for JsPageDriver {
         // focus()/value-set.
         check_fill_readback(value, readback, true)?;
         let evidence = self.wait_for_evidence(tab, href_before);
+        // A page that reverted the value inside the evidence window
+        // (back to the pre-fill value) did not accept the fill.
+        if let (Some(pre), Some(late)) = (&pre_fill, self.read_value(tab, r)) {
+            check_late_revert(value, pre, &late)?;
+        }
         Ok(FillOutcome {
             accepted: true,
             hint: if evidence {

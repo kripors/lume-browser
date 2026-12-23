@@ -397,6 +397,13 @@
       return { ok: true, value: { readback, evidence: !!(focused && matches) } };
     } catch (e) { return fail(String(e && e.message ? e.message : e)); }
   }
+  function readValue(ref) {
+    try {
+      const el = resolve(ref);
+      if (!el) return fail('stale_ref');
+      return { ok: true, value: { value: valueOf(el) } };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
+  }
   function scroll(target) {
     try {
       const pagePos = () => ({ scroll_top: window.scrollY || document.documentElement.scrollTop || 0, scroll_left: window.scrollX || document.documentElement.scrollLeft || 0 });
@@ -679,5 +686,5 @@
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
   }
-  window.__lume_page_driver = { snapshot, click, fill, scroll, evidence, probe, extract };
+  window.__lume_page_driver = { snapshot, click, fill, readValue, scroll, evidence, probe, extract };
 })();
