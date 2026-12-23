@@ -314,7 +314,7 @@
       curRoot = outer;
     }
     // Top-level viewport centre after every frame translation above:
-    // the host converts THIS point for trusted CGEvent posting.
+    // the host converts THIS point for trusted NSEvent delivery.
     try { el.__lume_top_point = { x: cx, y: cy }; } catch (e) {}
     return null;
   }
@@ -327,7 +327,34 @@
       highlight(el);
       try { if (el.focus) el.focus(); } catch (e) {}
       const p = el.__lume_top_point || { x: 0, y: 0 };
-      return { ok: true, value: { x: p.x, y: p.y } };
+      return { ok: true, value: { x: p.x, y: p.y, tag: String(el.tagName || '').toLowerCase() } };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
+  }
+  // Trusted-click delivery evidence: record the first mousedown/click
+  // reaching the target (capture, so descendants count), with
+  // isTrusted observable to the harness. Reset per arm.
+  function armTrusted(ref) {
+    try {
+      const el = resolve(ref);
+      if (!el) return fail('stale_ref');
+      window.__lume_trusted_hit = null;
+      if (!el.__lume_trusted_armed) {
+        el.__lume_trusted_armed = true;
+        for (const t of ['mousedown', 'click']) {
+          el.addEventListener(t, (e) => {
+            if (!window.__lume_trusted_hit) {
+              window.__lume_trusted_hit = { type: t, isTrusted: !!e.isTrusted, x: e.clientX, y: e.clientY };
+            }
+          }, true);
+        }
+      }
+      return { ok: true, value: { armed: true } };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
+  }
+  function trustedHit() {
+    try {
+      const h = window.__lume_trusted_hit || null;
+      return { ok: true, value: h ? { hit: true, type: h.type, isTrusted: h.isTrusted, x: h.x, y: h.y } : { hit: false } };
     } catch (e) { return fail(String(e && e.message ? e.message : e)); }
   }
   function focusTrusted(ref) {
@@ -724,5 +751,5 @@
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
   }
-  window.__lume_page_driver = { snapshot, click, fill, readValue, prepareTrusted, focusTrusted, scroll, evidence, probe, extract };
+  window.__lume_page_driver = { snapshot, click, fill, readValue, prepareTrusted, armTrusted, trustedHit, focusTrusted, scroll, evidence, probe, extract };
 })();

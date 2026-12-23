@@ -19,16 +19,6 @@ body.private {
   --text-secondary: #AEAEB2;
   --separator: transparent;
 }
-#trusted-notice {
-  position: fixed; top: 38px; left: 8px; right: 8px; z-index: 30;
-  display: flex; align-items: center; gap: 8px;
-  font-size: 12px; line-height: 1.4; color: var(--text);
-  background: var(--secondary); border: 1px solid var(--separator);
-  border-radius: 8px; padding: 6px 10px;
-  box-shadow: 0 2px 8px rgba(0,0,0,0.18);
-}
-#trusted-notice[hidden] { display: none; }
-#trusted-notice span { flex: 1; }
 #private-pill {
   flex: none;
   font-size: 11px; font-weight: 400; line-height: 1.4; white-space: nowrap;

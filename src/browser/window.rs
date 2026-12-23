@@ -1243,69 +1243,16 @@ impl Shared {
         }
     }
 
-    /// True when this window is key and the tab's page webview is its
-    /// first responder (trusted-typing precondition, 02-04 fix).
-    /// Non-macOS: no CGEvent path exists (AX gate already failed).
-    fn page_is_key_first_responder(&self, tab: TabId, window: &Window) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            use std::ffi::c_void;
-            use tao::platform::macos::WindowExtMacOS;
-            use wry::WebViewExtMacOS;
-            let ns_ptr = window.ns_window() as *const objc2_app_kit::NSWindow;
-            if ns_ptr.is_null() {
-                return false;
-            }
-            let ns_window = unsafe { &*ns_ptr };
-            if !ns_window.isKeyWindow() {
-                return false;
-            }
-            let Some(first) = ns_window.firstResponder() else {
-                return false;
-            };
-            let first_ptr = objc2::rc::Retained::as_ptr(&first) as *const c_void;
-            let mut is_page = false;
-            self.with_page(tab, |view| {
-                let wv = view.webview();
-                let page_ptr = objc2::rc::Retained::as_ptr(&wv) as *const c_void;
-                if first_ptr == page_ptr {
-                    is_page = true;
-                    return;
-                }
-                // WKWebView may report an internal focus view: accept
-                // the first responder when its superview chain reaches
-                // the page webview.
-                let mut cur = first.downcast::<objc2_app_kit::NSView>().ok();
-                while let Some(v) = cur {
-                    if objc2::rc::Retained::as_ptr(&v) as *const c_void == page_ptr {
-                        is_page = true;
-                        break;
-                    }
-                    // SAFETY: superview() only reads the view hierarchy.
-                    cur = unsafe { v.superview() };
-                }
-            });
-            is_page
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (tab, window);
-            false
-        }
-    }
-
-    /// Execute one trusted post on the main thread: re-check the
-    /// visible-active-tab and AX gates immediately before posting
-    /// (the user can switch tabs between prepare and post), convert
-    /// client coords, and post CGEvent input to Lume's own pid only.
-    /// Never wakes a sleeping tab.
+    /// Execute one trusted post on the main thread (D-08 rechecked
+    /// here immediately before delivery; never wakes a sleeping tab).
+    /// macOS delivery is direct NSEvents on the page WKWebView —
+    /// no activation, no window raising, no Accessibility.
     fn execute_trusted_post(
         &self,
         tab: TabId,
         post: &super::driver::js::TrustedPost,
     ) -> Result<(), super::driver::DriverError> {
-        use super::driver::js::TrustedPost;
-        let (visible_active, zoom_percent, size, window) = {
+        let (visible_active, zoom_percent, window) = {
             let state = self.0.lock().unwrap();
             let tab_state = state.model.get(tab);
             let visible = state.model.active_id() == Some(tab)
@@ -1314,80 +1261,102 @@ impl Shared {
             (
                 visible,
                 tab_state.map(|t| t.zoom).unwrap_or(100.0),
-                state.size,
                 state.window.clone(),
             )
         };
-        if !super::driver::trusted::is_accessibility_trusted() {
-            // D-07 explanation in the chrome UI (dismissible notice);
-            // the verb still fails typed below with nothing posted.
-            self.emit(&ChromeEvent::TrustedInputExplanation);
+        super::driver::js::trusted_gate(true, visible_active)?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (post, zoom_percent, window);
+            Err(super::driver::DriverError::TrustedInputUnavailable)
         }
-        super::driver::js::trusted_gate(
-            true,
-            visible_active,
-            super::driver::trusted::is_accessibility_trusted(),
-        )?;
-        match post {
-            TrustedPost::Click { client_x, client_y } => {
-                let Some(window) = window else {
-                    return Err(super::driver::DriverError::TabNotVisible);
-                };
-                let origin = window
-                    .outer_position()
-                    .unwrap_or(tao::dpi::PhysicalPosition::new(0, 0));
-                let scale = window.scale_factor();
-                let bounds = page_bounds(size).position.to_physical::<f64>(scale);
-                let point = super::driver::trusted::client_to_screen(
-                    *client_x,
-                    *client_y,
-                    (bounds.x, bounds.y),
-                    (f64::from(origin.x), f64::from(origin.y)),
-                    scale,
-                    zoom_factor(zoom_percent),
-                );
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "lume trusted click: client=({client_x},{client_y}) bounds=({},{}) origin=({},{}) scale={scale} zoom={} -> point={point:?}",
-                    bounds.x,
-                    bounds.y,
-                    origin.x,
-                    origin.y,
-                    zoom_factor(zoom_percent),
-                );
-                // A click posted to an inactive window only activates
-                // it (observed: no hit lands); focus our own window
-                // and page webview first. Trusted posts only run on
-                // the visible active tab, never another app's window.
-                window.set_focus();
-                self.with_page(tab, |view| {
-                    let _ = view.focus();
-                });
-                super::driver::trusted::trusted_click(point)
-            }
-            TrustedPost::Type {
-                text,
-                allow_newline,
-            } => {
-                let Some(window) = window else {
-                    return Err(super::driver::DriverError::TabNotVisible);
-                };
-                // Keys go to the key window's first responder: focus
-                // our window + page webview, then confirm immediately
-                // before posting that this window is key and the page
-                // webview is first responder. Otherwise post nothing
-                // (the text must never land in the address bar or
-                // another window).
-                window.set_focus();
-                self.with_page(tab, |view| {
-                    let _ = view.focus();
-                });
-                if !self.page_is_key_first_responder(tab, &window) {
-                    return Err(super::driver::DriverError::TrustedInputUnavailable);
+        #[cfg(target_os = "macos")]
+        self.execute_trusted_post_macos(tab, post, zoom_percent, window)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn execute_trusted_post_macos(
+        &self,
+        tab: TabId,
+        post: &super::driver::js::TrustedPost,
+        zoom_percent: f64,
+        window: Option<Arc<Window>>,
+    ) -> Result<(), super::driver::DriverError> {
+        use std::ffi::c_void;
+
+        use objc2_app_kit::NSResponder;
+        use objc2_foundation::NSPoint;
+        use tao::platform::macos::WindowExtMacOS;
+        use wry::WebViewExtMacOS;
+
+        use super::driver::DriverError;
+        use super::driver::js::TrustedPost;
+
+        let Some(window) = window else {
+            return Err(DriverError::TabNotVisible);
+        };
+        let ns_ptr = window.ns_window() as *const objc2_app_kit::NSWindow;
+        if ns_ptr.is_null() {
+            return Err(DriverError::TabNotVisible);
+        }
+        // SAFETY: ns_window() is this window's live NSWindow on the
+        // main thread (execute runs only from run_driver_commands).
+        let ns_window = unsafe { &*ns_ptr };
+        if !ns_window.isVisible() || ns_window.isMiniaturized() {
+            return Err(DriverError::TabNotVisible);
+        }
+        let window_number = ns_window.windowNumber();
+        let zoom = zoom_factor(zoom_percent);
+        let mut ran = false;
+        let mut result = Err(DriverError::TabNotFound);
+        self.with_page(tab, |view| {
+            ran = true;
+            let wv = view.webview();
+            result = match post {
+                TrustedPost::Click { client_x, client_y } => {
+                    let (x, y) = super::driver::trusted::webview_point(*client_x, *client_y, zoom);
+                    let location = wv.convertPoint_toView(NSPoint::new(x, y), None);
+                    super::driver::trusted::deliver_click(&wv, window_number, location)
                 }
-                super::driver::trusted::trusted_type(text, *allow_newline)
-            }
+                TrustedPost::Type {
+                    text,
+                    allow_newline,
+                } => {
+                    let filtered: String = if *allow_newline {
+                        text.chars().filter(|c| *c != '\r').collect()
+                    } else {
+                        text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+                    };
+                    // Make the page webview first responder WITHOUT
+                    // activating the app or raising the window, deliver
+                    // keys directly to it, then restore the previous
+                    // first responder (e.g. the address bar) so focus
+                    // is not stolen when it was elsewhere.
+                    let prev = ns_window.firstResponder();
+                    let responder: &NSResponder = &wv;
+                    let _ = ns_window.makeFirstResponder(Some(responder));
+                    let location = wv.convertPoint_toView(NSPoint::new(0.0, 0.0), None);
+                    let delivered = super::driver::trusted::deliver_type(
+                        &wv,
+                        window_number,
+                        location,
+                        &filtered,
+                    );
+                    if let Some(prev) = &prev {
+                        let prev_ptr = objc2::rc::Retained::as_ptr(prev) as *const c_void;
+                        let page_ptr = objc2::rc::Retained::as_ptr(&wv) as *const c_void;
+                        if prev_ptr != page_ptr {
+                            let _ = ns_window.makeFirstResponder(Some(prev));
+                        }
+                    }
+                    delivered
+                }
+            };
+        });
+        if !ran {
+            return Err(DriverError::TabNotVisible);
         }
+        result
     }
 
     /// Drain queued PageDriver commands on the tao main thread (the
@@ -1396,9 +1365,6 @@ impl Shared {
     /// settles; trusted posts bypass waking (D-08) and re-check their
     /// gates in `execute_trusted_post`.
     fn run_driver_commands(&self) {
-        if self.0.lock().unwrap().driver_shared.take_explain_pending() {
-            self.emit(&ChromeEvent::TrustedInputExplanation);
-        }
         {
             let mut state = self.0.lock().unwrap();
             state.driver_shared.note_active(state.model.active_id());
@@ -1413,12 +1379,17 @@ impl Shared {
         let mut wake_ids: Vec<TabId> = Vec::new();
         let mut ready: Vec<DriverCommand> = Vec::new();
         let mut trusted_ready: Vec<DriverCommand> = Vec::new();
+        let mut tab_ready: Vec<DriverCommand> = Vec::new();
         for mut p in pending {
             // Expired while queued (sleeping/loading/channel wait): the
             // caller already got Timeout from dispatch, so this command
             // must never reach evaluate_script_with_callback.
             if super::driver::js::deadline_passed(p.cmd.deadline, Instant::now()) {
                 let _ = p.cmd.reply.send(Err(super::driver::DriverError::Timeout));
+                continue;
+            }
+            if p.cmd.tab_cmd.is_some() {
+                tab_ready.push(p.cmd);
                 continue;
             }
             // Trusted posts never wake a sleeping tab (D-08): the
@@ -1464,6 +1435,23 @@ impl Shared {
         }
         for id in wake_ids {
             self.wake_tab(id);
+        }
+        for cmd in tab_ready {
+            let result = match &cmd.tab_cmd {
+                Some(super::driver::js::TabCmd::Open) => {
+                    self.open_tab(false);
+                    match self.active_id() {
+                        Some(id) => Ok(id.0.to_string()),
+                        None => Err(super::driver::DriverError::TabNotFound),
+                    }
+                }
+                Some(super::driver::js::TabCmd::Activate(id)) => {
+                    self.activate_tab(*id);
+                    Ok("ok".to_string())
+                }
+                None => Err(super::driver::DriverError::TabNotFound),
+            };
+            let _ = cmd.reply.send(result);
         }
         for cmd in trusted_ready {
             let result = match &cmd.trusted {

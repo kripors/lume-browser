@@ -42,17 +42,28 @@ pub enum NavAction {
 }
 
 /// Host-side trusted post (Task 2): executed on the tao main thread by
-/// window.rs, which re-checks the active-tab and AX gates immediately
-/// before posting and converts client coords there.
+/// window.rs, which re-checks the active-tab gate immediately
+/// before delivering NSEvents to the page webview.
 #[derive(Clone)]
 pub enum TrustedPost {
     Click { client_x: f64, client_y: f64 },
     Type { text: String, allow_newline: bool },
 }
 
+/// Debug-harness tab operations (02-04): executed on the main
+/// thread by window.rs so D-08 can be tested live.
+#[derive(Clone)]
+pub enum TabCmd {
+    Open,
+    Activate(TabId),
+}
+
 pub struct DriverCommand {
     pub tab: TabId,
     pub script: String,
+    /// When set, window.rs performs this tab operation instead of
+    /// evaluating `script` (which is then empty).
+    pub tab_cmd: Option<TabCmd>,
     /// When set, window.rs performs this trusted post instead of
     /// evaluating `script` (which is then empty).
     pub trusted: Option<TrustedPost>,
@@ -126,19 +137,9 @@ pub struct DriverShared {
     /// every command drain; caller-side trusted gate reads it, and the
     /// main thread re-checks the model itself before posting.
     active: Mutex<Option<TabId>>,
-    /// Set on the caller thread when a trusted action finds AX
-    /// untrusted; window.rs emits the D-07 chrome explanation once
-    /// and clears it.
-    explain_pending: Mutex<bool>,
 }
 
 impl DriverShared {
-    pub fn note_explain_pending(&self) {
-        *self.explain_pending.lock().unwrap() = true;
-    }
-    pub fn take_explain_pending(&self) -> bool {
-        std::mem::replace(&mut *self.explain_pending.lock().unwrap(), false)
-    }
     pub fn note_active(&self, tab: Option<TabId>) {
         *self.active.lock().unwrap() = tab;
     }
@@ -240,27 +241,18 @@ impl DriverShared {
     }
 }
 
-/// Pure trusted-gate decision (D-06..D-08), table-tested below.
-/// Synthetic verbs never consult AX or visibility.
-pub fn trusted_gate(
-    trusted: bool,
-    tab_visible_active: bool,
-    ax_granted: bool,
-) -> Result<(), DriverError> {
+/// Pure trusted-gate decision (D-06/D-08; D-07 amended: no
+/// Accessibility input anymore). Synthetic never consults visibility.
+pub fn trusted_gate(trusted: bool, tab_visible_active: bool) -> Result<(), DriverError> {
     if !trusted {
         return Ok(());
     }
     if !tab_visible_active {
         return Err(DriverError::TabNotVisible);
     }
-    if !ax_granted {
-        return Err(DriverError::TrustedInputUnavailable);
-    }
     Ok(())
 }
 
-/// D-14 sleep predicate: a tab with driver work in flight is never
-/// sleep-eligible. Pure, table-tested below.
 pub fn blocks_sleep(in_flight: bool) -> bool {
     in_flight
 }
@@ -368,6 +360,7 @@ impl JsPageDriver {
                 tab,
                 script,
                 trusted: None,
+                tab_cmd: None,
                 nav: None,
                 reply,
                 deadline,
@@ -462,6 +455,19 @@ impl JsPageDriver {
         v.get("value").and_then(|x| x.as_str()).map(str::to_string)
     }
 
+    /// Whether a trusted mousedown/click was observed at the target
+    /// (prelude `trustedHit`). False when unreadable.
+    fn trusted_hit(&self, tab: TabId) -> bool {
+        let body = match self.dispatch(tab, self.verb_script("trustedHit()".to_string())) {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        match decode_envelope(&body) {
+            Ok(v) => v.get("hit").and_then(|x| x.as_bool()).unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
     fn decode_verb<T: serde::de::DeserializeOwned>(&self, body: &str) -> Result<T, DriverError> {
         let value = decode_envelope(body)?;
         serde_json::from_value(value).map_err(|e| DriverError::Js(e.to_string()))
@@ -482,6 +488,7 @@ impl JsPageDriver {
                 tab,
                 script: String::new(),
                 trusted: None,
+                tab_cmd: None,
                 nav: Some(action),
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
@@ -493,7 +500,7 @@ impl JsPageDriver {
     }
 
     /// Queue a trusted post for the main thread. The main thread
-    /// re-checks active-tab + AX gates right before posting (the user
+    /// re-checks the active-tab gate right before delivery (the user
     /// can switch tabs between prepare and post), converts the client
     /// point, and posts to Lume's own pid. Never wakes a sleeping tab.
     fn dispatch_trusted_post(&self, tab: TabId, post: TrustedPost) -> Result<(), DriverError> {
@@ -508,6 +515,7 @@ impl JsPageDriver {
                 tab,
                 script: String::new(),
                 trusted: Some(post),
+                tab_cmd: None,
                 nav: None,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
@@ -519,18 +527,44 @@ impl JsPageDriver {
         Ok(())
     }
 
-    /// Caller-side trusted pre-gates in plan order: visibility (D-08)
-    /// first, then the lazy AX prompt (D-07). The main thread re-checks
-    /// both immediately before posting.
+    /// Debug-harness tab operations, executed on the main thread.
+    pub fn open_tab(&self) -> Result<TabId, DriverError> {
+        let reply = self.send_tab_cmd(TabId(0), TabCmd::Open)?;
+        reply
+            .trim()
+            .parse::<u64>()
+            .map(TabId)
+            .map_err(|_| DriverError::Js("open_tab: bad reply".into()))
+    }
+
+    pub fn activate_tab(&self, tab: TabId) -> Result<(), DriverError> {
+        self.send_tab_cmd(tab, TabCmd::Activate(tab))?;
+        Ok(())
+    }
+
+    fn send_tab_cmd(&self, tab: TabId, cmd: TabCmd) -> Result<String, DriverError> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(DriverCommand {
+                tab,
+                script: String::new(),
+                trusted: None,
+                tab_cmd: Some(cmd),
+                nav: None,
+                reply,
+                deadline: Instant::now() + DRIVER_TIMEOUT,
+            })
+            .map_err(|_| DriverError::TabNotFound)?;
+        self.window.request_redraw();
+        rx.recv_timeout(DRIVER_TIMEOUT)
+            .map_err(|_| DriverError::Timeout)?
+    }
+
+    /// Caller-side trusted pre-gate: visible-active-tab only (D-08).
+    /// The main thread re-checks immediately before delivery.
     fn trusted_pre_gates(&self, tab: TabId) -> Result<(), DriverError> {
         let visible = self.shared.active() == Some(tab);
-        trusted_gate(true, visible, true)?;
-        if !super::trusted::is_accessibility_trusted() {
-            // D-07: queue the chrome explanation notice (window.rs
-            // emits it on the main thread); nothing is posted.
-            self.shared.note_explain_pending();
-        }
-        super::trusted::ensure_accessibility_trusted()
+        trusted_gate(true, visible)
     }
 
     /// Committed navigation invalidates refs (D-01 generation bump):
@@ -694,23 +728,14 @@ mod tests {
     fn trusted_gate_table() {
         // Trusted + hidden/inactive tab -> TabNotVisible (D-08).
         assert!(matches!(
-            trusted_gate(true, false, true),
+            trusted_gate(true, false),
             Err(DriverError::TabNotVisible)
         ));
-        assert!(matches!(
-            trusted_gate(true, false, false),
-            Err(DriverError::TabNotVisible)
-        ));
-        // Trusted + visible + AX denied -> unavailable, no fallback.
-        assert!(matches!(
-            trusted_gate(true, true, false),
-            Err(DriverError::TrustedInputUnavailable)
-        ));
-        // Trusted + visible + granted -> proceed.
-        assert!(trusted_gate(true, true, true).is_ok());
-        // Synthetic never consults AX or visibility.
-        assert!(trusted_gate(false, false, false).is_ok());
-        assert!(trusted_gate(false, true, false).is_ok());
+        // Trusted + visible active -> proceed (no AX input, D-07 amended).
+        assert!(trusted_gate(true, true).is_ok());
+        // Synthetic never consults visibility.
+        assert!(trusted_gate(false, false).is_ok());
+        assert!(trusted_gate(false, true).is_ok());
     }
 
     #[test]
@@ -841,13 +866,28 @@ impl PageDriver for JsPageDriver {
                 shared: self.shared.clone(),
                 tab,
             };
-            // Gates in plan order; no event is posted on any failure.
+            // Gates in plan order; nothing is delivered on any failure.
             self.trusted_pre_gates(tab)?;
             let call = format!("prepareTrusted({})", serde_json::to_string(&r.0).unwrap());
             let body = self.dispatch(tab, self.verb_script(call))?;
             let v = decode_envelope(&body)?;
             let cx = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
             let cy = v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            // A native <select> popup can enter a blocking tracking
+            // loop inside mouseDown: refuse trusted clicks on it and
+            // point the caller at fill instead.
+            if v.get("tag").and_then(|x| x.as_str()) == Some("select") {
+                return Err(DriverError::NotActionable {
+                    reason: "trusted_click_select_use_fill",
+                });
+            }
+            // Same evidence discipline as synthetic: arm a page-side
+            // observer, deliver, then require an observed mousedown/
+            // click at the target (or a navigation) before claiming
+            // success. No delivery evidence -> trusted_input_unavailable.
+            let href_before = self.top_href(tab, Duration::from_secs(3));
+            let arm = format!("armTrusted({})", serde_json::to_string(&r.0).unwrap());
+            let _ = self.dispatch(tab, self.verb_script(arm));
             self.dispatch_trusted_post(
                 tab,
                 TrustedPost::Click {
@@ -855,6 +895,22 @@ impl PageDriver for JsPageDriver {
                     client_y: cy,
                 },
             )?;
+            let deadline = Instant::now() + Duration::from_millis(600);
+            loop {
+                if self.trusted_hit(tab) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    if self.href_moved(tab, href_before) {
+                        return Ok(ClickOutcome {
+                            clicked: true,
+                            hint: None,
+                        });
+                    }
+                    return Err(DriverError::TrustedInputUnavailable);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             return Ok(ClickOutcome {
                 clicked: true,
                 hint: None,
@@ -916,7 +972,7 @@ impl PageDriver for JsPageDriver {
                     allow_newline: multiline,
                 },
             )?;
-            // CGEvent delivery is asynchronous: poll the read-back on
+            // NSEvent delivery may be asynchronous: poll the read-back on
             // the caller thread (never the main thread) until the
             // typed text lands or the bound elapses.
             let deadline = Instant::now() + Duration::from_millis(1500);

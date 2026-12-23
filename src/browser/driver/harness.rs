@@ -88,6 +88,14 @@ pub fn run_harness(driver: JsPageDriver) {
             .and_then(|v| v.as_u64())
             .map(super::super::tabs::TabId);
         let out = match (verb, tab) {
+            ("open_tab", _) => match driver.open_tab() {
+                Ok(id) => json!({"ok": true, "value": {"tab": id.0}}).to_string(),
+                Err(e) => error_line(&e),
+            },
+            ("activate_tab", Some(tab)) => match driver.activate_tab(tab) {
+                Ok(()) => json!({"ok": true, "value": {"activated": tab.0}}).to_string(),
+                Err(e) => error_line(&e),
+            },
             ("snapshot", Some(tab)) => match driver.snapshot(tab) {
                 Ok(snap) => json!({"ok": true, "value": snap}).to_string(),
                 Err(e) => error_line(&e),

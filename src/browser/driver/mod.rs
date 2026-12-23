@@ -21,7 +21,7 @@ pub const NAME_CAP_CHARS: usize = 120;
 pub const TRUNCATED_HINT: &str = "scroll or scope";
 /// D-06: advisory hint attached when a synthetic verb shows no acceptance
 /// evidence shortly after dispatch. Advisory only — the driver never
-/// escalates to trusted input on its own (Plan 04 wires CGEvent).
+/// escalates to trusted input on its own (trusted = in-process NSEvents, 02-04).
 pub const RETRY_TRUSTED_HINT: &str = "retry_trusted";
 /// No-effect heuristic window (RESEARCH Assumption A3): after a synthetic
 /// click/fill the host waits this long on the caller thread, then reads
