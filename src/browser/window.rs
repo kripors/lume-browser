@@ -540,6 +540,12 @@ impl Shared {
     }
 
     fn navigate_to(&self, id: TabId, url: String) {
+        self.load_into(id, url, false);
+    }
+
+    /// `from_cache`: wake path — reuse cached document and subresources so a
+    /// slept tab paints without waiting on the network (busy links made it seconds).
+    fn load_into(&self, id: TabId, url: String, from_cache: bool) {
         let is_active = self.active_id() == Some(id);
         {
             let mut state = self.0.lock().unwrap();
@@ -563,7 +569,11 @@ impl Shared {
             }
         }
         self.with_page(id, |view| {
-            let _ = view.load_url(&url);
+            if from_cache {
+                load_cached(view, &url);
+            } else {
+                let _ = view.load_url(&url);
+            }
         });
         self.emit_tabs();
         if is_active {
@@ -884,7 +894,7 @@ impl Shared {
                 .model
                 .get(id)
                 .map(|t| (t.title.clone(), t.favicon.clone()));
-            self.navigate_to(id, url);
+            self.load_into(id, url, true);
             if let Some((title, favicon)) = saved
                 && let Some(tab) = self.0.lock().unwrap().model.get_mut(id)
             {
@@ -1254,6 +1264,29 @@ fn stop_page(page: Option<&WebView>) {
     if let Some(page) = page {
         unsafe { page.webview().stopLoading() };
     }
+}
+
+/// Load preferring the HTTP cache; WebKit extends the policy to subresources.
+#[cfg(target_os = "macos")]
+fn load_cached(page: &WebView, url: &str) {
+    use objc2_foundation::{NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy};
+    use wry::WebViewExtMacOS;
+    let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+        let _ = page.load_url(url);
+        return;
+    };
+    let request = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
+        &ns_url,
+        NSURLRequestCachePolicy::ReturnCacheDataElseLoad,
+        60.0,
+    );
+    unsafe { page.webview().loadRequest(&request) };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_cached(page: &WebView, url: &str) {
+    // shortcut: no cache-policy load in wry; waking refetches on Windows/Linux until a platform seam exists.
+    let _ = page.load_url(url);
 }
 
 #[cfg(not(target_os = "macos"))]
