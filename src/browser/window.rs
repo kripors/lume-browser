@@ -559,8 +559,8 @@ impl Shared {
                         || url.starts_with("data:")
                 })
                 .with_document_title_changed_handler(move |t| title.on_title_changed(id, t))
-                .with_on_page_load_handler(move |event, _url| match event {
-                    wry::PageLoadEvent::Started => started.on_started(id),
+                .with_on_page_load_handler(move |event, url| match event {
+                    wry::PageLoadEvent::Started => started.on_started(id, &url),
                     wry::PageLoadEvent::Finished => finished.on_finished(id),
                 })
                 .with_ipc_handler(move |request: Request<String>| {
@@ -854,9 +854,15 @@ impl Shared {
         }
     }
 
-    fn on_started(&self, id: TabId) {
-        if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
-            page.committed = true;
+    fn on_started(&self, id: TabId, url: &str) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.committed = true;
+            }
+            // Page-initiated navigations reset host nav state here;
+            // the error document never clears a failure (see js.rs).
+            state.driver_shared.note_page_started(id, url);
         }
     }
 

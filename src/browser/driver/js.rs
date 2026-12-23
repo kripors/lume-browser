@@ -169,6 +169,9 @@ pub struct NavShared {
     pub finished: bool,
     pub failed: bool,
     pub url: String,
+    /// URL the current seq was started for (driver- or page-initiated);
+    /// dedupes the wry Started event for driver-initiated loads.
+    pub started_url: String,
     pub can_back: bool,
     pub can_forward: bool,
 }
@@ -218,6 +221,35 @@ impl DriverShared {
         e.seq += 1;
         e.finished = false;
         e.failed = false;
+        e.started_url = url.to_string();
+        if !url.is_empty() {
+            e.url = url.to_string();
+        }
+    }
+    /// wry PageLoadEvent::Started observed. Page-initiated navigations
+    /// (link click, `location` assignment) never pass through
+    /// `note_nav_started`, so without this reset `wait(Loaded)` reports
+    /// the outgoing document as loaded. Driver-initiated loads dedupe
+    /// by URL (already started by `note_nav_started`). The error
+    /// document's Started (`about:blank` after a failure) must never
+    /// clear `failed`.
+    pub fn note_page_started(&self, tab: TabId, url: &str) {
+        let mut m = self.nav.lock().unwrap();
+        let e = m.entry(tab).or_default();
+        let is_error_doc = url.is_empty() || url == "about:blank";
+        if e.failed && is_error_doc {
+            return;
+        }
+        if e.seq > 0 && e.started_url == url && !e.finished && !is_error_doc {
+            return; // driver-initiated load already recorded
+        }
+        if e.seq == 0 && is_error_doc {
+            return; // initial new-tab document; no navigation to reset
+        }
+        e.seq += 1;
+        e.finished = false;
+        e.failed = false;
+        e.started_url = url.to_string();
         if !url.is_empty() {
             e.url = url.to_string();
         }
@@ -255,12 +287,17 @@ impl DriverShared {
         s.finished && !s.failed
     }
     /// A same-document move completed (no Finished): record the observed
-    /// URL so bounds shortcuts and later waits see the real position.
+    /// URL and mark finished (the document IS loaded; only the URL
+    /// moved) so later `wait(Loaded)` does not time out forever.
     pub fn note_same_doc_url(&self, tab: TabId, url: &str) {
         let mut m = self.nav.lock().unwrap();
         let e = m.entry(tab).or_default();
         if !url.is_empty() {
             e.url = url.to_string();
+        }
+        if !e.failed {
+            e.finished = true;
+            e.finished_seq = e.seq;
         }
     }
     /// Refresh history bounds from the live webview (window poll):
