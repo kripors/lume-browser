@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tao::dpi::{LogicalSize, PhysicalSize};
@@ -22,6 +22,18 @@ pub const CHROME_HEIGHT: u32 = 80;
 const CHROME_HTML: &str = include_str!("../../ui/chrome.html");
 const CHROME_CSS: &str = include_str!("../../ui/chrome.css");
 const CHROME_JS: &str = include_str!("../../ui/chrome.js");
+const ERROR_HTML: &str = include_str!("../../ui/error.html");
+
+/// wry 0.58 exposes no navigation-failure callback (provisional or committed),
+/// so a load that never commits within this window is treated as failed.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
 
 const NEW_TAB_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>New Tab</title>
@@ -68,6 +80,8 @@ struct State {
     loading: bool,
     committed: bool,
     current_url: String,
+    failed_url: Option<String>,
+    showing_error: bool,
     load_started: Option<Instant>,
     last_progress: f64,
 }
@@ -86,6 +100,8 @@ impl Shared {
             loading: false,
             committed: false,
             current_url: String::new(),
+            failed_url: None,
+            showing_error: false,
             load_started: None,
             last_progress: -1.0,
         })))
@@ -109,10 +125,38 @@ impl Shared {
         self.navigate_to(url);
     }
 
+    /// E5 error state: keep the failed URL in the address bar, title becomes
+    /// "Can't reach this page" with the globe favicon, stop reverts to reload.
+    fn fail(&self) {
+        let failed = {
+            let mut state = self.0.lock().unwrap();
+            state.loading = false;
+            state.load_started = None;
+            state.showing_error = true;
+            state.failed_url = Some(state.current_url.clone());
+            state.current_url.clone()
+        };
+        self.emit(&ChromeEvent::ProgressChanged { progress: None });
+        self.emit(&ChromeEvent::UrlChanged { url: failed.clone() });
+        self.emit(&ChromeEvent::SecureStateChanged { secure: is_secure(&failed) });
+        self.emit(&ChromeEvent::TitleChanged { title: "Can't reach this page".into() });
+        self.emit(&ChromeEvent::FaviconChanged { url: None });
+        let host = url::Url::parse(&failed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| failed.clone());
+        let html = ERROR_HTML.replace("__LUME_HOST__", &escape_html(&host));
+        if let Some(page) = self.0.lock().unwrap().page.as_ref() {
+            let _ = page.load_html(&html);
+        }
+    }
+
     fn navigate_to(&self, url: String) {
         {
             let mut state = self.0.lock().unwrap();
             state.current_url = url.clone();
+            state.failed_url = None;
+            state.showing_error = false;
             state.committed = false;
             state.load_started = Some(Instant::now());
             state.last_progress = -1.0;
@@ -132,6 +176,17 @@ impl Shared {
     }
 
     fn reload(&self) {
+        // From the error page: retry the retained failed URL. The error page
+        // stays visible until the new load commits (native WKWebView behaviour);
+        // a repeat failure re-renders it via poll()'s commit timeout.
+        let failed = {
+            let state = self.0.lock().unwrap();
+            if state.showing_error { state.failed_url.clone() } else { None }
+        };
+        if let Some(url) = failed {
+            self.navigate_to(url);
+            return;
+        }
         let mut state = self.0.lock().unwrap();
         state.committed = false;
         state.load_started = Some(Instant::now());
@@ -239,8 +294,23 @@ impl Shared {
         }
     }
 
-    /// Per-tick hook from the main loop: estimated-progress polling on macOS.
+    /// Per-tick hook from the main loop: estimated-progress polling on macOS,
+    /// plus the navigation-failure timeout (see COMMIT_TIMEOUT).
     fn poll(&self) {
+        let (deadline_hit, committed) = {
+            let mut s = self.0.lock().unwrap();
+            let hit = s.loading
+                && s.load_started.is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT);
+            if hit && s.committed {
+                // Content committed; give a slow load another window.
+                s.load_started = Some(Instant::now());
+            }
+            (hit, s.committed)
+        };
+        if deadline_hit && !committed {
+            self.fail();
+            return;
+        }
         let (loading, last) = {
             let s = self.0.lock().unwrap();
             (s.loading, s.last_progress)
