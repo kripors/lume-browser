@@ -854,3 +854,50 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod benchmark_suite {
+    use std::collections::HashSet;
+
+    /// Frozen suite (D-11): user-approved 22-site list, 2026-12-23.
+    const SITES_JSON: &str = include_str!("../../../benchmarks/sites.json");
+
+    #[test]
+    fn frozen_suite_schema_count_and_categories() {
+        let v: serde_json::Value =
+            serde_json::from_str(SITES_JSON).expect("benchmarks/sites.json must parse");
+        assert_eq!(v["suite"], 1);
+        let sites = v["sites"].as_array().expect("sites array");
+        assert_eq!(sites.len(), 22, "frozen suite is exactly the approved 22");
+        assert!((20..=30).contains(&sites.len()));
+        let mut categories = HashSet::new();
+        for site in sites {
+            for field in ["id", "url", "category", "task", "expect"] {
+                let s = site[field].as_str().unwrap_or("");
+                assert!(!s.is_empty(), "site {site} field {field} must be non-empty");
+            }
+            assert!(
+                site["url"].as_str().unwrap().starts_with("https://"),
+                "site url must be https: {site}"
+            );
+            categories.insert(site["category"].as_str().unwrap().to_string());
+        }
+        for required in [
+            "login-form",
+            "react-spa",
+            "vue-spa",
+            "search-flow",
+            "shadow-dom",
+            "cross-origin-iframe",
+            "csp-strict",
+            "cookie-banner",
+            "infinite-scroll",
+            "angular-spa",
+            "docs-extract",
+            "mixed-heavy",
+            "control-sandbox",
+        ] {
+            assert!(categories.contains(required), "missing category {required}");
+        }
+    }
+}

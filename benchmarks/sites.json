@@ -1,0 +1,27 @@
+{
+  "suite": 1,
+  "sites": [
+    { "id": "github-login", "url": "https://github.com/login", "category": "login-form", "task": "snapshot", "expect": "textbox x2 (Username, Password; password value redacted)" },
+    { "id": "codeberg-login", "url": "https://codeberg.org/user/login", "category": "login-form", "task": "snapshot", "expect": "username/password fields; password value redacted" },
+    { "id": "wikipedia-login", "url": "https://en.wikipedia.org/wiki/Special:UserLogin", "category": "login-form", "task": "snapshot", "expect": "login form fields" },
+    { "id": "react-dev", "url": "https://react.dev", "category": "react-spa", "task": "snapshot; fill search", "expect": "search textbox present; fill read-back matches" },
+    { "id": "nextjs-org", "url": "https://nextjs.org", "category": "react-spa", "task": "snapshot; click Docs link", "expect": "navigation completes; landmark present" },
+    { "id": "vercel-com", "url": "https://vercel.com", "category": "react-spa", "task": "snapshot", "expect": "nav landmarks + CTA buttons <= cap" },
+    { "id": "vuejs-org", "url": "https://vuejs.org", "category": "vue-spa", "task": "snapshot; click API link", "expect": "navigation completes" },
+    { "id": "nuxt-com", "url": "https://nuxt.com", "category": "vue-spa", "task": "snapshot", "expect": "docs/landmarks present" },
+    { "id": "angular-dev", "url": "https://angular.dev", "category": "angular-spa", "task": "snapshot; fill search", "expect": "search textbox present" },
+    { "id": "wikipedia-search", "url": "https://en.wikipedia.org", "category": "search-flow", "task": "fill search \"Ada Lovelace\", submit (navigate)", "expect": "heading \"Ada Lovelace\" in snapshot/extract" },
+    { "id": "hacker-news", "url": "https://news.ycombinator.com", "category": "search-flow", "task": "extract; click \"More\"", "expect": ">=10 story links extracted; page-2 titles differ" },
+    { "id": "archive-org-search", "url": "https://archive.org/search?query=Typewriter", "category": "search-flow", "task": "wait for results; extract", "expect": "result titles present (open shadow roots traversed)" },
+    { "id": "mdn-extract", "url": "https://developer.mozilla.org", "category": "docs-extract", "task": "extract", "expect": "heading text present, truncated flag sane" },
+    { "id": "rust-lang", "url": "https://www.rust-lang.org", "category": "docs-extract", "task": "snapshot + extract", "expect": "Book links present" },
+    { "id": "youtube-heavy", "url": "https://www.youtube.com", "category": "mixed-heavy", "task": "snapshot", "expect": "interactive nodes found; <=500 nodes, truncated if over; latency recorded" },
+    { "id": "shoelace-button", "url": "https://shoelace.style/components/button", "category": "shadow-dom", "task": "snapshot", "expect": "custom-element buttons (open shadow traversed) or host named" },
+    { "id": "google-maps", "url": "https://www.google.com/maps", "category": "cross-origin-iframe", "task": "snapshot", "expect": "unseen.canvas and/or iframe entries; no fake success" },
+    { "id": "github-features-csp", "url": "https://github.com/features", "category": "csp-strict", "task": "snapshot; click a link", "expect": "snapshot succeeds despite strict CSP (Q3); navigation completes" },
+    { "id": "guardian-cookie", "url": "https://www.theguardian.com", "category": "cookie-banner", "task": "snapshot", "expect": "visible consent banner reported as unseen.cross_origin_iframe; no fake success" },
+    { "id": "unsplash-scroll", "url": "https://unsplash.com/s/photos/nature", "category": "infinite-scroll", "task": "scroll page x3 -> snapshot", "expect": "new nodes appear after scroll" },
+    { "id": "books-toscrape", "url": "https://books.toscrape.com", "category": "control-sandbox", "task": "snapshot; click \"next\"", "expect": "pagination works (deterministic baseline)" },
+    { "id": "the-internet", "url": "https://the-internet.herokuapp.com", "category": "control-sandbox", "task": "snapshot; fill an input", "expect": "checkboxes/inputs actionable (flakiness noted)" }
+  ]
+}
