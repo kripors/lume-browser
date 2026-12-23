@@ -348,6 +348,33 @@
     } catch (e) { return fail(String(e && e.message ? e.message : e)); }
   }
 
+  // TOOL-05 probe: one cheap capped check per poll. TextPresent uses
+  // case-sensitive scalar substring on ASCII-whitespace-collapsed
+  // visible innerText (no folding, no normalization); empty needle
+  // never matches. RefPresent reports presence + whether the ref is
+  // known to the current page-side map at all.
+  function probe(cond) {
+    try {
+      const kind = cond && cond.kind;
+      if (kind === 'ref_present') {
+        const refs = window.__lume_refs;
+        const known = !!(refs && refs.has(cond.value));
+        const el = known ? refs.get(cond.value) : null;
+        return { ok: true, value: { present: !!(el && el.isConnected), known } };
+      }
+      if (kind === 'text_present') {
+        const needle = String(cond.value == null ? '' : cond.value);
+        if (!needle) return { ok: true, value: { present: false, known: true } };
+        const hay = ((document.body && document.body.innerText) || '').replace(/[ \t\n\r\f\v]+/g, ' ');
+        return { ok: true, value: { present: hay.includes(needle), known: true } };
+      }
+      if (kind === 'loaded') {
+        return { ok: true, value: { present: document.readyState === 'complete', known: true } };
+      }
+      return fail('not_actionable:unsupported-condition');
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
+  }
+
   function snapshot() {
     try {
       const visible = [], offViewport = [], unseen = [];
@@ -445,5 +472,5 @@
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
   }
-  window.__lume_page_driver = { snapshot, click, fill, scroll, evidence };
+  window.__lume_page_driver = { snapshot, click, fill, scroll, evidence, probe };
 })();

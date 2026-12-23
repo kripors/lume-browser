@@ -14,7 +14,47 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use super::js::JsPageDriver;
-use super::{DriverError, PageDriver, RefId, ScrollTarget};
+use super::{DriverError, PageDriver, RefId, ScrollTarget, WaitCondition};
+
+/// Parse a wait condition from the wire shapes: `"loaded"`,
+/// `{"loaded":true}`, `{"text_present":"..."}`, `{"ref_present":"e1"}`,
+/// or `{"kind":"text_present","value":"..."}` / `{"kind":"loaded"}`.
+fn parse_condition(req: &serde_json::Value) -> Option<WaitCondition> {
+    let c = req.get("condition")?;
+    if let Some(s) = c.as_str() {
+        return if s == "loaded" {
+            Some(WaitCondition::Loaded)
+        } else {
+            None
+        };
+    }
+    if let Some(obj) = c.as_object() {
+        if let Some(kind) = obj.get("kind").and_then(|v| v.as_str()) {
+            return match kind {
+                "loaded" => Some(WaitCondition::Loaded),
+                "text_present" => obj
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(|s| WaitCondition::TextPresent(s.to_string())),
+                "ref_present" => obj
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(|s| WaitCondition::RefPresent(RefId(s.to_string()))),
+                _ => None,
+            };
+        }
+        if obj.contains_key("loaded") {
+            return Some(WaitCondition::Loaded);
+        }
+        if let Some(s) = obj.get("text_present").and_then(|v| v.as_str()) {
+            return Some(WaitCondition::TextPresent(s.to_string()));
+        }
+        if let Some(s) = obj.get("ref_present").and_then(|v| v.as_str()) {
+            return Some(WaitCondition::RefPresent(RefId(s.to_string())));
+        }
+    }
+    None
+}
 
 pub fn harness_enabled() -> bool {
     cfg!(debug_assertions) && std::env::var("LUME_DRIVER_HARNESS").ok().as_deref() == Some("1")
@@ -93,6 +133,23 @@ pub fn run_harness(driver: JsPageDriver) {
                 Ok(out) => json!({"ok": true, "value": out}).to_string(),
                 Err(e) => error_line(&e),
             }
+            ("wait", Some(tab)) => match parse_condition(&req) {
+                Some(cond) => {
+                    let timeout = req
+                        .get("timeout_ms")
+                        .and_then(|v| v.as_u64())
+                        .map(std::time::Duration::from_millis)
+                        .unwrap_or(std::time::Duration::ZERO);
+                    match driver.wait(tab, cond, timeout) {
+                        Ok(()) => json!({"ok": true, "value": {"waited": true}}).to_string(),
+                        Err(e) => error_line(&e),
+                    }
+                }
+                None => {
+                    "{\"ok\":false,\"error\":{\"code\":\"js_error\",\"message\":\"wait: bad condition\"}}"
+                        .to_string()
+                }
+            },
             ("eval", Some(tab)) => {
                 let script = req.get("script").and_then(|v| v.as_str()).unwrap_or("");
                 match driver.evaluate(tab, script) {

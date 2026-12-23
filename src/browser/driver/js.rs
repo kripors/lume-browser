@@ -16,7 +16,8 @@ use super::super::tabs::TabId;
 use super::{
     ClickOutcome, DriverError, FillOutcome, NAV_TIMEOUT_DEFAULT, NavOutcome, PageDriver,
     RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT, RefId, ScrollOutcome, ScrollTarget, Snapshot,
-    decode_envelope, decode_snapshot, navigation_url_allowed, strip_fragment,
+    WAIT_POLL_INTERVAL, WaitCondition, clamp_wait_timeout, decode_envelope, decode_snapshot,
+    navigation_url_allowed, strip_fragment,
 };
 
 /// Document-start prelude (init script + attachShadow recorder).
@@ -601,5 +602,63 @@ impl PageDriver for JsPageDriver {
         let requested = before.url.clone();
         self.dispatch_nav(tab, NavAction::Forward)?;
         Ok(self.wait_nav(tab, before.finished_seq, &requested))
+    }
+
+    fn wait(
+        &self,
+        tab: TabId,
+        cond: WaitCondition,
+        timeout: Duration,
+    ) -> Result<(), DriverError> {
+        // Unknown / previous-generation ref: StaleRef immediately, no polling.
+        if let WaitCondition::RefPresent(r) = &cond {
+            self.check_ref(tab, r)?;
+        }
+        let clamped = clamp_wait_timeout(timeout);
+        let deadline = Instant::now() + clamped;
+        let cond_json = match &cond {
+            WaitCondition::RefPresent(r) => {
+                serde_json::json!({"kind": "ref_present", "value": r.0})
+            }
+            WaitCondition::TextPresent(s) => {
+                serde_json::json!({"kind": "text_present", "value": s})
+            }
+            WaitCondition::Loaded => serde_json::json!({"kind": "loaded"}),
+        };
+        let script = self.verb_script(format!("probe({cond_json})"));
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let probe_timeout = remaining.max(Duration::from_millis(100)).min(DRIVER_TIMEOUT);
+            match self.dispatch_with_timeout(tab, script.clone(), probe_timeout) {
+                Ok(body) => match decode_envelope(&body) {
+                    Ok(v) => {
+                        let present = v.get("present").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let known = v.get("known").and_then(|x| x.as_bool()).unwrap_or(true);
+                        if matches!(cond, WaitCondition::RefPresent(_)) && !known {
+                            return Err(DriverError::StaleRef);
+                        }
+                        // Loaded additionally requires the host Finished flag.
+                        let host_ok = !matches!(cond, WaitCondition::Loaded)
+                            || self.shared.host_finished(tab);
+                        if present && host_ok {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) => {
+                        if matches!(e, DriverError::StaleRef) {
+                            return Err(e);
+                        }
+                        // Transient probe failure (mid-navigation etc.):
+                        // keep polling until the deadline.
+                    }
+                },
+                Err(_) => { /* dispatch timeout: keep polling to deadline */ }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DriverError::WaitTimeout(cond.kind().to_string()));
+            }
+            std::thread::sleep(WAIT_POLL_INTERVAL.min(remaining));
+        }
     }
 }

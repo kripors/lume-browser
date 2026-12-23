@@ -46,6 +46,49 @@ pub fn clamp_nav_timeout(timeout: std::time::Duration) -> std::time::Duration {
     }
 }
 
+/// Poll interval for host-side `wait` (TOOL-05): the probe runs through
+/// the standard dispatch from the driver thread, never page timers
+/// (hidden tabs throttle page setTimeout).
+pub const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+pub const WAIT_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const WAIT_TIMEOUT_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Clamp a caller wait timeout: zero => default, else [poll interval, cap].
+pub fn clamp_wait_timeout(timeout: std::time::Duration) -> std::time::Duration {
+    if timeout.is_zero() {
+        WAIT_TIMEOUT_DEFAULT
+    } else {
+        timeout.clamp(WAIT_POLL_INTERVAL, WAIT_TIMEOUT_CAP)
+    }
+}
+
+/// What `wait` is waiting for (TOOL-05).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitCondition {
+    RefPresent(RefId),
+    TextPresent(String),
+    Loaded,
+}
+
+impl WaitCondition {
+    /// Stable kind string carried by `WaitTimeout` and the wire formats.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::RefPresent(_) => "ref_present",
+            Self::TextPresent(_) => "text_present",
+            Self::Loaded => "loaded",
+        }
+    }
+}
+
+/// TOOL-05 encoding truth, pure layer: case-sensitive Unicode-scalar
+/// substring on already whitespace-collapsed text — no folding, no
+/// normalization. An empty needle NEVER matches (expires as timeout).
+pub fn wait_text_matches(collapsed_haystack: &str, needle: &str) -> bool {
+    !needle.is_empty() && collapsed_haystack.contains(needle)
+}
+
 /// Outcome of a host-side navigation (TOOL-04). `completed` reflects an
 /// observed wry page-load Finished (or an already-finished document for
 /// same-document/bounds transitions), never a guess.
@@ -164,8 +207,8 @@ pub enum DriverError {
     TabNotVisible,
     #[error("fill not accepted")]
     FillNotAccepted,
-    #[error("wait timeout")]
-    WaitTimeout,
+    #[error("wait timeout: {0}")]
+    WaitTimeout(String),
     #[error("navigation failed")]
     NavigationFailed,
     #[error("prelude blocked: {0}")]
@@ -188,7 +231,7 @@ impl DriverError {
             Self::TrustedInputUnavailable => "trusted_input_unavailable",
             Self::TabNotVisible => "tab_not_visible",
             Self::FillNotAccepted => "fill_not_accepted",
-            Self::WaitTimeout => "wait_timeout",
+            Self::WaitTimeout(_) => "wait_timeout",
             Self::NavigationFailed => "navigation_failed",
             Self::CspBlocked(_) => "csp_blocked",
             Self::Js(_) => "js_error",
@@ -216,6 +259,12 @@ pub trait PageDriver: Send + Sync {
     fn navigate(&self, tab: TabId, url: &str) -> Result<NavOutcome, DriverError>;
     fn back(&self, tab: TabId) -> Result<NavOutcome, DriverError>;
     fn forward(&self, tab: TabId) -> Result<NavOutcome, DriverError>;
+    fn wait(
+        &self,
+        tab: TabId,
+        cond: WaitCondition,
+        timeout: std::time::Duration,
+    ) -> Result<(), DriverError>;
 }
 
 /// TOOL-04 host scheme policy (mirrors the Phase 1 navigation handler in
@@ -591,6 +640,47 @@ mod tests {
         let s = serde_json::to_string(&o).unwrap();
         assert_eq!(serde_json::from_str::<NavOutcome>(&s).unwrap(), o);
         assert_eq!(DriverError::NavigationFailed.code(), "navigation_failed");
+    }
+
+    #[test]
+    fn wait_clamp_empty_needle_and_encoding_truths() {
+        assert_eq!(clamp_wait_timeout(Duration::ZERO), WAIT_TIMEOUT_DEFAULT);
+        assert_eq!(
+            clamp_wait_timeout(Duration::from_millis(1)),
+            WAIT_POLL_INTERVAL
+        );
+        assert_eq!(
+            clamp_wait_timeout(Duration::from_secs(99)),
+            WAIT_TIMEOUT_CAP
+        );
+        assert_eq!(
+            clamp_wait_timeout(Duration::from_secs(2)),
+            Duration::from_secs(2)
+        );
+        // Empty needle never matches, on any haystack (expires, never Ok).
+        assert!(!wait_text_matches("", ""));
+        assert!(!wait_text_matches("hello world", ""));
+        // Case-sensitive, no normalization: composed != decomposed.
+        assert!(wait_text_matches("Café Noir", "Café"));
+        assert!(!wait_text_matches("Café Noir", "café"));
+        assert!(!wait_text_matches("Café", "Cafe\u{301}"));
+        assert!(wait_text_matches("Cafe\u{301}", "Cafe\u{301}"));
+        // Serde round-trip + kind strings + WaitTimeout code.
+        for (c, kind) in [
+            (WaitCondition::Loaded, "loaded"),
+            (
+                WaitCondition::TextPresent("x".into()),
+                "text_present",
+            ),
+            (WaitCondition::RefPresent(RefId::new(1)), "ref_present"),
+        ] {
+            assert_eq!(c.kind(), kind);
+            let s = serde_json::to_string(&c).unwrap();
+            assert_eq!(serde_json::from_str::<WaitCondition>(&s).unwrap(), c);
+        }
+        let e = DriverError::WaitTimeout("text_present".into());
+        assert_eq!(e.code(), "wait_timeout");
+        assert!(e.to_string().contains("text_present"));
     }
 
     #[test]
