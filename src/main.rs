@@ -2,7 +2,7 @@ mod browser;
 
 use anyhow::Result;
 use browser::shortcuts::lookup;
-use browser::window::BrowserWindow;
+use browser::window::{BrowserWindow, open_private_window};
 use tao::event::{ElementState, Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::keyboard::{KeyCode, ModifiersState};
@@ -53,7 +53,8 @@ fn build_menu() -> muda::Menu {
             muda::accelerator::Code::Slash,
         )),
     );
-    let help = muda::Submenu::with_items("Help", true, &[&cheat]).expect("help submenu items are valid");
+    let help =
+        muda::Submenu::with_items("Help", true, &[&cheat]).expect("help submenu items are valid");
     let _ = menu.append(&help);
 
     #[cfg(target_os = "macos")]
@@ -106,42 +107,80 @@ fn main() -> Result<()> {
 
     let _menu = build_menu();
     let event_loop = EventLoop::new();
-    let mut window: Option<BrowserWindow> = None;
+    // Multi-window registry (01-04): every tao event routes by window id;
+    // the app quits when the last window of any kind closes.
+    let mut windows: Vec<BrowserWindow> = Vec::new();
+    let mut booted = false;
     let mut modifiers = ModifiersState::default();
 
     event_loop.run(move |event, event_loop, control_flow| {
         *control_flow = ControlFlow::Wait;
 
-        if window.is_none() {
-            if let Ok(w) = BrowserWindow::new(event_loop) {
-                window = Some(w);
-            } else {
-                *control_flow = ControlFlow::Exit;
-                return;
+        if !booted {
+            booted = true;
+            match BrowserWindow::new(event_loop) {
+                Ok(w) => windows.push(w),
+                Err(_) => {
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
             }
         }
-        let win = window.as_ref().expect("window created above");
+        if windows.is_empty() {
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
+        let by_id = |windows: &[BrowserWindow], id: tao::window::WindowId| {
+            windows.iter().position(|w| w.window_id() == id)
+        };
 
         match event {
-            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {
-                win.apply_bounds(size);
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                window_id,
+                ..
+            } => {
+                if let Some(i) = by_id(&windows, window_id) {
+                    windows[i].apply_bounds(size);
+                }
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
-                if window_id == win.window_id() {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                window_id,
+                ..
+            } => {
+                // User closed this window (private or normal): drop it from
+                // the registry immediately — no confirmation (D-15). Unknown
+                // ids (already removed via poll-close) are ignored.
+                if let Some(i) = by_id(&windows, window_id) {
+                    windows.remove(i);
+                }
+                if windows.is_empty() {
                     *control_flow = ControlFlow::Exit;
                 }
             }
-            Event::WindowEvent { event: WindowEvent::ModifiersChanged(m), .. } => {
+            Event::WindowEvent {
+                event: WindowEvent::ModifiersChanged(m),
+                ..
+            } => {
                 modifiers = m;
             }
-            Event::WindowEvent { event: WindowEvent::KeyboardInput { event: key, .. }, .. } => {
+            Event::WindowEvent {
+                event: WindowEvent::KeyboardInput { event: key, .. },
+                window_id,
+                ..
+            } => {
                 if key.state != ElementState::Pressed {
                     return;
                 }
+                let Some(i) = by_id(&windows, window_id).or_else(|| windows.len().checked_sub(1))
+                else {
+                    return;
+                };
                 // Esc closes the cheat-sheet (host side; chrome JS covers the
                 // case where the chrome webview itself holds focus).
-                if key.physical_key == KeyCode::Escape && win.is_cheat_open() {
-                    win.execute_action(browser::shortcuts::ShortcutAction::ToggleCheatSheet);
+                if key.physical_key == KeyCode::Escape && windows[i].is_cheat_open() {
+                    windows[i].execute_action(browser::shortcuts::ShortcutAction::ToggleCheatSheet);
                     return;
                 }
                 // Host-side only (T-02-02): page content can never synthesise
@@ -151,18 +190,39 @@ fn main() -> Result<()> {
                     if let Some(ch) = shortcut_key(key.physical_key, shift)
                         && let Some(action) = lookup(ch, true, shift)
                     {
-                        win.execute_action(action);
+                        // ⌘⇧N needs the event-loop target to build a whole
+                        // new tao window; every other action is scoped to
+                        // the focused window's TabModel (SHELL-01/06).
+                        if action == browser::shortcuts::ShortcutAction::NewPrivateWindow {
+                            if let Ok(w) = open_private_window(event_loop) {
+                                windows.push(w);
+                            }
+                        } else {
+                            windows[i].execute_action(action);
+                        }
                     }
                 }
             }
             Event::MainEventsCleared => {
                 while let Ok(ev) = muda::MenuEvent::receiver().try_recv() {
-                    if ev.id.0 == MENU_CHEAT_SHEET {
+                    if ev.id.0 == MENU_CHEAT_SHEET
+                        && let Some(win) = windows.last()
+                    {
                         win.execute_action(browser::shortcuts::ShortcutAction::ToggleCheatSheet);
                     }
                 }
-                if win.poll() {
-                    // Last tab closed: close the window (no confirmation).
+                // Poll every window; a window whose last tab closed is
+                // closed now (no confirmation). Quit only when none remain.
+                let mut idx = 0;
+                while idx < windows.len() {
+                    if windows[idx].poll() {
+                        windows[idx].request_close();
+                        windows.remove(idx);
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if windows.is_empty() {
                     *control_flow = ControlFlow::Exit;
                 }
             }

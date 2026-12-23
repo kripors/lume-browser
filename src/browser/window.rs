@@ -6,23 +6,37 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tao::dpi::{LogicalSize, PhysicalSize};
 use tao::event_loop::EventLoopWindowTarget;
-use tao::window::{Window, WindowBuilder, WindowId};
-#[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
 use tao::platform::unix::WindowExtUnix;
+use tao::window::{Window, WindowBuilder, WindowId};
 use wry::http::{Request, Response};
 use wry::{Rect, WebView, WebViewBuilder};
 
-#[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
 use wry::WebViewBuilderExtUnix;
 
 use super::address::{display_url, is_secure, resolve_input};
-use super::session::{
-    Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from, mark_dirty as session_mark_dirty,
-    spawn_session_writer,
-};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
+use super::session::{
+    Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from,
+    mark_dirty as session_mark_dirty, spawn_session_writer,
+};
 use super::shortcuts::{ShortcutAction, cheat_sheet_rows};
-use super::sleep::{PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible, sleep_threshold};
+use super::sleep::{
+    PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible, sleep_threshold,
+};
 use super::tabs::{TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
 
@@ -60,6 +74,55 @@ const NEW_TAB_HTML: &str = r##"<!doctype html>
 
 pub use super::session::WindowKind;
 
+/// One shared non-persistent store per private window (D-15), created once
+/// at Shared construction on macOS. Spike finding (01-04 Task 1): wry 0.58.2
+/// has NO builder hook to inject a specific WKWebsiteDataStore —
+/// `with_incognito(true)` maps to a fresh `nonPersistentDataStore()` per
+/// webview (wkwebview/mod.rs match on `attributes.incognito`), and
+/// `with_data_store_identifier` is ignored when incognito is on. So private
+/// page webviews are built with `with_incognito(true)` (structural guarantee:
+/// never the default persistent store), and this shared store is additionally
+/// applied via the WebViewExtMacOS configuration seam before any real
+/// navigation, so tabs in one private window share one store when WebKit
+/// honours the post-init configuration mutation (UAT verifies cross-tab
+/// cookie sharing; isolation/discard hold either way via incognito).
+#[cfg(target_os = "macos")]
+type PrivateStore = objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>;
+
+/// Store-kind predicate (T-04-02): chosen once per BrowserWindow from its
+/// WindowKind, applied to every page builder it spawns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreKind {
+    DefaultPersistent,
+    NonPersistent,
+}
+
+pub fn store_kind_for(kind: WindowKind) -> StoreKind {
+    match kind {
+        WindowKind::Normal => StoreKind::DefaultPersistent,
+        WindowKind::Private => StoreKind::NonPersistent,
+    }
+}
+
+/// Page-webview builder with the store kind for `kind` baked in — no
+/// per-tab flag a future edit can forget (reversibility gate 1).
+fn page_builder(kind: WindowKind) -> WebViewBuilder<'static> {
+    let builder = WebViewBuilder::new();
+    match store_kind_for(kind) {
+        StoreKind::NonPersistent => builder.with_incognito(true),
+        StoreKind::DefaultPersistent => builder,
+    }
+}
+
+/// Chrome URL carries the window kind as the initial payload so the
+/// .private theme/pill are right from first paint, before any IPC event.
+fn chrome_url(kind: WindowKind) -> String {
+    match kind {
+        WindowKind::Private => "lume://chrome/chrome.html?private=1".into(),
+        WindowKind::Normal => "lume://chrome/chrome.html".into(),
+    }
+}
+
 pub fn chrome_bounds(size: PhysicalSize<u32>) -> Rect {
     Rect {
         position: tao::dpi::LogicalPosition::new(0, 0).into(),
@@ -79,7 +142,8 @@ pub fn full_bounds(size: PhysicalSize<u32>) -> Rect {
 pub fn page_bounds(size: PhysicalSize<u32>) -> Rect {
     Rect {
         position: tao::dpi::LogicalPosition::new(0, CHROME_HEIGHT.min(size.height)).into(),
-        size: tao::dpi::LogicalSize::new(size.width, size.height.saturating_sub(CHROME_HEIGHT)).into(),
+        size: tao::dpi::LogicalSize::new(size.width, size.height.saturating_sub(CHROME_HEIGHT))
+            .into(),
     }
 }
 
@@ -105,6 +169,8 @@ struct State {
     address_focused: bool,
     close_requested: bool,
     kind: WindowKind,
+    #[cfg(target_os = "macos")]
+    private_store: Option<PrivateStore>,
     window_id: String,
     writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
     debouncer: Debouncer,
@@ -133,6 +199,8 @@ impl Shared {
             address_focused: false,
             close_requested: false,
             kind,
+            #[cfg(target_os = "macos")]
+            private_store: make_private_store(kind),
             window_id: uuid::Uuid::new_v4().to_string(),
             writer_tx,
             debouncer: Debouncer::new(Duration::from_secs(1)),
@@ -189,6 +257,9 @@ impl Shared {
 
     /// Flush any debounced snapshot now (quit path via BrowserWindow::drop).
     fn flush_pending(&self) {
+        if self.0.lock().unwrap().kind == WindowKind::Private {
+            return; // private windows never had anything enqueued; belt-and-braces
+        }
         let pending = self.0.lock().unwrap().debouncer.take_pending();
         if let Some(snapshot) = pending {
             self.dispatch(snapshot);
@@ -203,7 +274,9 @@ impl Shared {
     }
 
     fn emit(&self, event: &ChromeEvent) {
-        let Ok(json) = serde_json::to_string(event) else { return };
+        let Ok(json) = serde_json::to_string(event) else {
+            return;
+        };
         let state = self.0.lock().unwrap();
         if let Some(chrome) = &state.chrome {
             let _ = chrome.evaluate_script(&format!("window.__lume_receive({json})"));
@@ -239,11 +312,16 @@ impl Shared {
     fn emit_active(&self) {
         let snapshot = {
             let state = self.0.lock().unwrap();
-            let Some(tab) = state.model.active_tab() else { return };
-            let progress = state
-                .pages
-                .get(&tab.id)
-                .map_or(0.0, |p| if p.last_progress < 0.0 { 0.0 } else { p.last_progress });
+            let Some(tab) = state.model.active_tab() else {
+                return;
+            };
+            let progress = state.pages.get(&tab.id).map_or(0.0, |p| {
+                if p.last_progress < 0.0 {
+                    0.0
+                } else {
+                    p.last_progress
+                }
+            });
             (
                 tab.url.clone(),
                 tab.secure,
@@ -305,7 +383,7 @@ impl Shared {
                 let _ = view.set_visible(true);
                 self.0.lock().unwrap().pages.get_mut(&id).unwrap().view = Some(view);
             }
-            Err(e) => tracing::error!("failed to create tab webview: {e}"),
+            Err(e) => self.log_create_error("failed to create tab webview", e),
         }
         self.sync_visibility();
         self.emit(&ChromeEvent::TabActivated { tab_id: id.0 });
@@ -322,8 +400,9 @@ impl Shared {
         let finished = self.clone();
         let title = self.clone();
         let ipc = self.clone();
+        let kind = self.0.lock().unwrap().kind;
         let view = build_child(
-            WebViewBuilder::new()
+            page_builder(kind)
                 .with_html(NEW_TAB_HTML)
                 .with_background_color((255, 255, 255, 255))
                 .with_navigation_handler(|url| {
@@ -344,6 +423,21 @@ impl Shared {
             window,
             page_bounds(size),
         )?;
+        // Shared-per-private-window store (D-15 spike fallback seam): apply
+        // the one non-persistent store to this webview's configuration.
+        // The builder already used incognito, so this can never widen access
+        // to the persistent store — it only ever narrows sharing to the
+        // window's own ephemeral store.
+        #[cfg(target_os = "macos")]
+        if kind == WindowKind::Private
+            && let Some(store) = self.0.lock().unwrap().private_store.clone()
+        {
+            use wry::WebViewExtMacOS;
+            let wk = view.webview();
+            unsafe {
+                wk.configuration().setWebsiteDataStore(&store);
+            }
+        }
         Ok(view)
     }
 
@@ -380,7 +474,14 @@ impl Shared {
             });
         }
         // Activating a sleeping tab recreates its webview (SHELL-04).
-        if self.0.lock().unwrap().model.get(id).is_some_and(|t| t.sleeping) {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .model
+            .get(id)
+            .is_some_and(|t| t.sleeping)
+        {
             self.wake_tab(id);
         }
         {
@@ -421,6 +522,16 @@ impl Shared {
 
     // ---- navigation (active tab unless stated) ----
 
+    /// Private-window errors log the window kind only — never a URL/title
+    /// or a wry error that could embed one (T-04-01).
+    fn log_create_error(&self, what: &str, e: anyhow::Error) {
+        if self.0.lock().unwrap().kind == WindowKind::Private {
+            tracing::error!("{what} (private window)");
+        } else {
+            tracing::error!("{what}: {e}");
+        }
+    }
+
     fn navigate(&self, input: &str) {
         let Some(id) = self.active_id() else { return };
         let url = resolve_input(input);
@@ -431,7 +542,9 @@ impl Shared {
         let is_active = self.active_id() == Some(id);
         {
             let mut state = self.0.lock().unwrap();
-            let Some(tab) = state.model.get_mut(id) else { return };
+            let Some(tab) = state.model.get_mut(id) else {
+                return;
+            };
             tab.url = url.clone();
             tab.secure = is_secure(&url);
             tab.loading = true;
@@ -524,7 +637,9 @@ impl Shared {
     fn fail(&self, id: TabId) {
         let failed = {
             let mut state = self.0.lock().unwrap();
-            let Some(tab) = state.model.get_mut(id) else { return };
+            let Some(tab) = state.model.get_mut(id) else {
+                return;
+            };
             tab.loading = false;
             tab.title = "Can't reach this page".into();
             tab.favicon = None;
@@ -568,13 +683,17 @@ impl Shared {
                 .and_then(|p| p.view.as_ref())
                 .and_then(|v| v.url().ok())
                 .filter(|u| !u.is_empty() && u != "about:blank");
-            let (back, forward) = page.and_then(|p| p.view.as_ref()).map_or((false, false), |v| {
-                (
-                    v.can_go_back().unwrap_or(false),
-                    v.can_go_forward().unwrap_or(false),
-                )
-            });
-            let Some(tab) = state.model.get_mut(id) else { return };
+            let (back, forward) = page
+                .and_then(|p| p.view.as_ref())
+                .map_or((false, false), |v| {
+                    (
+                        v.can_go_back().unwrap_or(false),
+                        v.can_go_forward().unwrap_or(false),
+                    )
+                });
+            let Some(tab) = state.model.get_mut(id) else {
+                return;
+            };
             tab.loading = false;
             if let Some(url) = live_url {
                 tab.secure = is_secure(&url);
@@ -591,7 +710,13 @@ impl Shared {
             self.emit_active();
         }
         // Wake/restore: re-apply the saved scroll position once committed.
-        let restore = self.0.lock().unwrap().pages.get_mut(&id).and_then(|p| p.restore_scroll.take());
+        let restore = self
+            .0
+            .lock()
+            .unwrap()
+            .pages
+            .get_mut(&id)
+            .and_then(|p| p.restore_scroll.take());
         if let Some(y) = restore {
             self.with_page(id, |view| {
                 let _ = view.evaluate_script(&format!("window.scrollTo(0,{y})"));
@@ -607,7 +732,9 @@ impl Shared {
         }
         {
             let mut state = self.0.lock().unwrap();
-            let Some(tab) = state.model.get_mut(id) else { return };
+            let Some(tab) = state.model.get_mut(id) else {
+                return;
+            };
             tab.title = title.clone();
         }
         self.emit_tabs();
@@ -665,7 +792,9 @@ impl Shared {
         let now = Instant::now();
         let eligible = {
             let state = self.0.lock().unwrap();
-            let Some(tab) = state.model.get(id) else { return };
+            let Some(tab) = state.model.get(id) else {
+                return;
+            };
             let probe = probe.as_ref();
             // Probe is advisory only; its scroll value is a hint (already
             // captured before any drop, order per reversibility gate 2).
@@ -690,7 +819,9 @@ impl Shared {
         if state.model.active_id() == Some(id) {
             return;
         }
-        let Some(tab) = state.model.get_mut(id) else { return };
+        let Some(tab) = state.model.get_mut(id) else {
+            return;
+        };
         if tab.sleeping {
             return;
         }
@@ -713,11 +844,18 @@ impl Shared {
     fn wake_tab(&self, id: TabId) {
         let (window, size, url, scroll_y) = {
             let state = self.0.lock().unwrap();
-            let Some(tab) = state.model.get(id) else { return };
+            let Some(tab) = state.model.get(id) else {
+                return;
+            };
             if !tab.sleeping {
                 return;
             }
-            (state.window.clone(), state.size, tab.url.clone(), tab.scroll_y)
+            (
+                state.window.clone(),
+                state.size,
+                tab.url.clone(),
+                tab.scroll_y,
+            )
         };
         let Some(window) = window else { return };
         match self.create_page(&window, size, id) {
@@ -733,7 +871,7 @@ impl Shared {
                     page.restore_scroll = Some(scroll_y);
                 }
             }
-            Err(e) => tracing::error!("failed to recreate sleeping tab webview: {e}"),
+            Err(e) => self.log_create_error("failed to recreate sleeping tab webview", e),
         }
         if !url.is_empty() {
             self.navigate_to(id, url);
@@ -764,7 +902,8 @@ impl Shared {
                 .filter(|t| {
                     state.pages.get(&t.id).is_some_and(|p| {
                         p.view.is_some()
-                            && p.last_probe_at.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5))
+                            && p.last_probe_at
+                                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5))
                     })
                 })
                 .map(|t| t.id)
@@ -783,12 +922,20 @@ impl Shared {
     fn on_favicon_message(&self, id: TabId, url: Option<String>) {
         {
             let mut state = self.0.lock().unwrap();
-            let Some(tab) = state.model.get_mut(id) else { return };
+            let Some(tab) = state.model.get_mut(id) else {
+                return;
+            };
             tab.favicon = url.filter(|s| !s.is_empty());
         }
         self.emit_tabs();
         if self.active_id() == Some(id) {
-            let fav = self.0.lock().unwrap().model.get(id).and_then(|t| t.favicon.clone());
+            let fav = self
+                .0
+                .lock()
+                .unwrap()
+                .model
+                .get(id)
+                .and_then(|t| t.favicon.clone());
             self.emit(&ChromeEvent::FaviconChanged { url: fav });
         }
     }
@@ -802,7 +949,9 @@ impl Shared {
         let snapped = snap_zoom(percent);
         {
             let mut state = self.0.lock().unwrap();
-            let Some(tab) = state.model.get_mut(id) else { return };
+            let Some(tab) = state.model.get_mut(id) else {
+                return;
+            };
             tab.zoom = snapped;
         }
         self.with_page(id, |view| {
@@ -817,11 +966,16 @@ impl Shared {
     fn zoom_step(&self, in_step: bool) {
         let (Some(id), Some(current)) = (
             self.active_id(),
-            self.active_id().and_then(|id| self.0.lock().unwrap().model.get(id).map(|t| t.zoom)),
+            self.active_id()
+                .and_then(|id| self.0.lock().unwrap().model.get(id).map(|t| t.zoom)),
         ) else {
             return;
         };
-        let next = if in_step { next_zoom_in(current) } else { next_zoom_out(current) };
+        let next = if in_step {
+            next_zoom_in(current)
+        } else {
+            next_zoom_out(current)
+        };
         self.set_zoom(id, next);
     }
 
@@ -856,7 +1010,10 @@ impl Shared {
         }
         let rows = cheat_sheet_rows()
             .into_iter()
-            .map(|r| ShortcutRow { glyph: r.glyph, label: r.label })
+            .map(|r| ShortcutRow {
+                glyph: r.glyph,
+                label: r.label,
+            })
             .collect();
         self.emit(&ChromeEvent::CheatSheetOpened { rows });
     }
@@ -889,7 +1046,8 @@ impl Shared {
     fn focus_address_js(&self) {
         let state = self.0.lock().unwrap();
         if let Some(chrome) = &state.chrome {
-            let _ = chrome.evaluate_script("window.__lume_focus_address && window.__lume_focus_address()");
+            let _ = chrome
+                .evaluate_script("window.__lume_focus_address && window.__lume_focus_address()");
         }
     }
 
@@ -987,7 +1145,8 @@ impl Shared {
                     self.set_zoom(id, ACTUAL_SIZE);
                 }
             }
-            // Plan 04 owns WindowKind::Private creation.
+            // Handled in main.rs (needs the event-loop target to build a
+            // whole new tao window); here it is a deliberate no-op.
             ShortcutAction::NewPrivateWindow => {}
             ShortcutAction::ToggleCheatSheet => self.toggle_cheat_sheet(),
         }
@@ -1003,9 +1162,13 @@ impl Shared {
             let (deadline_hit, committed) = {
                 let mut s = self.0.lock().unwrap();
                 let loading = s.model.get(id).is_some_and(|t| t.loading);
-                let Some(page) = s.pages.get_mut(&id) else { continue };
+                let Some(page) = s.pages.get_mut(&id) else {
+                    continue;
+                };
                 let hit = loading
-                    && page.load_started.is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT);
+                    && page
+                        .load_started
+                        .is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT);
                 if hit && page.committed {
                     page.load_started = Some(Instant::now());
                 }
@@ -1063,8 +1226,26 @@ fn stop_page(page: Option<&WebView>) {
     }
 }
 
+/// The one shared non-persistent store for a private window (macOS seam;
+/// other platforms rely on wry's per-webview incognito store — see the
+/// spike note on [`PrivateStore`]).
+#[cfg(target_os = "macos")]
+fn make_private_store(kind: WindowKind) -> Option<PrivateStore> {
+    if kind != WindowKind::Private {
+        return None;
+    }
+    let mtm = objc2::MainThreadMarker::new()?;
+    Some(unsafe { objc2_web_kit::WKWebsiteDataStore::nonPersistentDataStore(mtm) })
+}
+
 fn build_child(builder: WebViewBuilder, window: &Window, bounds: Rect) -> Result<WebView> {
-    #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
     {
         let _ = bounds;
         let vbox = window
@@ -1072,9 +1253,18 @@ fn build_child(builder: WebViewBuilder, window: &Window, bounds: Rect) -> Result
             .expect("tao window must have a default vbox on Unix");
         builder.build_gtk(vbox).map_err(Into::into)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     {
-        builder.with_bounds(bounds).build_as_child(window).map_err(Into::into)
+        builder
+            .with_bounds(bounds)
+            .build_as_child(window)
+            .map_err(Into::into)
     }
 }
 
@@ -1100,7 +1290,9 @@ fn valid_restored_url(url: &str) -> bool {
     if url.is_empty() {
         return true;
     }
-    let Ok(parsed) = url::Url::parse(url) else { return false };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
     match parsed.scheme() {
         "http" | "https" => parsed.host().is_some(),
         "file" => true,
@@ -1121,10 +1313,18 @@ fn restore_plan(snapshot: &SessionSnapshot) -> (Vec<super::tabs::TabState>, Opti
         }
         let mut tab = super::tabs::TabState::new(TabId(row.tab_id));
         tab.url = row.url.clone();
-        tab.title = if row.title.is_empty() { "New Tab".into() } else { row.title.clone() };
+        tab.title = if row.title.is_empty() {
+            "New Tab".into()
+        } else {
+            row.title.clone()
+        };
         tab.favicon = row.favicon_url.clone();
         tab.favicon_bytes = row.favicon.clone();
-        tab.scroll_y = if row.scroll_y.is_finite() { row.scroll_y.max(0.0) } else { 0.0 };
+        tab.scroll_y = if row.scroll_y.is_finite() {
+            row.scroll_y.max(0.0)
+        } else {
+            0.0
+        };
         tab.secure = is_secure(&tab.url);
         tab.mark_sleeping();
         tabs.push(tab);
@@ -1193,28 +1393,56 @@ impl Drop for BrowserWindow {
     }
 }
 
+/// Open a new private window (⌘⇧N): its own tao window, its own shared
+/// non-persistent store, no session writer, no restore (D-15). Called
+/// repeatedly for independent private windows.
+pub fn open_private_window<T: 'static>(target: &EventLoopWindowTarget<T>) -> Result<BrowserWindow> {
+    BrowserWindow::new_with_kind(target, WindowKind::Private)
+}
+
 impl BrowserWindow {
     pub fn new<T: 'static>(target: &EventLoopWindowTarget<T>) -> Result<Self> {
+        Self::new_with_kind(target, WindowKind::Normal)
+    }
+
+    /// Kind is chosen once here and drives store selection, session
+    /// persistence, restore, chrome payload and title for the window's
+    /// whole life (T-04-02).
+    pub fn new_with_kind<T: 'static>(
+        target: &EventLoopWindowTarget<T>,
+        kind: WindowKind,
+    ) -> Result<Self> {
+        let title = match kind {
+            WindowKind::Normal => "Lume",
+            WindowKind::Private => "Lume — Private",
+        };
         let window = Arc::new(
             WindowBuilder::new()
-                .with_title("Lume")
+                .with_title(title)
                 .with_inner_size(LogicalSize::new(1024.0, 768.0))
                 .with_min_inner_size(LogicalSize::new(480.0, 320.0))
                 .build(target)?,
         );
         let size = window.inner_size();
-        // Writer thread spawn + launch restore (tao has no `resumed` handler
-        // in 0.38 — see 01-01 deviation; BrowserWindow::new runs at launch).
-        let db_path = default_db_path();
-        let writer = db_path.clone().map(spawn_session_writer);
+        // Writer thread spawn + launch restore are NORMAL-window only
+        // (tao has no `resumed` handler in 0.38 — see 01-01 deviation;
+        // BrowserWindow::new runs at launch). A private window never
+        // spawns a writer and never reads the session DB.
+        let (writer, db_path) = match kind {
+            WindowKind::Normal => {
+                let db_path = default_db_path();
+                (db_path.clone().map(spawn_session_writer), db_path)
+            }
+            WindowKind::Private => (None, None),
+        };
         let writer_tx = writer.as_ref().and_then(|w| w.sender());
-        let shared = Shared::new(window.clone(), size, WindowKind::Normal, writer_tx);
+        let shared = Shared::new(window.clone(), size, kind, writer_tx);
 
         let ipc = shared.clone();
         let chrome = build_child(
             WebViewBuilder::new()
                 .with_custom_protocol("lume".into(), chrome_protocol)
-                .with_url("lume://chrome/chrome.html")
+                .with_url(chrome_url(kind))
                 .with_background_color((236, 236, 236, 255))
                 .with_ipc_handler(move |request: Request<String>| {
                     if let Some(cmd) = parse_command(request.body()) {
@@ -1225,13 +1453,20 @@ impl BrowserWindow {
             chrome_bounds(size),
         )?;
         shared.0.lock().unwrap().chrome = Some(chrome);
+        shared.emit(&ChromeEvent::WindowKindChanged {
+            private: kind == WindowKind::Private,
+        });
 
         let win = Self {
-            kind: WindowKind::Normal,
+            kind,
             window,
             shared,
             writer,
         };
+        if kind == WindowKind::Private {
+            win.shared.open_tab(false);
+            return Ok(win);
+        }
         let restored = db_path
             .as_deref()
             .and_then(load_snapshot_from)
@@ -1241,6 +1476,24 @@ impl BrowserWindow {
             None => win.shared.open_tab(false),
         }
         Ok(win)
+    }
+
+    /// Close this tao window without a confirmation (D-15: closing a
+    /// private window discards it immediately). tao 0.38 has no
+    /// `Window::close`, so macOS closes via the NSWindow seam; other
+    /// platforms hide (registry removal + drop finish the job there).
+    pub fn request_close(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            use tao::platform::macos::WindowExtMacOS;
+            let ns_ptr = self.window.ns_window() as *const objc2_app_kit::NSWindow;
+            if !ns_ptr.is_null() {
+                let ns_window: &objc2_app_kit::NSWindow = unsafe { &*ns_ptr };
+                ns_window.close();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.window.set_visible(false);
     }
 
     pub fn window_id(&self) -> WindowId {
@@ -1264,7 +1517,11 @@ impl BrowserWindow {
         let mut state = self.shared.0.lock().unwrap();
         state.size = size;
         if let Some(chrome) = &state.chrome {
-            let bounds = if state.cheat_open { full_bounds(size) } else { chrome_bounds(size) };
+            let bounds = if state.cheat_open {
+                full_bounds(size)
+            } else {
+                chrome_bounds(size)
+            };
             let _ = chrome.set_bounds(bounds);
         }
         for page in state.pages.values() {
@@ -1314,6 +1571,25 @@ mod tests {
     }
 
     #[test]
+    fn store_kind_predicate_per_window_kind() {
+        // T-04-02: private never gets the persistent store, normal never
+        // gets the non-persistent one — decided by kind alone.
+        assert_eq!(
+            store_kind_for(WindowKind::Private),
+            StoreKind::NonPersistent
+        );
+        assert_eq!(
+            store_kind_for(WindowKind::Normal),
+            StoreKind::DefaultPersistent
+        );
+        assert_eq!(
+            chrome_url(WindowKind::Private),
+            "lume://chrome/chrome.html?private=1"
+        );
+        assert_eq!(chrome_url(WindowKind::Normal), "lume://chrome/chrome.html");
+    }
+
+    #[test]
     fn restore_plan_order_active_and_validation() {
         let snap = SessionSnapshot {
             window_id: "w".into(),
@@ -1323,11 +1599,14 @@ mod tests {
                 row(1, 0, "https://a.example/", false),
                 row(3, 2, "javascript:alert(1)", false), // corrupt: skipped
                 row(1, 3, "https://dup.example/", false), // duplicate id: skipped
-                row(4, 4, "", false),                      // new-tab row: kept
+                row(4, 4, "", false),                    // new-tab row: kept
             ],
         };
         let (tabs, active) = restore_plan(&snap);
-        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![TabId(1), TabId(2), TabId(4)]);
+        assert_eq!(
+            tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![TabId(1), TabId(2), TabId(4)]
+        );
         assert_eq!(active, Some(TabId(2)));
         // All start sleeping; only the active is woken by the caller.
         assert!(tabs.iter().all(|t| t.sleeping && !t.live));
@@ -1340,7 +1619,10 @@ mod tests {
         let snap = SessionSnapshot {
             window_id: "w".into(),
             active_tab_id: Some(9),
-            tabs: vec![row(1, 0, "https://a.example/", true), row(2, 1, "https://b.example/", false)],
+            tabs: vec![
+                row(1, 0, "https://a.example/", true),
+                row(2, 1, "https://b.example/", false),
+            ],
         };
         assert_eq!(restore_plan(&snap).1, Some(TabId(1)));
         // Neither -> first tab.
@@ -1351,7 +1633,11 @@ mod tests {
         };
         assert_eq!(restore_plan(&snap2).1, Some(TabId(5)));
         // Empty snapshot -> no tabs (caller opens a fresh new-tab).
-        let snap3 = SessionSnapshot { window_id: "w".into(), active_tab_id: None, tabs: vec![] };
+        let snap3 = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: None,
+            tabs: vec![],
+        };
         assert!(restore_plan(&snap3).0.is_empty());
     }
 }
