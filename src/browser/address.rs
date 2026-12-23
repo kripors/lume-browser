@@ -17,10 +17,10 @@ pub fn resolve_input(input: &str) -> String {
 
     let lower = input.to_ascii_lowercase();
     if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("file:") {
-        if let Ok(url) = Url::parse(input) {
-            if url.host().is_some() || url.scheme() == "file" {
-                return url.to_string();
-            }
+        if let Ok(url) = Url::parse(input)
+            && (url.host().is_some() || url.scheme() == "file")
+        {
+            return url.to_string();
         }
         return search_url(input);
     }
