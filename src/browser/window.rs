@@ -16,6 +16,10 @@ use wry::{Rect, WebView, WebViewBuilder};
 use wry::WebViewBuilderExtUnix;
 
 use super::address::{display_url, is_secure, resolve_input};
+use super::session::{
+    Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from, mark_dirty as session_mark_dirty,
+    spawn_session_writer,
+};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
 use super::shortcuts::{ShortcutAction, cheat_sheet_rows};
 use super::sleep::{PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible, sleep_threshold};
@@ -100,6 +104,10 @@ struct State {
     cheat_open: bool,
     address_focused: bool,
     close_requested: bool,
+    kind: WindowKind,
+    window_id: String,
+    writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
+    debouncer: Debouncer,
 }
 
 #[derive(Clone)]
@@ -109,7 +117,12 @@ impl Shared {
     // State is main-thread-affine (wry WebViews are !Send); every access is
     // on the tao main thread, so Arc is used purely as a shared handle.
     #[allow(clippy::arc_with_non_send_sync)]
-    fn new(window: Arc<Window>, size: PhysicalSize<u32>) -> Self {
+    fn new(
+        window: Arc<Window>,
+        size: PhysicalSize<u32>,
+        kind: WindowKind,
+        writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
+    ) -> Self {
         Self(Arc::new(Mutex::new(State {
             chrome: None,
             window: Some(window),
@@ -119,7 +132,74 @@ impl Shared {
             cheat_open: false,
             address_focused: false,
             close_requested: false,
+            kind,
+            window_id: uuid::Uuid::new_v4().to_string(),
+            writer_tx,
+            debouncer: Debouncer::new(Duration::from_secs(1)),
         })))
+    }
+
+    fn build_snapshot(state: &State) -> SessionSnapshot {
+        let active = state.model.active_id();
+        SessionSnapshot {
+            window_id: state.window_id.clone(),
+            active_tab_id: active.map(|i| i.0),
+            tabs: state
+                .model
+                .tabs()
+                .iter()
+                .enumerate()
+                .map(|(i, t)| TabRow {
+                    tab_id: t.id.0,
+                    position: i as u64,
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    favicon: t.favicon_bytes.clone(),
+                    favicon_url: t.favicon.clone(),
+                    scroll_y: t.scroll_y,
+                    was_active: Some(t.id) == active,
+                })
+                .collect(),
+        }
+    }
+
+    /// Single persistence choke point: every mutation site calls this; it
+    /// builds the snapshot and goes through the debouncer + private guard
+    /// in session.rs. Dispatch happens off-lock (channel send only).
+    fn mark_dirty(&self) {
+        let dispatch = {
+            let mut state = self.0.lock().unwrap();
+            if state.kind == WindowKind::Private {
+                return;
+            }
+            let snapshot = Self::build_snapshot(&state);
+            let kind = state.kind;
+            session_mark_dirty(&mut state.debouncer, kind, snapshot, Instant::now())
+        };
+        if let Some(snapshot) = dispatch {
+            self.dispatch(snapshot);
+        }
+    }
+
+    fn dispatch(&self, snapshot: SessionSnapshot) {
+        if let Some(tx) = self.0.lock().unwrap().writer_tx.clone() {
+            let _ = tx.send(snapshot);
+        }
+    }
+
+    /// Flush any debounced snapshot now (quit path via BrowserWindow::drop).
+    fn flush_pending(&self) {
+        let pending = self.0.lock().unwrap().debouncer.take_pending();
+        if let Some(snapshot) = pending {
+            self.dispatch(snapshot);
+        }
+    }
+
+    fn dispatch_due(&self) {
+        let due = self.0.lock().unwrap().debouncer.take_due(Instant::now());
+        if let Some(snapshot) = due {
+            self.dispatch(snapshot);
+        }
     }
 
     fn emit(&self, event: &ChromeEvent) {
@@ -234,6 +314,7 @@ impl Shared {
         if focus_address {
             self.focus_address_js();
         }
+        self.mark_dirty();
     }
 
     fn create_page(&self, window: &Window, size: PhysicalSize<u32>, id: TabId) -> Result<WebView> {
@@ -279,6 +360,7 @@ impl Shared {
         if self.0.lock().unwrap().model.should_close_window() {
             // Closing the last tab closes the window; main loop exits on poll.
             self.0.lock().unwrap().close_requested = true;
+            self.mark_dirty();
             return;
         }
         self.sync_visibility();
@@ -287,6 +369,7 @@ impl Shared {
         }
         self.emit_tabs();
         self.emit_active();
+        self.mark_dirty();
     }
 
     fn activate_tab(&self, id: TabId) {
@@ -316,12 +399,14 @@ impl Shared {
         self.emit(&ChromeEvent::TabActivated { tab_id: id.0 });
         self.emit_tabs();
         self.emit_active();
+        self.mark_dirty();
     }
 
     fn move_tab(&self, id: TabId, to_index: usize) {
         let ok = self.0.lock().unwrap().model.move_tab(id, to_index);
         if ok {
             self.emit_tabs();
+            self.mark_dirty();
         }
     }
 
@@ -370,6 +455,7 @@ impl Shared {
         if is_active {
             self.emit_active();
         }
+        self.mark_dirty();
     }
 
     fn reload_tab(&self, id: TabId) {
@@ -512,6 +598,7 @@ impl Shared {
             });
         }
         self.extract_favicon(id);
+        self.mark_dirty();
     }
 
     fn on_title_changed(&self, id: TabId, title: String) {
@@ -527,6 +614,7 @@ impl Shared {
         if self.active_id() == Some(id) {
             self.emit(&ChromeEvent::TitleChanged { title });
         }
+        self.mark_dirty();
     }
 
     fn extract_favicon(&self, id: TabId) {
@@ -559,10 +647,13 @@ impl Shared {
         if body.contains("scroll_y")
             && let Some(y) = decode_scroll(body)
         {
-            let mut state = self.0.lock().unwrap();
-            if let Some(tab) = state.model.get_mut(id) {
-                tab.scroll_y = y;
+            {
+                let mut state = self.0.lock().unwrap();
+                if let Some(tab) = state.model.get_mut(id) {
+                    tab.scroll_y = y;
+                }
             }
+            self.mark_dirty();
             return;
         }
         if parse_command(body) == Some(ChromeCommand::Retry) || body.trim() == "retry" {
@@ -614,6 +705,7 @@ impl Shared {
         }
         drop(state);
         self.emit_tabs();
+        self.mark_dirty();
     }
 
     /// Recreate a sleeping tab's webview at its saved URL; scroll is
@@ -904,6 +996,7 @@ impl Shared {
     /// Per-tick hook: commit-timeout failure detection + active-tab progress.
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
+        self.dispatch_due();
         self.sweep_sleep_eligible();
         let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
         for id in tab_ids {
@@ -1000,11 +1093,104 @@ fn chrome_protocol(_id: wry::WebViewId, request: Request<Vec<u8>>) -> Response<C
         .expect("static response headers are valid")
 }
 
+/// T-03-03: a restored URL is loadable only if it re-validates as an
+/// http/https/file URL with a host (or is empty = new-tab). Anything else
+/// (crafted DB rows, `javascript:`…) is skipped, never loaded.
+fn valid_restored_url(url: &str) -> bool {
+    if url.is_empty() {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    match parsed.scheme() {
+        "http" | "https" => parsed.host().is_some(),
+        "file" => true,
+        _ => false,
+    }
+}
+
+/// Pure restore planning: order preserved, corrupt/duplicate rows skipped,
+/// every tab starts sleeping (caller wakes only the active one, D-13).
+fn restore_plan(snapshot: &SessionSnapshot) -> (Vec<super::tabs::TabState>, Option<TabId>) {
+    let mut tabs: Vec<super::tabs::TabState> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rows: Vec<&TabRow> = snapshot.tabs.iter().collect();
+    rows.sort_by_key(|r| r.position);
+    for row in rows {
+        if !seen.insert(row.tab_id) || !valid_restored_url(&row.url) {
+            continue;
+        }
+        let mut tab = super::tabs::TabState::new(TabId(row.tab_id));
+        tab.url = row.url.clone();
+        tab.title = if row.title.is_empty() { "New Tab".into() } else { row.title.clone() };
+        tab.favicon = row.favicon_url.clone();
+        tab.favicon_bytes = row.favicon.clone();
+        tab.scroll_y = if row.scroll_y.is_finite() { row.scroll_y.max(0.0) } else { 0.0 };
+        tab.secure = is_secure(&tab.url);
+        tab.mark_sleeping();
+        tabs.push(tab);
+    }
+    let active = snapshot
+        .active_tab_id
+        .map(TabId)
+        .filter(|id| tabs.iter().any(|t| t.id == *id))
+        .or_else(|| {
+            snapshot
+                .tabs
+                .iter()
+                .find(|r| r.was_active)
+                .map(|r| TabId(r.tab_id))
+                .filter(|id| tabs.iter().any(|t| t.id == *id))
+        })
+        .or_else(|| tabs.first().map(|t| t.id));
+    (tabs, active)
+}
+
+impl Shared {
+    /// SHELL-05 restore: rebuild the model in stored order; recreate a
+    /// webview ONLY for the previously active tab, all others stay sleeping.
+    fn restore_session(&self, snapshot: SessionSnapshot) {
+        use super::tabs::TabState;
+        let (tabs, active): (Vec<TabState>, Option<TabId>) = restore_plan(&snapshot);
+        if tabs.is_empty() {
+            self.open_tab(false);
+            return;
+        }
+        {
+            let mut state = self.0.lock().unwrap();
+            for tab in &tabs {
+                state.pages.entry(tab.id).or_default();
+            }
+            state.model.restore(tabs, active);
+        }
+        if let Some(id) = active {
+            self.wake_tab(id);
+            let _ = self.0.lock().unwrap().model.activate(id);
+            self.emit(&ChromeEvent::TabActivated { tab_id: id.0 });
+        }
+        self.sync_visibility();
+        self.emit_tabs();
+        self.emit_active();
+        self.mark_dirty();
+    }
+}
+
 pub struct BrowserWindow {
     #[allow(dead_code)]
     kind: WindowKind,
     window: Arc<Window>,
     shared: Shared,
+    writer: Option<SessionWriter>,
+}
+
+impl Drop for BrowserWindow {
+    fn drop(&mut self) {
+        // Quit path: flush the debounced snapshot before the writer joins,
+        // so relaunch sees the last state (kill -9 bound: ~1s, see session.rs).
+        self.shared.flush_pending();
+        if let Some(writer) = self.writer.take() {
+            writer.shutdown();
+        }
+    }
 }
 
 impl BrowserWindow {
@@ -1017,7 +1203,12 @@ impl BrowserWindow {
                 .build(target)?,
         );
         let size = window.inner_size();
-        let shared = Shared::new(window.clone(), size);
+        // Writer thread spawn + launch restore (tao has no `resumed` handler
+        // in 0.38 — see 01-01 deviation; BrowserWindow::new runs at launch).
+        let db_path = default_db_path();
+        let writer = db_path.clone().map(spawn_session_writer);
+        let writer_tx = writer.as_ref().and_then(|w| w.sender());
+        let shared = Shared::new(window.clone(), size, WindowKind::Normal, writer_tx);
 
         let ipc = shared.clone();
         let chrome = build_child(
@@ -1039,8 +1230,16 @@ impl BrowserWindow {
             kind: WindowKind::Normal,
             window,
             shared,
+            writer,
         };
-        win.shared.open_tab(false);
+        let restored = db_path
+            .as_deref()
+            .and_then(load_snapshot_from)
+            .filter(|s| !s.tabs.is_empty());
+        match restored {
+            Some(snapshot) => win.shared.restore_session(snapshot),
+            None => win.shared.open_tab(false),
+        }
         Ok(win)
     }
 
@@ -1099,5 +1298,60 @@ mod tests {
         assert!(matches!(tiny.size, Size::Logical(s) if s.height == 0.0));
         assert!(matches!(chrome_bounds(size).size, Size::Logical(s) if s.height == 80.0));
         assert!(matches!(full_bounds(size).size, Size::Logical(s) if s.height == 768.0));
+    }
+
+    fn row(tab_id: u64, position: u64, url: &str, was_active: bool) -> TabRow {
+        TabRow {
+            tab_id,
+            position,
+            url: url.into(),
+            title: format!("t{tab_id}"),
+            favicon: Vec::new(),
+            favicon_url: None,
+            scroll_y: 10.0,
+            was_active,
+        }
+    }
+
+    #[test]
+    fn restore_plan_order_active_and_validation() {
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(2),
+            tabs: vec![
+                row(2, 1, "https://b.example/", true),
+                row(1, 0, "https://a.example/", false),
+                row(3, 2, "javascript:alert(1)", false), // corrupt: skipped
+                row(1, 3, "https://dup.example/", false), // duplicate id: skipped
+                row(4, 4, "", false),                      // new-tab row: kept
+            ],
+        };
+        let (tabs, active) = restore_plan(&snap);
+        assert_eq!(tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![TabId(1), TabId(2), TabId(4)]);
+        assert_eq!(active, Some(TabId(2)));
+        // All start sleeping; only the active is woken by the caller.
+        assert!(tabs.iter().all(|t| t.sleeping && !t.live));
+        assert_eq!(tabs[0].scroll_y, 10.0);
+    }
+
+    #[test]
+    fn restore_plan_active_fallbacks() {
+        // active_tab_id pointing at a skipped row -> was_active row wins.
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(9),
+            tabs: vec![row(1, 0, "https://a.example/", true), row(2, 1, "https://b.example/", false)],
+        };
+        assert_eq!(restore_plan(&snap).1, Some(TabId(1)));
+        // Neither -> first tab.
+        let snap2 = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: None,
+            tabs: vec![row(5, 0, "https://a.example/", false)],
+        };
+        assert_eq!(restore_plan(&snap2).1, Some(TabId(5)));
+        // Empty snapshot -> no tabs (caller opens a fresh new-tab).
+        let snap3 = SessionSnapshot { window_id: "w".into(), active_tab_id: None, tabs: vec![] };
+        assert!(restore_plan(&snap3).0.is_empty());
     }
 }

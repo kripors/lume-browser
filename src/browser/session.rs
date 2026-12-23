@@ -199,9 +199,6 @@ impl Debouncer {
         self.pending.take()
     }
 
-    pub fn has_pending(&self) -> bool {
-        self.pending.is_some()
-    }
 }
 
 /// The single persistence choke point (Plan 04's private guard lives here).
@@ -264,8 +261,8 @@ pub fn spawn_session_writer(path: PathBuf) -> SessionWriter {
 }
 
 impl SessionWriter {
-    pub fn send(&self, snapshot: SessionSnapshot) -> bool {
-        self.tx.as_ref().is_some_and(|tx| tx.send(snapshot).is_ok())
+    pub fn sender(&self) -> Option<mpsc::Sender<SessionSnapshot>> {
+        self.tx.clone()
     }
 
     pub fn shutdown(mut self) {
@@ -360,7 +357,7 @@ mod tests {
         let (dir, db) = temp_db();
         let snap = sample();
         let writer = spawn_session_writer(db.clone());
-        assert!(writer.send(snap.clone()));
+        assert!(writer.sender().unwrap().send(snap.clone()).is_ok());
         writer.shutdown();
         let loaded = load_snapshot_from(&db);
         assert_eq!(loaded, Some(snap));
@@ -373,7 +370,7 @@ mod tests {
         let now = Instant::now();
         assert!(mark_dirty(&mut deb, WindowKind::Private, sample(), now).is_none());
         assert!(mark_dirty(&mut deb, WindowKind::Private, sample(), now + Duration::from_secs(5)).is_none());
-        assert!(!deb.has_pending());
+        assert!(deb.take_pending().is_none());
         assert!(deb.take_due(now + Duration::from_secs(60)).is_none());
     }
 
