@@ -1291,6 +1291,24 @@ impl Shared {
                     zoom_factor(zoom_percent),
                     super::driver::trusted::primary_height_physical(scale),
                 );
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "lume trusted click: client=({client_x},{client_y}) bounds=({},{}) origin=({},{}) scale={scale} zoom={} primary_phys={} -> point={point:?}",
+                    bounds.x,
+                    bounds.y,
+                    origin.x,
+                    origin.y,
+                    zoom_factor(zoom_percent),
+                    super::driver::trusted::primary_height_physical(scale),
+                );
+                // A click posted to an inactive window only activates
+                // it (observed: no hit lands); focus our own window
+                // and page webview first. Trusted posts only run on
+                // the visible active tab, never another app's window.
+                window.set_focus();
+                self.with_page(tab, |view| {
+                    let _ = view.focus();
+                });
                 super::driver::trusted::trusted_click(point)
             }
             TrustedPost::Type {

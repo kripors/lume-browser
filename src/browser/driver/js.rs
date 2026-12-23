@@ -901,9 +901,20 @@ impl PageDriver for JsPageDriver {
                     allow_newline: multiline,
                 },
             )?;
-            let readback = self
+            // CGEvent delivery is asynchronous: poll the read-back on
+            // the caller thread (never the main thread) until the
+            // typed text lands or the bound elapses.
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut readback = self
                 .read_value(tab, r)
                 .ok_or_else(|| DriverError::Js("trusted fill: missing readback".into()))?;
+            while readback.trim() != effective.trim() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                match self.read_value(tab, r) {
+                    Some(v) => readback = v,
+                    None => break,
+                }
+            }
             check_fill_readback(&effective, &readback, true)?;
             let evidence = self.wait_for_evidence(tab, href_before);
             if let (Some(pre), Some(late)) = (pre_fill, self.read_value(tab, r)) {
