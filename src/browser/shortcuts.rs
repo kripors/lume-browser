@@ -56,7 +56,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
     s(ShortcutAction::ZoomIn, "Zoom In", "⌘+"),
     s(ShortcutAction::ZoomOut, "Zoom Out", "⌘−"),
     s(ShortcutAction::ActualSize, "Actual Size", "⌘0"),
-    s(ShortcutAction::NewPrivateWindow, "New Private Window", "⌘⇧N"),
+    s(
+        ShortcutAction::NewPrivateWindow,
+        "New Private Window",
+        "⌘⇧N",
+    ),
     s(ShortcutAction::ToggleCheatSheet, "Keyboard Shortcuts", "⌘/"),
 ];
 
@@ -117,7 +121,10 @@ pub fn lookup(key: char, command: bool, shift: bool) -> Option<ShortcutAction> {
         _ => return None,
     };
     // Every returned action must exist in the table.
-    SHORTCUTS.iter().any(|sc| sc.action == action).then_some(action)
+    SHORTCUTS
+        .iter()
+        .any(|sc| sc.action == action)
+        .then_some(action)
 }
 
 #[cfg(test)]
@@ -141,7 +148,10 @@ mod tests {
             ("⌘/", "Keyboard Shortcuts"),
         ];
         let rows = cheat_sheet_rows();
-        let got: Vec<(&str, &str)> = rows.iter().map(|r| (r.glyph.as_str(), r.label.as_str())).collect();
+        let got: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.glyph.as_str(), r.label.as_str()))
+            .collect();
         assert_eq!(got, expected);
     }
 
@@ -153,7 +163,10 @@ mod tests {
             .filter(|s| matches!(s.action, ShortcutAction::SwitchToTab(_)))
             .count();
         assert_eq!(switch_entries, 9);
-        assert_eq!(cheat_sheet_rows().len(), SHORTCUTS.len() - switch_entries + 1);
+        assert_eq!(
+            cheat_sheet_rows().len(),
+            SHORTCUTS.len() - switch_entries + 1
+        );
         for sc in SHORTCUTS {
             if matches!(sc.action, ShortcutAction::SwitchToTab(_)) {
                 assert!(cheat_sheet_rows().iter().any(|r| r.label == sc.label));

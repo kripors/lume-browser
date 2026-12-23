@@ -15,14 +15,19 @@ pub const SLEEP_AFTER: Duration = Duration::from_secs(600);
 /// `LUME_SLEEP_AFTER_SECS` shortens it for manual UAT. Release builds ignore
 /// the env var entirely — no settings file/UI (D-08 preserved).
 pub fn sleep_threshold() -> Duration {
-    threshold_from_env(std::env::var("LUME_SLEEP_AFTER_SECS").ok().as_deref(), cfg!(debug_assertions))
+    threshold_from_env(
+        std::env::var("LUME_SLEEP_AFTER_SECS").ok().as_deref(),
+        cfg!(debug_assertions),
+    )
 }
 
 fn threshold_from_env(raw: Option<&str>, debug: bool) -> Duration {
     if !debug {
         return SLEEP_AFTER;
     }
-    raw.and_then(|s| s.trim().parse::<u64>().ok()).map(Duration::from_secs).unwrap_or(SLEEP_AFTER)
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(SLEEP_AFTER)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -34,7 +39,12 @@ pub struct SleepProbe {
 
 /// Pure predicate with injected clock: inactive >= threshold, not the active
 /// tab, and a clean probe. Probe absent/failed (None) => ineligible.
-pub fn is_sleep_eligible(tab: &TabState, active: Option<TabId>, probe: Option<&SleepProbe>, now: Instant) -> bool {
+pub fn is_sleep_eligible(
+    tab: &TabState,
+    active: Option<TabId>,
+    probe: Option<&SleepProbe>,
+    now: Instant,
+) -> bool {
     if tab.sleeping || !tab.live || active == Some(tab.id) {
         return false;
     }
@@ -65,7 +75,10 @@ pub fn decode_probe(body: &str) -> Option<SleepProbe> {
     Some(SleepProbe {
         playing_media: value.get("playing_media")?.as_bool()?,
         dirty_form: value.get("dirty_form")?.as_bool()?,
-        scroll_y: value.get("scroll_y").and_then(|s| s.as_f64()).unwrap_or(0.0),
+        scroll_y: value
+            .get("scroll_y")
+            .and_then(|s| s.as_f64())
+            .unwrap_or(0.0),
     })
 }
 
@@ -109,8 +122,24 @@ mod tests {
         // media playing / dirty form
         let mut tab = idle_tab(Duration::from_secs(3600));
         tab.last_active_at = now - Duration::from_secs(3600);
-        assert!(!is_sleep_eligible(&tab, Some(TabId(1)), Some(&SleepProbe { playing_media: true, ..clean }), now));
-        assert!(!is_sleep_eligible(&tab, Some(TabId(1)), Some(&SleepProbe { dirty_form: true, ..clean }), now));
+        assert!(!is_sleep_eligible(
+            &tab,
+            Some(TabId(1)),
+            Some(&SleepProbe {
+                playing_media: true,
+                ..clean
+            }),
+            now
+        ));
+        assert!(!is_sleep_eligible(
+            &tab,
+            Some(TabId(1)),
+            Some(&SleepProbe {
+                dirty_form: true,
+                ..clean
+            }),
+            now
+        ));
         // active tab never sleeps
         assert!(!is_sleep_eligible(&tab, Some(tab.id), Some(&clean), now));
         // probe absent/failed => ineligible
@@ -132,12 +161,28 @@ mod tests {
     #[test]
     fn decode_probe_envelopes() {
         let ok = r#"{"type":"sleep_probe","ok":true,"value":{"playing_media":true,"dirty_form":false,"scroll_y":12.5}}"#;
-        assert_eq!(decode_probe(ok), Some(SleepProbe { playing_media: true, dirty_form: false, scroll_y: 12.5 }));
-        assert_eq!(decode_probe(r#"{"type":"sleep_probe","ok":false,"error":"x"}"#), None);
+        assert_eq!(
+            decode_probe(ok),
+            Some(SleepProbe {
+                playing_media: true,
+                dirty_form: false,
+                scroll_y: 12.5
+            })
+        );
+        assert_eq!(
+            decode_probe(r#"{"type":"sleep_probe","ok":false,"error":"x"}"#),
+            None
+        );
         assert_eq!(decode_probe("not json"), None);
         assert_eq!(decode_probe(r#"{"type":"favicon","url":null}"#), None);
-        assert_eq!(decode_scroll(r#"{"type":"scroll_y","ok":true,"value":99}"#), Some(99.0));
-        assert_eq!(decode_scroll(r#"{"type":"scroll_y","ok":true,"value":-3}"#), Some(0.0));
+        assert_eq!(
+            decode_scroll(r#"{"type":"scroll_y","ok":true,"value":99}"#),
+            Some(99.0)
+        );
+        assert_eq!(
+            decode_scroll(r#"{"type":"scroll_y","ok":true,"value":-3}"#),
+            Some(0.0)
+        );
     }
 
     #[test]

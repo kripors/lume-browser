@@ -63,7 +63,9 @@ pub fn display_url(url: &str) -> String {
 
 /// D-12: secure iff HTTPS.
 pub fn is_secure(url: &str) -> bool {
-    Url::parse(url).map(|u| u.scheme() == "https").unwrap_or(false)
+    Url::parse(url)
+        .map(|u| u.scheme() == "https")
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -71,7 +73,11 @@ mod tests {
     use super::*;
 
     fn search_query(url: &str) -> Option<String> {
-        Url::parse(url).ok()?.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned())
+        Url::parse(url)
+            .ok()?
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned())
     }
 
     #[test]
@@ -97,10 +103,22 @@ mod tests {
 
     #[test]
     fn searches() {
-        for input in ["hello", "rust lang", "what is 2+2?", "javascript:void(0)", "ftp://example.com/x", "example .com", ""] {
+        for input in [
+            "hello",
+            "rust lang",
+            "what is 2+2?",
+            "javascript:void(0)",
+            "ftp://example.com/x",
+            "example .com",
+            "",
+        ] {
             let out = resolve_input(input);
             assert!(out.starts_with(SEARCH_BASE), "{input} -> {out}");
-            assert_eq!(search_query(&out).as_deref(), Some(input.trim()), "{input} -> {out}");
+            assert_eq!(
+                search_query(&out).as_deref(),
+                Some(input.trim()),
+                "{input} -> {out}"
+            );
         }
         // Percent-encoding: special chars must not break out of the q param.
         let out = resolve_input("a&b=c d");
@@ -113,7 +131,10 @@ mod tests {
         assert_eq!(display_url("https://www.example.com/a"), "example.com/a");
         assert_eq!(display_url("https://example.com/a"), "example.com/a");
         assert_eq!(display_url("http://example.com/a"), "http://example.com/a");
-        assert_eq!(display_url("https://www2.example.com/"), "www2.example.com/");
+        assert_eq!(
+            display_url("https://www2.example.com/"),
+            "www2.example.com/"
+        );
         assert_eq!(display_url("not a url"), "not a url");
     }
 
