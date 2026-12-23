@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tao::window::Window;
 
@@ -25,6 +25,16 @@ pub struct DriverCommand {
     pub tab: TabId,
     pub script: String,
     pub reply: mpsc::Sender<Result<String, DriverError>>,
+    /// Caller deadline (enqueue time + DRIVER_TIMEOUT). A command drained
+    /// after this instant must never be evaluated: the caller has already
+    /// been told it timed out, so evaluating would fire its side effects
+    /// (e.g. a click) after a reported failure.
+    pub deadline: Instant,
+}
+
+/// Pure expiry decision, unit-tested below.
+pub fn deadline_passed(deadline: Instant, now: Instant) -> bool {
+    now >= deadline
 }
 
 /// Cloneable handle: command sender + window for redraw-waking the loop.
@@ -58,8 +68,14 @@ impl JsPageDriver {
 
     fn dispatch(&self, tab: TabId, script: String) -> Result<String, DriverError> {
         let (reply, rx) = mpsc::channel();
+        let deadline = Instant::now() + DRIVER_TIMEOUT;
         self.tx
-            .send(DriverCommand { tab, script, reply })
+            .send(DriverCommand {
+                tab,
+                script,
+                reply,
+                deadline,
+            })
             .map_err(|_| DriverError::TabNotFound)?;
         // Wake the tao loop so poll() drains the queue on the main thread.
         self.window.request_redraw();
@@ -76,6 +92,21 @@ impl JsPageDriver {
     fn bump_generation(&self, tab: TabId) {
         let mut g = self.generations.lock().unwrap();
         *g.entry(tab).or_insert(0) += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_passed_only_at_or_after_deadline() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(10);
+        assert!(!deadline_passed(deadline, t0));
+        assert!(!deadline_passed(deadline, deadline - Duration::from_millis(1)));
+        assert!(deadline_passed(deadline, deadline));
+        assert!(deadline_passed(deadline, deadline + Duration::from_secs(1)));
     }
 }
 

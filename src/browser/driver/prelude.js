@@ -13,7 +13,9 @@
       Element.prototype.__lume_shadow_wrapped = true;
       Element.prototype.attachShadow = function (init) {
         const root = orig.call(this, init);
-        try { shadowHosts.push({ el: this, mode: init && init.mode }); } catch (e) {}
+        // WeakRef only: never retain hosts (removed ones must be
+        // collectable); snapshot re-checks isConnected before reporting.
+        try { shadowHosts.push({ ref: new WeakRef(this), mode: init && init.mode }); } catch (e) {}
         return root;
       };
     }
@@ -155,10 +157,13 @@
       visit(document.documentElement, window);
       // Closed shadow roots: recorder first (Q2), heuristic fallback for
       // hyphenated hosts with an unreadable shadowRoot and a real rect.
-      for (const h of shadowHosts) {
-        if (h.mode === 'closed') {
-          recordedClosed.add(h.el);
-          unseen.push({ kind: 'closed_shadow_root', host: hostDesc(h.el) });
+      // Only connected hosts are reported; dead/removed entries are pruned.
+      for (let i = shadowHosts.length - 1; i >= 0; i--) {
+        const el = shadowHosts[i].ref && shadowHosts[i].ref.deref();
+        if (!el || !el.isConnected) { shadowHosts.splice(i, 1); continue; }
+        if (shadowHosts[i].mode === 'closed' && !recordedClosed.has(el)) {
+          recordedClosed.add(el);
+          unseen.push({ kind: 'closed_shadow_root', host: hostDesc(el) });
         }
       }
       const els = document.querySelectorAll('*');

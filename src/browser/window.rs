@@ -29,7 +29,7 @@ use wry::WebViewBuilderExtUnix;
 
 use super::address::{display_url, is_secure, resolve_input};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
-use super::driver::js::{DRIVER_TIMEOUT, DriverCommand, PRELUDE_JS};
+use super::driver::js::{DriverCommand, PRELUDE_JS};
 use super::session::{
     Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from,
     mark_dirty as session_mark_dirty, spawn_session_writer,
@@ -182,7 +182,6 @@ struct State {
 
 struct PendingDriverCmd {
     cmd: DriverCommand,
-    started: Instant,
     woke: bool,
 }
 
@@ -1217,11 +1216,7 @@ impl Shared {
         {
             let mut state = self.0.lock().unwrap();
             while let Ok(cmd) = state.driver_rx.try_recv() {
-                state.driver_pending.push(PendingDriverCmd {
-                    cmd,
-                    started: Instant::now(),
-                    woke: false,
-                });
+                state.driver_pending.push(PendingDriverCmd { cmd, woke: false });
             }
         }
         let pending = std::mem::take(&mut self.0.lock().unwrap().driver_pending);
@@ -1229,6 +1224,13 @@ impl Shared {
         let mut wake_ids: Vec<TabId> = Vec::new();
         let mut ready: Vec<DriverCommand> = Vec::new();
         for mut p in pending {
+            // Expired while queued (sleeping/loading/channel wait): the
+            // caller already got Timeout from dispatch, so this command
+            // must never reach evaluate_script_with_callback.
+            if super::driver::js::deadline_passed(p.cmd.deadline, Instant::now()) {
+                let _ = p.cmd.reply.send(Err(super::driver::DriverError::Timeout));
+                continue;
+            }
             let tab = p.cmd.tab;
             let (exists, sleeping, loading, has_view) = {
                 let state = self.0.lock().unwrap();
@@ -1255,12 +1257,8 @@ impl Shared {
                 keep.push(p);
                 continue;
             }
-            if (sleeping || loading) && p.started.elapsed() < DRIVER_TIMEOUT {
-                keep.push(p);
-                continue;
-            }
             if (sleeping || loading) && !has_view {
-                let _ = p.cmd.reply.send(Err(super::driver::DriverError::Timeout));
+                keep.push(p);
                 continue;
             }
             ready.push(p.cmd);
@@ -1726,7 +1724,6 @@ impl BrowserWindow {
         }
     }
 
-    /// True when the last tab closed and the window must close now.
     /// Window-bound PageDriver handle (per-window TabIds).
     #[allow(dead_code)] // 02-02 verb surface
     pub fn page_driver(&self) -> super::driver::JsPageDriver {
