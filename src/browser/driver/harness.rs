@@ -78,6 +78,21 @@ pub fn run_harness(driver: JsPageDriver) {
                     _ => json!({"ok":false,"error":{"code":"js_error","message":"scroll: bad target"}}).to_string(),
                 }
             }
+            ("navigate", Some(tab)) => {
+                let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                match driver.navigate(tab, url) {
+                    Ok(out) => json!({"ok": true, "value": out}).to_string(),
+                    Err(e) => error_line(&e),
+                }
+            }
+            ("back", Some(tab)) => match driver.back(tab) {
+                Ok(out) => json!({"ok": true, "value": out}).to_string(),
+                Err(e) => error_line(&e),
+            },
+            ("forward", Some(tab)) => match driver.forward(tab) {
+                Ok(out) => json!({"ok": true, "value": out}).to_string(),
+                Err(e) => error_line(&e),
+            }
             ("eval", Some(tab)) => {
                 let script = req.get("script").and_then(|v| v.as_str()).unwrap_or("");
                 match driver.evaluate(tab, script) {

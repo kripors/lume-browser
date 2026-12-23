@@ -14,8 +14,9 @@ use tao::window::Window;
 
 use super::super::tabs::TabId;
 use super::{
-    ClickOutcome, DriverError, FillOutcome, PageDriver, RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT,
-    RefId, ScrollOutcome, ScrollTarget, Snapshot, decode_envelope, decode_snapshot,
+    ClickOutcome, DriverError, FillOutcome, NAV_TIMEOUT_DEFAULT, NavOutcome, PageDriver,
+    RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT, RefId, ScrollOutcome, ScrollTarget, Snapshot,
+    decode_envelope, decode_snapshot, navigation_url_allowed, strip_fragment,
 };
 
 /// Document-start prelude (init script + attachShadow recorder).
@@ -24,9 +25,21 @@ pub const PRELUDE_JS: &str = include_str!("prelude.js");
 /// Per-call deadline for the main-thread reply (T-02-03).
 pub const DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Host-side navigation action carried on the driver queue (TOOL-04):
+/// executed on the tao main thread by window.rs, never via page JS.
+#[derive(Clone)]
+pub enum NavAction {
+    Load(String),
+    Back,
+    Forward,
+}
+
 pub struct DriverCommand {
     pub tab: TabId,
     pub script: String,
+    /// When set, window.rs performs this navigation instead of evaluating
+    /// `script` (which is then empty).
+    pub nav: Option<NavAction>,
     pub reply: mpsc::Sender<Result<String, DriverError>>,
     /// Caller deadline (enqueue time + DRIVER_TIMEOUT). A command drained
     /// after this instant must never be evaluated: the caller has already
@@ -40,6 +53,21 @@ pub fn deadline_passed(deadline: Instant, now: Instant) -> bool {
     now >= deadline
 }
 
+/// Per-tab host navigation state (TOOL-04): written by window.rs on the
+/// main thread (load start / on_finished / fail), read by the driver
+/// caller thread while it waits for completion. `finished_seq` only
+/// advances on an observed Finished for the current `seq`.
+#[derive(Clone, Default)]
+pub struct NavShared {
+    pub seq: u64,
+    pub finished_seq: u64,
+    pub finished: bool,
+    pub failed: bool,
+    pub url: String,
+    pub can_back: bool,
+    pub can_forward: bool,
+}
+
 /// State shared between every handle for one window (harness + window
 /// `page_driver()`), so the sleep sweep sees real in-flight work (D-14).
 #[derive(Default)]
@@ -47,6 +75,7 @@ pub struct DriverShared {
     generations: Mutex<HashMap<TabId, u64>>,
     ref_sets: Mutex<HashMap<TabId, Vec<RefId>>>,
     in_flight: Mutex<HashMap<TabId, usize>>,
+    nav: Mutex<HashMap<TabId, NavShared>>,
 }
 
 impl DriverShared {
@@ -58,6 +87,50 @@ impl DriverShared {
             .copied()
             .unwrap_or(0)
             > 0
+    }
+    pub fn nav_snapshot(&self, tab: TabId) -> NavShared {
+        self.nav
+            .lock()
+            .unwrap()
+            .get(&tab)
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// A new load (driver nav, address bar, reload, back/forward) began.
+    pub fn note_nav_started(&self, tab: TabId, url: &str) {
+        let mut m = self.nav.lock().unwrap();
+        let e = m.entry(tab).or_default();
+        e.seq += 1;
+        e.finished = false;
+        e.failed = false;
+        if !url.is_empty() {
+            e.url = url.to_string();
+        }
+    }
+    /// wry PageLoadEvent::Finished observed for the current seq.
+    pub fn note_finished(&self, tab: TabId, url: &str, can_back: bool, can_forward: bool) {
+        let mut m = self.nav.lock().unwrap();
+        let e = m.entry(tab).or_default();
+        e.finished = true;
+        e.failed = false;
+        e.finished_seq = e.seq;
+        if !url.is_empty() {
+            e.url = url.to_string();
+        }
+        e.can_back = can_back;
+        e.can_forward = can_forward;
+    }
+    /// The load failed before commit (window.rs fail()): completion will
+    /// never be observed for this seq.
+    pub fn note_load_failed(&self, tab: TabId) {
+        let mut m = self.nav.lock().unwrap();
+        let e = m.entry(tab).or_default();
+        e.failed = true;
+        e.finished = false;
+    }
+    /// Host Finished flag for wait(Loaded) (TOOL-05, Task 2).
+    pub fn host_finished(&self, tab: TabId) -> bool {
+        self.nav_snapshot(tab).finished
     }
     fn inc(&self, tab: TabId) {
         *self.in_flight.lock().unwrap().entry(tab).or_insert(0) += 1;
@@ -168,6 +241,7 @@ impl JsPageDriver {
             .send(DriverCommand {
                 tab,
                 script,
+                nav: None,
                 reply,
                 deadline,
             })
@@ -235,6 +309,90 @@ impl JsPageDriver {
     fn decode_verb<T: serde::de::DeserializeOwned>(&self, body: &str) -> Result<T, DriverError> {
         let value = decode_envelope(body)?;
         serde_json::from_value(value).map_err(|e| DriverError::Js(e.to_string()))
+    }
+
+    /// Queue a host navigation on the main thread; reply arrives once the
+    /// load has been dispatched (not finished — see wait_nav). The queue
+    /// wakes sleeping tabs first (ensure-live), exactly like evaluate.
+    fn dispatch_nav(&self, tab: TabId, action: NavAction) -> Result<String, DriverError> {
+        self.shared.inc(tab);
+        let _guard = InFlightGuard {
+            shared: self.shared.clone(),
+            tab,
+        };
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(DriverCommand {
+                tab,
+                script: String::new(),
+                nav: Some(action),
+                reply,
+                deadline: Instant::now() + DRIVER_TIMEOUT,
+            })
+            .map_err(|_| DriverError::TabNotFound)?;
+        self.window.request_redraw();
+        rx.recv_timeout(DRIVER_TIMEOUT)
+            .map_err(|_| DriverError::Timeout)?
+    }
+
+    /// Committed navigation invalidates refs (D-01 generation bump):
+    /// every pre-navigation ref returns StaleRef from here on.
+    fn invalidate_refs(&self, tab: TabId) {
+        *self
+            .shared
+            .generations
+            .lock()
+            .unwrap()
+            .entry(tab)
+            .or_insert(0) += 1;
+        self.shared.ref_sets.lock().unwrap().insert(tab, Vec::new());
+    }
+
+    /// Poll host nav state (caller thread) until this navigation's
+    /// Finished is observed, it fails, or NAV_TIMEOUT_DEFAULT elapses.
+    /// Never hangs, never claims completion not observed (TOOL-04).
+    fn wait_nav(
+        &self,
+        tab: TabId,
+        before_finished_seq: u64,
+        requested_url: &str,
+    ) -> NavOutcome {
+        let deadline = Instant::now() + NAV_TIMEOUT_DEFAULT;
+        loop {
+            let snap = self.shared.nav_snapshot(tab);
+            if snap.finished && snap.finished_seq != before_finished_seq {
+                self.invalidate_refs(tab);
+                return NavOutcome {
+                    url: if snap.url.is_empty() {
+                        requested_url.to_string()
+                    } else {
+                        snap.url
+                    },
+                    completed: true,
+                };
+            }
+            if snap.failed {
+                return NavOutcome {
+                    url: if snap.url.is_empty() {
+                        requested_url.to_string()
+                    } else {
+                        snap.url
+                    },
+                    completed: false,
+                };
+            }
+            if Instant::now() >= deadline {
+                return NavOutcome {
+                    url: if snap.url.is_empty() {
+                        requested_url.to_string()
+                    } else {
+                        snap.url
+                    },
+                    completed: false,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     /// Raw host evaluation (harness `eval` verb; Q1 spike probes).
@@ -395,5 +553,53 @@ impl PageDriver for JsPageDriver {
         let arg = serde_json::to_string(&serde_json::to_value(&target).unwrap()).unwrap();
         let body = self.dispatch(tab, self.verb_script(format!("scroll({arg})")))?;
         self.decode_verb(&body)
+    }
+
+    fn navigate(&self, tab: TabId, url: &str) -> Result<NavOutcome, DriverError> {
+        if !navigation_url_allowed(url) {
+            return Err(DriverError::NavigationFailed);
+        }
+        let before = self.shared.nav_snapshot(tab);
+        // TOOL-04 flagged assumption: same-document (hash) transition on
+        // an already-finished document completes immediately.
+        if before.finished
+            && !before.url.is_empty()
+            && strip_fragment(url) == strip_fragment(&before.url)
+            && url != before.url
+        {
+            return Ok(NavOutcome {
+                url: url.to_string(),
+                completed: true,
+            });
+        }
+        self.dispatch_nav(tab, NavAction::Load(url.to_string()))?;
+        Ok(self.wait_nav(tab, before.finished_seq, url))
+    }
+
+    fn back(&self, tab: TabId) -> Result<NavOutcome, DriverError> {
+        let before = self.shared.nav_snapshot(tab);
+        if !before.can_back {
+            // At history bounds: current url, completed, no dispatch.
+            return Ok(NavOutcome {
+                url: before.url,
+                completed: true,
+            });
+        }
+        let requested = before.url.clone();
+        self.dispatch_nav(tab, NavAction::Back)?;
+        Ok(self.wait_nav(tab, before.finished_seq, &requested))
+    }
+
+    fn forward(&self, tab: TabId) -> Result<NavOutcome, DriverError> {
+        let before = self.shared.nav_snapshot(tab);
+        if !before.can_forward {
+            return Ok(NavOutcome {
+                url: before.url,
+                completed: true,
+            });
+        }
+        let requested = before.url.clone();
+        self.dispatch_nav(tab, NavAction::Forward)?;
+        Ok(self.wait_nav(tab, before.finished_seq, &requested))
     }
 }

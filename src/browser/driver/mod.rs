@@ -29,6 +29,32 @@ pub const RETRY_TRUSTED_HINT: &str = "retry_trusted";
 /// Tunable on benchmark evidence.
 pub const RETRY_HINT_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// Host-side navigation completion bound (TOOL-04, RESEARCH Pattern 5):
+/// navigate/back/forward return `completed:false` past this deadline
+/// instead of hanging or claiming an unobserved Finished.
+pub const NAV_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const NAV_TIMEOUT_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// Alias for the default (plan artifact name).
+pub const NAV_TIMEOUT: std::time::Duration = NAV_TIMEOUT_DEFAULT;
+
+/// Clamp a caller-supplied navigation timeout to [default-on-zero, cap].
+pub fn clamp_nav_timeout(timeout: std::time::Duration) -> std::time::Duration {
+    if timeout.is_zero() {
+        NAV_TIMEOUT_DEFAULT
+    } else {
+        timeout.min(NAV_TIMEOUT_CAP)
+    }
+}
+
+/// Outcome of a host-side navigation (TOOL-04). `completed` reflects an
+/// observed wry page-load Finished (or an already-finished document for
+/// same-document/bounds transitions), never a guess.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NavOutcome {
+    pub url: String,
+    pub completed: bool,
+}
+
 /// Scroll destination for `PageDriver::scroll` (TOOL-06).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +213,31 @@ pub trait PageDriver: Send + Sync {
         trusted: bool,
     ) -> Result<FillOutcome, DriverError>;
     fn scroll(&self, tab: TabId, target: ScrollTarget) -> Result<ScrollOutcome, DriverError>;
+    fn navigate(&self, tab: TabId, url: &str) -> Result<NavOutcome, DriverError>;
+    fn back(&self, tab: TabId) -> Result<NavOutcome, DriverError>;
+    fn forward(&self, tab: TabId) -> Result<NavOutcome, DriverError>;
+}
+
+/// TOOL-04 host scheme policy (mirrors the Phase 1 navigation handler in
+/// window.rs): http/https/file/about/data only, http(s) needs a host.
+/// Anything else (notably `javascript:`) is `NavigationFailed` before
+/// any webview call.
+pub fn navigation_url_allowed(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    match u.scheme() {
+        "http" | "https" => u.host_str().is_some_and(|h| !h.is_empty()),
+        "file" | "about" | "data" => true,
+        _ => false,
+    }
+}
+
+/// Strip the fragment for same-document comparison (TOOL-04 flagged
+/// assumption): hash-only transitions keep the finished document.
+pub fn strip_fragment(url: &str) -> String {
+    match url.find('#') {
+        Some(i) => url[..i].to_string(),
+        None => url.to_string(),
+    }
 }
 
 fn cap_name(name: &mut String) {
@@ -330,6 +381,7 @@ pub fn decode_snapshot(body: &str) -> Result<Snapshot, DriverError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn node_json(role: &str, name: &str, extra: &str) -> String {
         format!(
@@ -503,6 +555,42 @@ mod tests {
             DriverError::Obscured(s) => assert_eq!(s, "div#veil \"Cover\""),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn navigation_policy_rejects_disallowed_schemes() {
+        for ok in [
+            "https://example.com/a",
+            "http://127.0.0.1:8080/x.html",
+            "file:///tmp/x.html",
+            "about:blank",
+        ] {
+            assert!(navigation_url_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "javascript:alert(1)",
+            "chrome://settings",
+            "ftp://example.com/x",
+            "not a url",
+            "https://",
+            "",
+        ] {
+            assert!(!navigation_url_allowed(bad), "{bad}");
+        }
+        assert_eq!(clamp_nav_timeout(Duration::ZERO), NAV_TIMEOUT_DEFAULT);
+        assert_eq!(
+            clamp_nav_timeout(Duration::from_secs(99)),
+            NAV_TIMEOUT_CAP
+        );
+        assert_eq!(strip_fragment("https://a.b/c#d"), "https://a.b/c");
+        assert_eq!(strip_fragment("https://a.b/c"), "https://a.b/c");
+        let o = NavOutcome {
+            url: "https://example.com/".into(),
+            completed: true,
+        };
+        let s = serde_json::to_string(&o).unwrap();
+        assert_eq!(serde_json::from_str::<NavOutcome>(&s).unwrap(), o);
+        assert_eq!(DriverError::NavigationFailed.code(), "navigation_failed");
     }
 
     #[test]

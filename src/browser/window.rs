@@ -383,6 +383,16 @@ impl Shared {
         self.0.lock().unwrap().model.get(id).is_some()
     }
 
+    fn tab_url(&self, id: TabId) -> String {
+        self.0
+            .lock()
+            .unwrap()
+            .model
+            .get(id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default()
+    }
+
     // ---- tab lifecycle ----
 
     fn open_tab(&self, focus_address: bool) {
@@ -586,6 +596,11 @@ impl Shared {
                 page.last_progress = -1.0;
             }
         }
+        self.0
+            .lock()
+            .unwrap()
+            .driver_shared
+            .note_nav_started(id, &url);
         self.with_page(id, |view| {
             if from_cache {
                 load_cached(view, &url);
@@ -628,6 +643,8 @@ impl Shared {
                 page.last_progress = -1.0;
             }
         }
+        let cur = self.tab_url(id);
+        self.0.lock().unwrap().driver_shared.note_nav_started(id, &cur);
         self.with_page(id, |view| {
             let _ = view.reload();
         });
@@ -680,6 +697,7 @@ impl Shared {
                 page.failed_url = Some(url.clone());
                 page.load_started = None;
             }
+            state.driver_shared.note_load_failed(id);
             url
         };
         let host = url::Url::parse(&failed)
@@ -730,9 +748,14 @@ impl Shared {
             }
             tab.can_go_back = back;
             tab.can_go_forward = forward;
+            let finished_url = tab.url.clone();
             if let Some(page) = state.pages.get_mut(&id) {
                 page.load_started = None;
             }
+            // TOOL-04/05: publish observed Finished to the driver seam.
+            state
+                .driver_shared
+                .note_finished(id, &finished_url, back, forward);
         }
         self.emit_tabs();
         if is_active {
@@ -1280,6 +1303,43 @@ impl Shared {
             self.wake_tab(id);
         }
         for cmd in ready {
+            if let Some(nav) = &cmd.nav {
+                // TOOL-04: host navigation on the main thread, reusing the
+                // Phase 1 load/back/forward paths. Reply once dispatched;
+                // the driver then waits on NavShared for Finished.
+                let reply_url = match nav {
+                    super::driver::js::NavAction::Load(url) => {
+                        self.load_into(cmd.tab, url.clone(), false);
+                        url.clone()
+                    }
+                    super::driver::js::NavAction::Back => {
+                        let cur = self.tab_url(cmd.tab);
+                        self.0
+                            .lock()
+                            .unwrap()
+                            .driver_shared
+                            .note_nav_started(cmd.tab, &cur);
+                        self.with_page(cmd.tab, |v| {
+                            let _ = v.go_back();
+                        });
+                        cur
+                    }
+                    super::driver::js::NavAction::Forward => {
+                        let cur = self.tab_url(cmd.tab);
+                        self.0
+                            .lock()
+                            .unwrap()
+                            .driver_shared
+                            .note_nav_started(cmd.tab, &cur);
+                        self.with_page(cmd.tab, |v| {
+                            let _ = v.go_forward();
+                        });
+                        cur
+                    }
+                };
+                let _ = cmd.reply.send(Ok(reply_url));
+                continue;
+            }
             let err_tx = cmd.reply.clone();
             let reply = cmd.reply;
             self.with_page(cmd.tab, |view| {
