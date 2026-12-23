@@ -13,6 +13,14 @@ const stopIcon = $("stop-icon");
 const lockIcon = $("lock-icon");
 const notSecure = $("not-secure-label");
 const zoomBtn = $("zoom-indicator");
+const privatePill = $("private-pill");
+function applyPrivate(isPrivate) {
+  document.body.classList.toggle("private", !!isPrivate);
+  if (privatePill) privatePill.hidden = !isPrivate;
+}
+// Initial payload: host puts ?private=1 on the chrome URL for private
+// windows, so theme + pill are correct before any IPC event arrives.
+applyPrivate(new URLSearchParams(location.search).has("private"));
 const cheatEl = $("cheat-sheet");
 const cheatRowsEl = $("cheat-rows");
 
@@ -214,6 +222,9 @@ window.__lume_receive = (event) => {
       renderTabs();
       renderAddress();
       renderNav();
+      break;
+    case "window_kind_changed":
+      applyPrivate(!!event.private);
       break;
     case "title_changed": {
       const tab = activeTab();

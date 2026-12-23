@@ -7,6 +7,21 @@
   --separator: #D1D1D6;
   --scrim: rgba(0,0,0,0.4);
 }
+/* D-16 private override: wins over both schemes (later + higher specificity
+   than :root); applied per-window only via body.private. */
+body.private {
+  --dominant: #2E2238;
+  --secondary: #46345A;
+  --text: #F5F5F7;
+  --text-secondary: #AEAEB2;
+  --separator: transparent;
+}
+#private-pill {
+  flex: none;
+  font-size: 11px; font-weight: 400; line-height: 1.4; white-space: nowrap;
+  color: var(--text); background: var(--secondary);
+  border-radius: 8px; padding: 1px 8px;
+}
 @media (prefers-color-scheme: dark) {
   :root {
     --dominant: #232325;

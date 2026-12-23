@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChromeCommand {
-    Navigate { input: String },
+    Navigate {
+        input: String,
+    },
     Reload,
     Stop,
     Back,
@@ -14,18 +16,29 @@ pub enum ChromeCommand {
     FocusAddressBar,
     Retry,
     NewTab,
-    CloseTab { tab_id: u64 },
-    ActivateTab { tab_id: u64 },
-    MoveTab { tab_id: u64, to_index: usize },
+    CloseTab {
+        tab_id: u64,
+    },
+    ActivateTab {
+        tab_id: u64,
+    },
+    MoveTab {
+        tab_id: u64,
+        to_index: usize,
+    },
     PreviousTab,
     NextTab,
     ZoomIn,
     ZoomOut,
     /// Reset-to-100 click on the zoom indicator (D-02); host snaps anyway.
-    SetZoom { percent: f64 },
+    SetZoom {
+        percent: f64,
+    },
     ToggleShortcuts,
     CloseShortcuts,
-    AddressFocusChanged { focused: bool },
+    AddressFocusChanged {
+        focused: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,17 +69,45 @@ pub struct ShortcutRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChromeEvent {
-    TitleChanged { title: String },
+    /// Window kind payload (Task 04-2): drives the .private chrome class
+    /// and the Private pill. Sent once at build; JS also reads the initial
+    /// `?private=1` URL param so the theme is correct before any event.
+    WindowKindChanged {
+        private: bool,
+    },
+    TitleChanged {
+        title: String,
+    },
     /// `None` = load finished/stopped (hide bar, show reload).
-    ProgressChanged { progress: Option<f64> },
-    FaviconChanged { url: Option<String> },
-    SecureStateChanged { secure: bool },
-    UrlChanged { url: String },
-    NavigationStateChanged { can_go_back: bool, can_go_forward: bool },
-    TabsChanged { tabs: Vec<TabInfo>, active_id: Option<u64> },
-    TabActivated { tab_id: u64 },
-    ZoomChanged { zoom: f64 },
-    CheatSheetOpened { rows: Vec<ShortcutRow> },
+    ProgressChanged {
+        progress: Option<f64>,
+    },
+    FaviconChanged {
+        url: Option<String>,
+    },
+    SecureStateChanged {
+        secure: bool,
+    },
+    UrlChanged {
+        url: String,
+    },
+    NavigationStateChanged {
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    TabsChanged {
+        tabs: Vec<TabInfo>,
+        active_id: Option<u64>,
+    },
+    TabActivated {
+        tab_id: u64,
+    },
+    ZoomChanged {
+        zoom: f64,
+    },
+    CheatSheetOpened {
+        rows: Vec<ShortcutRow>,
+    },
     CheatSheetClosed,
 }
 
@@ -82,17 +123,28 @@ mod tests {
     fn known_variants_parse() {
         assert_eq!(
             parse_command(r#"{"type":"navigate","input":"example.com"}"#),
-            Some(ChromeCommand::Navigate { input: "example.com".into() })
+            Some(ChromeCommand::Navigate {
+                input: "example.com".into()
+            })
         );
-        assert_eq!(parse_command(r#"{"type":"reload"}"#), Some(ChromeCommand::Reload));
-        assert_eq!(parse_command(r#"{"type":"stop"}"#), Some(ChromeCommand::Stop));
+        assert_eq!(
+            parse_command(r#"{"type":"reload"}"#),
+            Some(ChromeCommand::Reload)
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"stop"}"#),
+            Some(ChromeCommand::Stop)
+        );
         assert_eq!(
             parse_command(r#"{"type":"close_tab","tab_id":3}"#),
             Some(ChromeCommand::CloseTab { tab_id: 3 })
         );
         assert_eq!(
             parse_command(r#"{"type":"move_tab","tab_id":2,"to_index":0}"#),
-            Some(ChromeCommand::MoveTab { tab_id: 2, to_index: 0 })
+            Some(ChromeCommand::MoveTab {
+                tab_id: 2,
+                to_index: 0
+            })
         );
         assert_eq!(
             parse_command(r#"{"type":"set_zoom","percent":150.0}"#),
@@ -111,7 +163,10 @@ mod tests {
 
     #[test]
     fn events_round_trip() {
-        let json = serde_json::to_string(&ChromeEvent::ProgressChanged { progress: Some(0.5) }).unwrap();
+        let json = serde_json::to_string(&ChromeEvent::ProgressChanged {
+            progress: Some(0.5),
+        })
+        .unwrap();
         assert_eq!(json, r#"{"type":"progress_changed","progress":0.5}"#);
         let json = serde_json::to_string(&ChromeEvent::TabActivated { tab_id: 3 }).unwrap();
         assert_eq!(json, r#"{"type":"tab_activated","tab_id":3}"#);

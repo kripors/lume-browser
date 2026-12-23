@@ -170,15 +170,25 @@ pub struct Debouncer {
 
 impl Debouncer {
     pub fn new(interval: Duration) -> Self {
-        Self { pending: None, last_sent: None, interval }
+        Self {
+            pending: None,
+            last_sent: None,
+            interval,
+        }
     }
 
     fn due(&self, now: Instant) -> bool {
-        self.last_sent.is_none_or(|t| now.duration_since(t) >= self.interval)
+        self.last_sent
+            .is_none_or(|t| now.duration_since(t) >= self.interval)
     }
 
     /// Returns the snapshot to dispatch now, if any.
-    pub fn offer(&mut self, kind: WindowKind, snapshot: SessionSnapshot, now: Instant) -> Option<SessionSnapshot> {
+    pub fn offer(
+        &mut self,
+        kind: WindowKind,
+        snapshot: SessionSnapshot,
+        now: Instant,
+    ) -> Option<SessionSnapshot> {
         if kind == WindowKind::Private {
             return None; // single choke-point guard: private writes nothing
         }
@@ -198,7 +208,6 @@ impl Debouncer {
     pub fn take_pending(&mut self) -> Option<SessionSnapshot> {
         self.pending.take()
     }
-
 }
 
 /// The single persistence choke point (Plan 04's private guard lives here).
@@ -257,7 +266,11 @@ pub fn spawn_session_writer(path: PathBuf) -> SessionWriter {
             }
         })
         .expect("spawn session writer thread");
-    SessionWriter { tx: Some(tx), shutdown, handle: Some(handle) }
+    SessionWriter {
+        tx: Some(tx),
+        shutdown,
+        handle: Some(handle),
+    }
 }
 
 impl SessionWriter {
@@ -289,7 +302,11 @@ mod tests {
     use super::*;
 
     fn temp_db() -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("lume-session-test-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "lume-session-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("session.db");
         (dir, db)
@@ -344,9 +361,15 @@ mod tests {
     fn wal_mode_active() {
         let (dir, db) = temp_db();
         let store = SessionStore::open(&db).unwrap();
-        let mode: String = store.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
         assert!(mode.eq_ignore_ascii_case("wal"), "mode={mode}");
-        let version: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(version, 1);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -369,9 +392,64 @@ mod tests {
         let mut deb = Debouncer::new(Duration::from_secs(1));
         let now = Instant::now();
         assert!(mark_dirty(&mut deb, WindowKind::Private, sample(), now).is_none());
-        assert!(mark_dirty(&mut deb, WindowKind::Private, sample(), now + Duration::from_secs(5)).is_none());
+        assert!(
+            mark_dirty(
+                &mut deb,
+                WindowKind::Private,
+                sample(),
+                now + Duration::from_secs(5)
+            )
+            .is_none()
+        );
         assert!(deb.take_pending().is_none());
         assert!(deb.take_due(now + Duration::from_secs(60)).is_none());
+    }
+
+    #[test]
+    fn private_mutations_never_reach_writer_or_db() {
+        // T-04-01 end-to-end at the persistence seam: a private window's
+        // open/navigate/close mutations go through mark_dirty; assert the
+        // writer receives zero snapshots and the on-disk DB bytes contain
+        // no private URL/title.
+        let (dir, db) = temp_db();
+        let writer = spawn_session_writer(db.clone());
+        let tx = writer.sender().expect("writer sender");
+        let mut deb = Debouncer::new(Duration::from_secs(1));
+        let mut secret = sample();
+        secret.tabs[0].url = "https://private-secret.example/very-secret-path".into();
+        secret.tabs[0].title = "SECRET-PRIVATE-TITLE".into();
+        let now = Instant::now();
+        for t in [
+            now,
+            now + Duration::from_secs(2),
+            now + Duration::from_secs(60),
+        ] {
+            // Exactly what Shared::mark_dirty dispatch does with the result.
+            if let Some(snap) = mark_dirty(&mut deb, WindowKind::Private, secret.clone(), t) {
+                let _ = tx.send(snap);
+            }
+        }
+        assert!(
+            deb.take_pending().is_none(),
+            "private snapshot was enqueued"
+        );
+        writer.shutdown();
+        assert_eq!(
+            load_snapshot_from(&db),
+            None,
+            "private snapshot reached the DB"
+        );
+        let bytes = std::fs::read(&db).unwrap_or_default();
+        assert!(
+            !bytes.windows(9).any(|w| w == b"PRIVATE-T"),
+            "private title in DB file"
+        );
+        let wal = std::fs::read(db.with_extension("db-wal")).unwrap_or_default();
+        assert!(
+            !wal.windows(9).any(|w| w == b"PRIVATE-T"),
+            "private title in WAL file"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -383,10 +461,29 @@ mod tests {
         let mut c = sample();
         c.active_tab_id = None;
         // First snapshot dispatches immediately.
-        assert_eq!(mark_dirty(&mut deb, WindowKind::Normal, sample(), t0), Some(sample()));
+        assert_eq!(
+            mark_dirty(&mut deb, WindowKind::Normal, sample(), t0),
+            Some(sample())
+        );
         // Burst inside the window: nothing dispatched, latest kept.
-        assert!(mark_dirty(&mut deb, WindowKind::Normal, b, t0 + Duration::from_millis(100)).is_none());
-        assert!(mark_dirty(&mut deb, WindowKind::Normal, c.clone(), t0 + Duration::from_millis(200)).is_none());
+        assert!(
+            mark_dirty(
+                &mut deb,
+                WindowKind::Normal,
+                b,
+                t0 + Duration::from_millis(100)
+            )
+            .is_none()
+        );
+        assert!(
+            mark_dirty(
+                &mut deb,
+                WindowKind::Normal,
+                c.clone(),
+                t0 + Duration::from_millis(200)
+            )
+            .is_none()
+        );
         assert!(deb.take_due(t0 + Duration::from_millis(999)).is_none());
         assert_eq!(deb.take_due(t0 + Duration::from_secs(1)), Some(c));
     }
