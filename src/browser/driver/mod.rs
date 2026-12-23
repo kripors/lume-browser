@@ -156,9 +156,12 @@ fn cap_name(name: &mut String) {
 /// password values re-nulled, names capped. Any malformed shape is a
 /// typed error, never a panic (release profile is `panic = "abort"`).
 ///
-/// `undefined` results: wry serializes them as `null`, which is not an
-/// envelope and maps to `Js("empty result")` (Q1 spike verdict).
+/// `undefined` results: wry delivers an empty body (Q1 spike verdict),
+/// which maps to `Js("empty result")` like a JSON `null`.
 pub fn decode_envelope(body: &str) -> Result<serde_json::Value, DriverError> {
+    if body.is_empty() {
+        return Err(DriverError::Js("empty result".into()));
+    }
     let parsed: serde_json::Value =
         serde_json::from_str(body).map_err(|e| DriverError::Js(e.to_string()))?;
     // Tolerate a double-encoded JSON string body.
@@ -326,10 +329,8 @@ mod tests {
 
     #[test]
     fn malformed_shapes_are_typed_errors_not_panics() {
-        assert!(matches!(
-            decode_envelope("not json"),
-            Err(DriverError::Js(_))
-        ));
+        assert!(matches!(decode_envelope(""), Err(DriverError::Js(_))));
+        assert!(matches!(decode_envelope("not json"), Err(DriverError::Js(_))));
         assert!(matches!(decode_envelope("null"), Err(DriverError::Js(_))));
         assert!(matches!(decode_envelope("{}"), Err(DriverError::Js(_))));
         assert!(matches!(

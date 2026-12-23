@@ -86,16 +86,10 @@ impl PageDriver for JsPageDriver {
         let script = format!(
             "if(!window.__lume_page_driver){{{PRELUDE_JS}}}\nwindow.__lume_page_driver.snapshot()"
         );
-        tracing::info!(verb = "snapshot", tab = %tab, "page driver call");
+        // No tracing here: values are never logged, and the harness owns
+        // stdout as a pure JSON-lines protocol.
         let body = self.dispatch(tab, script)?;
         let snap = decode_snapshot(&body)?;
-        if snap
-            .unseen
-            .iter()
-            .any(|u| matches!(u, super::Unseen::CspBlocked { .. }))
-        {
-            tracing::info!(verb = "snapshot", tab = %tab, "csp_blocked unseen");
-        }
         self.bump_generation(tab);
         Ok(snap)
     }

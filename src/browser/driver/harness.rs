@@ -75,30 +75,42 @@ fn fixtures_dir() -> PathBuf {
 }
 
 fn serve_fixtures() {
+    // Bind both first so each port can substitute the peer's token
+    // (`__LUME_PORT_A__` / `__LUME_PORT_B__`) into served fixture HTML.
+    let mut listeners = Vec::new();
     for label in ["A", "B"] {
-        let dir = fixtures_dir();
-        let listener = match TcpListener::bind("127.0.0.1:0") {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("lume harness fixtures[{label}]: {e}");
-                continue;
+        match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => {
+                let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
+                eprintln!("LUME_FIXTURE_PORT_{label}={port}");
+                listeners.push((label, port, l));
             }
-        };
-        eprintln!(
-            "LUME_FIXTURE_PORT_{label}={}",
-            listener.local_addr().map(|a| a.port()).unwrap_or(0)
+            Err(e) => eprintln!("lume harness fixtures[{label}]: {e}"),
+        }
+    }
+    let ports: Vec<u16> = listeners.iter().map(|(_, p, _)| *p).collect();
+    for (_label, _port, listener) in listeners.into_iter() {
+        let (port_a, port_b) = (
+            ports.first().copied().unwrap_or(0),
+            ports.get(1).copied().unwrap_or(0),
         );
+        let dir = fixtures_dir();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
                 let dir = dir.clone();
-                std::thread::spawn(move || serve_one(&mut s, &dir));
+                std::thread::spawn(move || serve_one(&mut s, &dir, port_a, port_b));
             }
         });
     }
 }
 
-fn serve_one(s: &mut std::net::TcpStream, dir: &std::path::Path) {
+fn serve_one(
+    s: &mut std::net::TcpStream,
+    dir: &std::path::Path,
+    port_a: u16,
+    port_b: u16,
+) {
     use std::io::Read;
     let mut buf = [0u8; 4096];
     let n = s.read(&mut buf).unwrap_or(0);
@@ -125,7 +137,12 @@ fn serve_one(s: &mut std::net::TcpStream, dir: &std::path::Path) {
         return;
     }
     match std::fs::read(dir.join(name)) {
-        Ok(bytes) => respond("200 OK", &bytes),
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes)
+                .replace("__LUME_PORT_A__", &port_a.to_string())
+                .replace("__LUME_PORT_B__", &port_b.to_string());
+            respond("200 OK", text.as_bytes());
+        }
         Err(_) => respond("404 Not Found", b"not found"),
     }
 }
