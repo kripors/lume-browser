@@ -7,11 +7,18 @@
 
 use super::DriverError;
 
-/// Convert a page client point (CSS px, top-left origin, unzoomed) to a
-/// CGEvent point (display points, bottom-left origin of the primary
-/// display). `bounds`/`origin`/`primary_height` are physical px in
-/// top-left-origin screen space; `origin` may be negative (secondary
-/// display left of/above the primary). Pure and table-tested below.
+/// Convert a page client point (CSS px, top-left origin) to a CGEvent
+/// point. CGEvent locations are global display coordinates with a
+/// TOP-LEFT origin (verified by standalone probe: an event at
+/// (300,100) reports location (300,100), unflipped (300,800) on a
+/// 900-pt primary) — so there is NO Y flip. `bounds`/`origin` are
+/// physical px; dividing by the current scale gives global points
+/// (correct on mixed-scale multi-monitor setups: tao's physical
+/// outer_position is in the current display's pixels). One CSS px is
+/// `zoom` points (at pageZoom 1.25 a 1000-pt view reports
+/// innerWidth 800), so client offsets MULTIPLY by zoom. `origin` may
+/// be negative (secondary display left of/above the primary). Pure
+/// and table-tested below.
 pub fn client_to_screen(
     client_x: f64,
     client_y: f64,
@@ -19,7 +26,6 @@ pub fn client_to_screen(
     origin: (f64, f64),
     scale_factor: f64,
     zoom: f64,
-    primary_height_physical: f64,
 ) -> (f64, f64) {
     let scale = if scale_factor > 0.0 {
         scale_factor
@@ -27,11 +33,9 @@ pub fn client_to_screen(
         1.0
     };
     let zoom = if zoom > 0.0 { zoom } else { 1.0 };
-    let x_physical = origin.0 + bounds.0 + client_x * scale / zoom;
-    let y_physical_top = origin.1 + bounds.1 + client_y * scale / zoom;
     (
-        x_physical / scale,
-        (primary_height_physical - y_physical_top) / scale,
+        (origin.0 + bounds.0) / scale + client_x * zoom,
+        (origin.1 + bounds.1) / scale + client_y * zoom,
     )
 }
 
@@ -60,30 +64,6 @@ pub fn ensure_accessibility_trusted() -> Result<(), DriverError> {
         Ok(())
     } else {
         Err(DriverError::TrustedInputUnavailable)
-    }
-}
-
-/// Physical height (px) of the primary display, for the Y-flip in
-/// `client_to_screen`. 0.0 when unavailable (non-macOS stub path never
-/// reaches conversion: the AX gate fails first).
-pub fn primary_height_physical(scale_factor: f64) -> f64 {
-    #[cfg(target_os = "macos")]
-    {
-        use objc2_app_kit::NSScreen;
-        let scale = if scale_factor > 0.0 {
-            scale_factor
-        } else {
-            1.0
-        };
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            return 0.0;
-        };
-        NSScreen::mainScreen(mtm).map_or(0.0, |s| s.frame().size.height) * scale
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = scale_factor;
-        0.0
     }
 }
 
@@ -124,7 +104,6 @@ pub fn trusted_type(text: &str, allow_newline: bool) -> Result<(), DriverError> 
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::ffi::CString;
     use std::os::raw::{c_int, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -138,11 +117,6 @@ mod macos {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFStringCreateWithCString(
-            alloc: *const c_void,
-            c_str: *const std::os::raw::c_char,
-            encoding: u32,
-        ) -> *const c_void;
         fn CFDictionaryCreateMutable(
             alloc: *const c_void,
             capacity: isize,
@@ -153,6 +127,10 @@ mod macos {
         fn CFRelease(cf: *const c_void);
         static kCFBooleanTrue: *const c_void;
         static kCFAllocatorDefault: *const c_void;
+        // CFDictionaryKeyCallBacks / ValueCallBacks are 5-pointer structs;
+        // only their addresses are passed (CF copies the contents).
+        static kCFTypeDictionaryKeyCallBacks: [usize; 5];
+        static kCFTypeDictionaryValueCallBacks: [usize; 5];
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -160,42 +138,33 @@ mod macos {
         fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
     }
 
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-
     /// Fire the one-time system Accessibility prompt for Lume, then
-    /// release the options dictionary. The prompt text itself is
-    /// system-generated (it names the responsible process).
+    /// release the options dictionary. The key is the exported
+    /// `kAXTrustedCheckOptionPrompt` constant and the dictionary uses
+    /// the kCFType key/value callbacks — with null callbacks, lookup
+    /// is by pointer identity and a freshly created CFString key
+    /// never matches, so the prompt would never appear (02-04 fix).
     pub fn prompt_once() {
         if PROMPTED.swap(true, Ordering::SeqCst) {
             return;
         }
-        // SAFETY: plain CoreFoundation C calls; null allocator means the
-        // default allocator, callback pointers are the CF defaults
-        // passed as null-with-capacity-0 dict creation (valid per CF).
+        // SAFETY: plain CoreFoundation C calls with the exported
+        // constant key and kCFType callbacks (value-equality lookup).
         unsafe {
-            let key_c = CString::new("AXTrustedCheckOptionPrompt").unwrap_or_default();
-            let key = CFStringCreateWithCString(
-                kCFAllocatorDefault,
-                key_c.as_ptr(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            if key.is_null() {
-                return;
-            }
+            let key = &*objc2_application_services::kAXTrustedCheckOptionPrompt as *const _
+                as *const c_void;
             let dict = CFDictionaryCreateMutable(
                 kCFAllocatorDefault,
                 0,
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks) as *const c_void,
+                std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks) as *const c_void,
             );
             if dict.is_null() {
-                CFRelease(key);
                 return;
             }
             CFDictionaryAddValue(dict, key, kCFBooleanTrue);
             let _ = AXIsProcessTrustedWithOptions(dict as *const c_void);
             CFRelease(dict);
-            CFRelease(key);
         }
     }
 
@@ -246,31 +215,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_to_screen_zoom_divide_bounds_and_flip() {
-        // 100% zoom, scale 1, no chrome offset: client (10, 20) on a
-        // 800-tall primary -> CG x=10, y flipped to 780.
-        let (x, y) = client_to_screen(10.0, 20.0, (0.0, 0.0), (0.0, 0.0), 1.0, 1.0, 800.0);
-        assert_eq!((x, y), (10.0, 780.0));
-        // 125% zoom divides the client offset: 100 CSS px -> 80 pt.
-        let (x, _) = client_to_screen(100.0, 0.0, (0.0, 0.0), (0.0, 0.0), 1.0, 1.25, 800.0);
-        assert_eq!(x, 80.0);
-        // Chrome/bounds offset and window origin add before the flip.
-        let (x, y) = client_to_screen(0.0, 0.0, (0.0, 80.0), (100.0, 50.0), 1.0, 1.0, 800.0);
-        assert_eq!((x, y), (100.0, 670.0));
-        // Retina scale 2: physical offsets double, CG points unchanged.
-        let (x, y) = client_to_screen(10.0, 20.0, (0.0, 160.0), (200.0, 100.0), 2.0, 1.0, 1600.0);
-        assert_eq!((x, y), (110.0, 650.0));
+    fn client_to_screen_zoom_multiply_bounds_no_flip() {
+        // CGEvent space is top-left-origin global points: no flip.
+        // 100% zoom, scale 1: client (10, 20) -> (10, 20).
+        let (x, y) = client_to_screen(10.0, 20.0, (0.0, 0.0), (0.0, 0.0), 1.0, 1.0);
+        assert_eq!((x, y), (10.0, 20.0));
+        // 125% zoom multiplies: a 1000-pt view reports innerWidth 800,
+        // so 100 CSS px -> 125 pt.
+        let (x, _) = client_to_screen(100.0, 0.0, (0.0, 0.0), (0.0, 0.0), 1.0, 1.25);
+        assert_eq!(x, 125.0);
+        // Chrome/bounds offset and window origin add directly.
+        let (x, y) = client_to_screen(0.0, 0.0, (0.0, 80.0), (100.0, 50.0), 1.0, 1.0);
+        assert_eq!((x, y), (100.0, 130.0));
+        // Retina scale 2: physical origin/bounds halve to points,
+        // client point unchanged at zoom 1.
+        let (x, y) = client_to_screen(10.0, 20.0, (0.0, 160.0), (200.0, 100.0), 2.0, 1.0);
+        assert_eq!((x, y), (110.0, 150.0));
+        // Mixed-scale: window on a scale-2 display whose physical
+        // origin is (2880, 0) while points are (1440, 0).
+        let (x, _) = client_to_screen(0.0, 0.0, (0.0, 0.0), (2880.0, 0.0), 2.0, 1.0);
+        assert_eq!(x, 1440.0);
     }
 
     #[test]
     fn client_to_screen_negative_origin_secondary_display() {
         // Window on a display left of the primary: physical origin x is
         // negative; CG x stays negative (points left of primary).
-        let (x, y) = client_to_screen(10.0, 10.0, (0.0, 80.0), (-1440.0, 0.0), 1.0, 1.0, 900.0);
-        assert_eq!((x, y), (-1430.0, 810.0));
-        // Window below the primary (physical top beyond its height):
-        // CG y goes negative instead of wrapping.
-        let (_, y) = client_to_screen(0.0, 0.0, (0.0, 0.0), (0.0, 950.0), 1.0, 1.0, 900.0);
-        assert_eq!(y, -50.0);
+        let (x, y) = client_to_screen(10.0, 10.0, (0.0, 80.0), (-1440.0, 0.0), 1.0, 1.0);
+        assert_eq!((x, y), (-1430.0, 90.0));
+        // Window below the primary: top-left y grows past the primary
+        // height; no flip, no wrap.
+        let (_, y) = client_to_screen(0.0, 0.0, (0.0, 0.0), (0.0, 950.0), 1.0, 1.0);
+        assert_eq!(y, 950.0);
     }
 }

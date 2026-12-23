@@ -105,6 +105,10 @@ pub enum ChromeEvent {
     ZoomChanged {
         zoom: f64,
     },
+    /// D-07: Accessibility permission is missing for a trusted action;
+    /// chrome shows a short dismissible explanation notice. Emitted
+    /// only from a trusted action, never at launch.
+    TrustedInputExplanation,
     CheatSheetOpened {
         rows: Vec<ShortcutRow>,
     },

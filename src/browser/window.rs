@@ -1243,6 +1243,41 @@ impl Shared {
         }
     }
 
+    /// True when this window is key and the tab's page webview is its
+    /// first responder (trusted-typing precondition, 02-04 fix).
+    /// Non-macOS: no CGEvent path exists (AX gate already failed).
+    fn page_is_key_first_responder(&self, tab: TabId, window: &Window) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            use tao::platform::macos::WindowExtMacOS;
+            use wry::WebViewExtMacOS;
+            let ns_ptr = window.ns_window() as *const objc2_app_kit::NSWindow;
+            if ns_ptr.is_null() {
+                return false;
+            }
+            let ns_window = unsafe { &*ns_ptr };
+            if !ns_window.isKeyWindow() {
+                return false;
+            }
+            let Some(first) = ns_window.firstResponder() else {
+                return false;
+            };
+            let first_ptr = objc2::rc::Retained::as_ptr(&first) as *const c_void;
+            let mut is_page = false;
+            self.with_page(tab, |view| {
+                let wv = view.webview();
+                is_page = objc2::rc::Retained::as_ptr(&wv) as *const c_void == first_ptr;
+            });
+            is_page
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (tab, window);
+            false
+        }
+    }
+
     /// Execute one trusted post on the main thread: re-check the
     /// visible-active-tab and AX gates immediately before posting
     /// (the user can switch tabs between prepare and post), convert
@@ -1267,6 +1302,11 @@ impl Shared {
                 state.window.clone(),
             )
         };
+        if !super::driver::trusted::is_accessibility_trusted() {
+            // D-07 explanation in the chrome UI (dismissible notice);
+            // the verb still fails typed below with nothing posted.
+            self.emit(&ChromeEvent::TrustedInputExplanation);
+        }
         super::driver::js::trusted_gate(
             true,
             visible_active,
@@ -1289,17 +1329,15 @@ impl Shared {
                     (f64::from(origin.x), f64::from(origin.y)),
                     scale,
                     zoom_factor(zoom_percent),
-                    super::driver::trusted::primary_height_physical(scale),
                 );
                 #[cfg(debug_assertions)]
                 eprintln!(
-                    "lume trusted click: client=({client_x},{client_y}) bounds=({},{}) origin=({},{}) scale={scale} zoom={} primary_phys={} -> point={point:?}",
+                    "lume trusted click: client=({client_x},{client_y}) bounds=({},{}) origin=({},{}) scale={scale} zoom={} -> point={point:?}",
                     bounds.x,
                     bounds.y,
                     origin.x,
                     origin.y,
                     zoom_factor(zoom_percent),
-                    super::driver::trusted::primary_height_physical(scale),
                 );
                 // A click posted to an inactive window only activates
                 // it (observed: no hit lands); focus our own window
@@ -1314,7 +1352,25 @@ impl Shared {
             TrustedPost::Type {
                 text,
                 allow_newline,
-            } => super::driver::trusted::trusted_type(text, *allow_newline),
+            } => {
+                let Some(window) = window else {
+                    return Err(super::driver::DriverError::TabNotVisible);
+                };
+                // Keys go to the key window's first responder: focus
+                // our window + page webview, then confirm immediately
+                // before posting that this window is key and the page
+                // webview is first responder. Otherwise post nothing
+                // (the text must never land in the address bar or
+                // another window).
+                window.set_focus();
+                self.with_page(tab, |view| {
+                    let _ = view.focus();
+                });
+                if !self.page_is_key_first_responder(tab, &window) {
+                    return Err(super::driver::DriverError::TrustedInputUnavailable);
+                }
+                super::driver::trusted::trusted_type(text, *allow_newline)
+            }
         }
     }
 
@@ -1324,6 +1380,9 @@ impl Shared {
     /// settles; trusted posts bypass waking (D-08) and re-check their
     /// gates in `execute_trusted_post`.
     fn run_driver_commands(&self) {
+        if self.0.lock().unwrap().driver_shared.take_explain_pending() {
+            self.emit(&ChromeEvent::TrustedInputExplanation);
+        }
         {
             let mut state = self.0.lock().unwrap();
             state.driver_shared.note_active(state.model.active_id());

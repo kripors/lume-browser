@@ -126,9 +126,19 @@ pub struct DriverShared {
     /// every command drain; caller-side trusted gate reads it, and the
     /// main thread re-checks the model itself before posting.
     active: Mutex<Option<TabId>>,
+    /// Set on the caller thread when a trusted action finds AX
+    /// untrusted; window.rs emits the D-07 chrome explanation once
+    /// and clears it.
+    explain_pending: Mutex<bool>,
 }
 
 impl DriverShared {
+    pub fn note_explain_pending(&self) {
+        *self.explain_pending.lock().unwrap() = true;
+    }
+    pub fn take_explain_pending(&self) -> bool {
+        std::mem::replace(&mut *self.explain_pending.lock().unwrap(), false)
+    }
     pub fn note_active(&self, tab: Option<TabId>) {
         *self.active.lock().unwrap() = tab;
     }
@@ -515,6 +525,11 @@ impl JsPageDriver {
     fn trusted_pre_gates(&self, tab: TabId) -> Result<(), DriverError> {
         let visible = self.shared.active() == Some(tab);
         trusted_gate(true, visible, true)?;
+        if !super::trusted::is_accessibility_trusted() {
+            // D-07: queue the chrome explanation notice (window.rs
+            // emits it on the main thread); nothing is posted.
+            self.shared.note_explain_pending();
+        }
         super::trusted::ensure_accessibility_trusted()
     }
 

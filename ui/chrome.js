@@ -21,6 +21,10 @@ function applyPrivate(isPrivate) {
 // Initial payload: host puts ?private=1 on the chrome URL for private
 // windows, so theme + pill are correct before any IPC event arrives.
 applyPrivate(new URLSearchParams(location.search).has("private"));
+const trustedNoticeEl = $("trusted-notice");
+if ($("trusted-notice-close")) {
+  $("trusted-notice-close").addEventListener("click", () => { trustedNoticeEl.hidden = true; });
+}
 const cheatEl = $("cheat-sheet");
 const cheatRowsEl = $("cheat-rows");
 
@@ -260,6 +264,9 @@ window.__lume_receive = (event) => {
     case "navigation_state_changed":
       $("back-btn").disabled = !event.can_go_back;
       $("forward-btn").disabled = !event.can_go_forward;
+      break;
+    case "trusted_input_explanation":
+      if (trustedNoticeEl) trustedNoticeEl.hidden = false;
       break;
     case "zoom_changed": {
       const tab = activeTab();
