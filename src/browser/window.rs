@@ -1428,6 +1428,24 @@ impl Drop for BrowserWindow {
         if let Some(writer) = self.writer.take() {
             writer.shutdown();
         }
+        // Webview handlers hold `Shared`, and `State` holds the webviews: an
+        // Arc cycle. Break it so the webviews, private store and tao window
+        // are actually freed (the window closes when its last Arc drops).
+        // Dropped after unlocking: webview teardown may re-enter handlers.
+        let teardown = {
+            let mut s = self.shared.0.lock().unwrap();
+            #[cfg(target_os = "macos")]
+            let store = s.private_store.take();
+            #[cfg(not(target_os = "macos"))]
+            let store = ();
+            (
+                s.chrome.take(),
+                std::mem::take(&mut s.pages),
+                s.window.take(),
+                store,
+            )
+        };
+        drop(teardown);
     }
 }
 
