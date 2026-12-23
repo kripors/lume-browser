@@ -1316,6 +1316,19 @@ impl Shared {
                         self.load_into(cmd.tab, url.clone(), false);
                         url.clone()
                     }
+                    super::driver::js::NavAction::LoadSameDoc(url) => {
+                        self.0
+                            .lock()
+                            .unwrap()
+                            .driver_shared
+                            .note_nav_started(cmd.tab, url);
+                        let script =
+                            format!("location.href = {}", serde_json::to_string(url).unwrap());
+                        self.with_page(cmd.tab, |v| {
+                            let _ = v.evaluate_script(&script);
+                        });
+                        url.clone()
+                    }
                     super::driver::js::NavAction::Back => {
                         let cur = self.tab_url(cmd.tab);
                         self.0
@@ -1393,7 +1406,19 @@ impl Shared {
                 if hit && page.committed {
                     page.load_started = Some(Instant::now());
                 }
-                (hit, page.committed)
+                let committed_now = page.committed;
+                // TOOL-04: keep driver history bounds fresh across
+                // same-document moves (no Finished event fires there).
+                let bounds = page.view.as_ref().map(|view| {
+                    (
+                        view.can_go_back().unwrap_or(false),
+                        view.can_go_forward().unwrap_or(false),
+                    )
+                });
+                if let Some((back, forward)) = bounds {
+                    s.driver_shared.note_history_bounds(id, back, forward);
+                }
+                (hit, committed_now)
             };
             if deadline_hit && !committed {
                 self.fail(id);

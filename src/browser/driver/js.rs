@@ -32,6 +32,11 @@ pub const DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub enum NavAction {
     Load(String),
+    /// Same-document fragment change: executed as a page-side
+    /// `location.href` assignment on the main thread. `load_url` for a
+    /// fragment-only change starts a load that never emits Finished and
+    /// wedges the tab in `loading`, starving position polls (observed live).
+    LoadSameDoc(String),
     Back,
     Forward,
 }
@@ -53,6 +58,33 @@ pub struct DriverCommand {
 /// Pure expiry decision, unit-tested below.
 pub fn deadline_passed(deadline: Instant, now: Instant) -> bool {
     now >= deadline
+}
+
+/// Pure same-document completion decision (TOOL-04): given the document
+/// position (`href\nstate`) before dispatch and after, return the observed
+/// href when the position changed. For navigate (`requested = Some(url)`)
+/// the new href must be that URL modulo fragment — a fragment-only move;
+/// for history moves (`None`) any observed change counts. Unchanged
+/// position never completes (no unobserved claims).
+pub fn same_doc_href(before_pos: &str, now_pos: &str, requested: Option<&str>) -> Option<String> {
+    if before_pos == now_pos {
+        return None;
+    }
+    let href_now = now_pos.lines().next().unwrap_or("");
+    let href_before = before_pos.lines().next().unwrap_or("");
+    if href_now.is_empty() {
+        return None;
+    }
+    // State-only change (same href) counts only for history moves.
+    if requested.is_some() && href_now == href_before {
+        return None;
+    }
+    if let Some(r) = requested
+        && super::strip_fragment(href_now) != super::strip_fragment(r)
+    {
+        return None;
+    }
+    Some(href_now.to_string())
 }
 
 /// Per-tab host navigation state (TOOL-04): written by window.rs on the
@@ -110,11 +142,16 @@ impl DriverShared {
         }
     }
     /// wry PageLoadEvent::Finished observed for the current seq.
+    /// A failed seq stays failed: the error document's own Finished must
+    /// never clear `failed` or report success — only the next
+    /// `note_nav_started` (a real navigation) resets the state.
     pub fn note_finished(&self, tab: TabId, url: &str, can_back: bool, can_forward: bool) {
         let mut m = self.nav.lock().unwrap();
         let e = m.entry(tab).or_default();
+        if e.failed {
+            return;
+        }
         e.finished = true;
-        e.failed = false;
         e.finished_seq = e.seq;
         if !url.is_empty() {
             e.url = url.to_string();
@@ -130,9 +167,32 @@ impl DriverShared {
         e.failed = true;
         e.finished = false;
     }
-    /// Host Finished flag for wait(Loaded) (TOOL-05, Task 2).
+    /// Host Finished flag for wait(Loaded) (TOOL-05, Task 2). A failed
+    /// load (error page showing) is never reported finished.
     pub fn host_finished(&self, tab: TabId) -> bool {
-        self.nav_snapshot(tab).finished
+        let s = self.nav_snapshot(tab);
+        s.finished && !s.failed
+    }
+    /// A same-document move completed (no Finished): record the observed
+    /// URL so bounds shortcuts and later waits see the real position.
+    pub fn note_same_doc_url(&self, tab: TabId, url: &str) {
+        let mut m = self.nav.lock().unwrap();
+        let e = m.entry(tab).or_default();
+        if !url.is_empty() {
+            e.url = url.to_string();
+        }
+    }
+    /// Refresh history bounds from the live webview (window poll):
+    /// same-document pushState/back moves emit no Finished, so bounds
+    /// would otherwise go stale and back/forward could misjudge bounds.
+    pub fn note_history_bounds(&self, tab: TabId, can_back: bool, can_forward: bool) {
+        let mut m = self.nav.lock().unwrap();
+        if let Some(e) = m.get_mut(&tab)
+            && (e.can_back != can_back || e.can_forward != can_forward)
+        {
+            e.can_back = can_back;
+            e.can_forward = can_forward;
+        }
     }
     fn inc(&self, tab: TabId) {
         *self.in_flight.lock().unwrap().entry(tab).or_insert(0) += 1;
@@ -256,8 +316,23 @@ impl JsPageDriver {
     /// Top-frame href via a raw (non-envelope) evaluation, for the D-06
     /// navigation-as-evidence check. None when unavailable.
     fn top_href(&self, tab: TabId, timeout: Duration) -> Option<String> {
+        self.raw_string(tab, "location.href", timeout)
+    }
+
+    /// Live document position (`href + '\n' + JSON.stringify(history.state)`)
+    /// for same-document move detection: hash/pushState/back/forward moves
+    /// emit no Finished event but do change this string.
+    fn doc_position(&self, tab: TabId, timeout: Duration) -> Option<String> {
+        self.raw_string(
+            tab,
+            "location.href + '\\n' + JSON.stringify(history.state)",
+            timeout,
+        )
+    }
+
+    fn raw_string(&self, tab: TabId, script: &str, timeout: Duration) -> Option<String> {
         let body = self
-            .dispatch_with_timeout(tab, "location.href".to_string(), timeout)
+            .dispatch_with_timeout(tab, script.to_string(), timeout)
             .ok()?;
         serde_json::from_str::<String>(body.trim()).ok()
     }
@@ -353,40 +428,80 @@ impl JsPageDriver {
     /// Poll host nav state (caller thread) until this navigation's
     /// Finished is observed, it fails, or NAV_TIMEOUT_DEFAULT elapses.
     /// Never hangs, never claims completion not observed (TOOL-04).
-    fn wait_nav(&self, tab: TabId, before_finished_seq: u64, requested_url: &str) -> NavOutcome {
+    /// Same-document moves (hash, pushState history) emit no Finished:
+    /// they are detected by polling the live document position, and the
+    /// resulting URL reported is the observed one. `requested` is Some
+    /// for navigate (fragment must match it) and None for history moves.
+    fn wait_nav(
+        &self,
+        tab: TabId,
+        before_finished_seq: u64,
+        requested_url: &str,
+        before_pos: Option<String>,
+        requested: Option<&str>,
+    ) -> NavOutcome {
         let deadline = Instant::now() + NAV_TIMEOUT_DEFAULT;
+        let mut next_pos_poll = Instant::now();
         loop {
             let snap = self.shared.nav_snapshot(tab);
+            let outcome_url = if snap.url.is_empty() {
+                requested_url.to_string()
+            } else {
+                snap.url.clone()
+            };
+            if snap.failed {
+                return NavOutcome {
+                    url: outcome_url,
+                    completed: false,
+                };
+            }
             if snap.finished && snap.finished_seq != before_finished_seq {
                 self.invalidate_refs(tab);
                 return NavOutcome {
-                    url: if snap.url.is_empty() {
-                        requested_url.to_string()
-                    } else {
-                        snap.url
-                    },
+                    url: outcome_url,
                     completed: true,
-                };
-            }
-            if snap.failed {
-                return NavOutcome {
-                    url: if snap.url.is_empty() {
-                        requested_url.to_string()
-                    } else {
-                        snap.url
-                    },
-                    completed: false,
                 };
             }
             if Instant::now() >= deadline {
                 return NavOutcome {
-                    url: if snap.url.is_empty() {
-                        requested_url.to_string()
-                    } else {
-                        snap.url
-                    },
+                    url: outcome_url,
                     completed: false,
                 };
+            }
+            if let Some(before_pos) = &before_pos
+                && Instant::now() >= next_pos_poll
+            {
+                next_pos_poll = Instant::now() + Duration::from_millis(150);
+                if let Some(now_pos) = self.doc_position(tab, Duration::from_millis(300))
+                    && let Some(href) =
+                        same_doc_href(before_pos, &now_pos, requested)
+                {
+                    // Re-check shared state: a cross-document load that
+                    // finished meanwhile wins (and invalidates refs).
+                    let snap2 = self.shared.nav_snapshot(tab);
+                    if snap2.failed {
+                        return NavOutcome {
+                            url: if snap2.url.is_empty() {
+                                requested_url.to_string()
+                            } else {
+                                snap2.url
+                            },
+                            completed: false,
+                        };
+                    }
+                    if snap2.finished && snap2.finished_seq != before_finished_seq {
+                        self.invalidate_refs(tab);
+                        return NavOutcome {
+                            url: if snap2.url.is_empty() { href } else { snap2.url },
+                            completed: true,
+                        };
+                    }
+                    self.shared.note_same_doc_url(tab, &href);
+                    return NavOutcome {
+                        url: href,
+                        completed: true,
+                    };
+                }
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -449,6 +564,65 @@ mod tests {
             Err(DriverError::FillNotAccepted)
         ));
         assert!(check_fill_readback("true", "true", true).unwrap().accepted);
+    }
+
+    #[test]
+    fn failed_state_survives_error_page_finished() {
+        let shared = DriverShared::default();
+        let tab = TabId(7);
+        shared.note_nav_started(tab, "http://127.0.0.1:1/");
+        let before = shared.nav_snapshot(tab);
+        assert_eq!(before.seq, 1);
+        shared.note_load_failed(tab);
+        // Error document's own Finished arrives: must NOT clear failure,
+        // must NOT advance finished_seq, must NOT report finished.
+        shared.note_finished(tab, "about:blank", false, false);
+        let s = shared.nav_snapshot(tab);
+        assert!(s.failed);
+        assert!(!s.finished);
+        assert_eq!(s.finished_seq, 0);
+        assert!(!shared.host_finished(tab));
+        // A later real navigation resets, then its Finished counts.
+        shared.note_nav_started(tab, "https://example.com/");
+        assert!(!shared.nav_snapshot(tab).failed);
+        shared.note_finished(tab, "https://example.com/", false, false);
+        let s = shared.nav_snapshot(tab);
+        assert!(s.finished && !s.failed && s.finished_seq == s.seq && s.seq == 2);
+        assert!(shared.host_finished(tab));
+    }
+
+    #[test]
+    fn same_doc_href_decision() {
+        let before = "http://a.test/spa\nnull";
+        // Unchanged never completes.
+        assert_eq!(same_doc_href(before, before, None), None);
+        assert_eq!(
+            same_doc_href(before, before, Some("http://a.test/spa#x")),
+            None
+        );
+        // Fragment move for navigate: observed href returned.
+        assert_eq!(
+            same_doc_href(before, "http://a.test/spa#x\nnull", Some("http://a.test/spa#x"))
+                .as_deref(),
+            Some("http://a.test/spa#x")
+        );
+        // Fragment move to a different document does not count for navigate.
+        assert_eq!(
+            same_doc_href(before, "http://a.test/other#x\nnull", Some("http://a.test/spa#x")),
+            None
+        );
+        // History move (pushState back): any observed change counts.
+        assert_eq!(
+            same_doc_href("http://a.test/spa\n{\"k\":1}", "http://a.test/\nnull", None)
+                .as_deref(),
+            Some("http://a.test/")
+        );
+        // State-only history move counts for history, not for navigate.
+        assert!(same_doc_href(before, "http://a.test/spa\n{\"k\":2}", None).is_some());
+        assert_eq!(
+            same_doc_href(before, "http://a.test/spa\n{\"k\":2}", Some("http://a.test/spa")),
+            None
+        );
     }
 
     #[test]
@@ -558,47 +732,78 @@ impl PageDriver for JsPageDriver {
             return Err(DriverError::NavigationFailed);
         }
         let before = self.shared.nav_snapshot(tab);
-        // TOOL-04 flagged assumption: same-document (hash) transition on
-        // an already-finished document completes immediately.
-        if before.finished
-            && !before.url.is_empty()
-            && strip_fragment(url) == strip_fragment(&before.url)
-            && url != before.url
-        {
-            return Ok(NavOutcome {
-                url: url.to_string(),
-                completed: true,
-            });
-        }
-        self.dispatch_nav(tab, NavAction::Load(url.to_string()))?;
-        Ok(self.wait_nav(tab, before.finished_seq, url))
+        // Always dispatch: even a fragment-only change is a real
+        // navigation whose resulting URL must be observed (item 2).
+        // wait_nav detects the same-document case via live position.
+        let before_pos = self.doc_position(tab, Duration::from_secs(3));
+        let same_doc = before_pos.as_deref().is_some_and(|p| {
+            let href = p.lines().next().unwrap_or("");
+            !href.is_empty() && strip_fragment(href) == strip_fragment(url) && href != url
+        });
+        let action = if same_doc {
+            NavAction::LoadSameDoc(url.to_string())
+        } else {
+            NavAction::Load(url.to_string())
+        };
+        self.dispatch_nav(tab, action)?;
+        Ok(self.wait_nav(
+            tab,
+            before.finished_seq,
+            url,
+            before_pos,
+            Some(url),
+        ))
     }
 
     fn back(&self, tab: TabId) -> Result<NavOutcome, DriverError> {
         let before = self.shared.nav_snapshot(tab);
         if !before.can_back {
-            // At history bounds: current url, completed, no dispatch.
+            // At history bounds: observed current url, completed, no dispatch.
+            let url = self
+                .doc_position(tab, Duration::from_secs(3))
+                .and_then(|p| p.lines().next().map(str::to_string))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(before.url);
             return Ok(NavOutcome {
-                url: before.url,
+                url,
                 completed: true,
             });
         }
         let requested = before.url.clone();
+        let before_pos = self.doc_position(tab, Duration::from_secs(3));
         self.dispatch_nav(tab, NavAction::Back)?;
-        Ok(self.wait_nav(tab, before.finished_seq, &requested))
+        Ok(self.wait_nav(
+            tab,
+            before.finished_seq,
+            &requested,
+            before_pos,
+            None,
+        ))
     }
 
     fn forward(&self, tab: TabId) -> Result<NavOutcome, DriverError> {
         let before = self.shared.nav_snapshot(tab);
         if !before.can_forward {
+            let url = self
+                .doc_position(tab, Duration::from_secs(3))
+                .and_then(|p| p.lines().next().map(str::to_string))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(before.url);
             return Ok(NavOutcome {
-                url: before.url,
+                url,
                 completed: true,
             });
         }
         let requested = before.url.clone();
+        let before_pos = self.doc_position(tab, Duration::from_secs(3));
         self.dispatch_nav(tab, NavAction::Forward)?;
-        Ok(self.wait_nav(tab, before.finished_seq, &requested))
+        Ok(self.wait_nav(
+            tab,
+            before.finished_seq,
+            &requested,
+            before_pos,
+            None,
+        ))
     }
 
     fn wait(&self, tab: TabId, cond: WaitCondition, timeout: Duration) -> Result<(), DriverError> {
