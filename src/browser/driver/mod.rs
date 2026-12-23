@@ -5,6 +5,7 @@
 #[cfg(debug_assertions)]
 pub mod harness;
 pub mod js;
+pub mod trusted;
 
 use serde::{Deserialize, Serialize};
 
