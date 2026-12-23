@@ -53,10 +53,7 @@ const NEW_TAB_HTML: &str = r##"<!doctype html>
 <p>Search or enter an address to get started. Press ⌘L to jump to the address bar.</p>
 </body></html>"##;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowKind {
-    Normal,
-}
+pub use super::session::WindowKind;
 
 pub fn chrome_bounds(size: PhysicalSize<u32>) -> Rect {
     Rect {
