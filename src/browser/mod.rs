@@ -1,5 +1,6 @@
 pub mod address;
 pub mod chrome_ipc;
+pub mod driver;
 pub mod session;
 pub mod shortcuts;
 pub mod sleep;

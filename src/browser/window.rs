@@ -173,6 +173,16 @@ struct State {
     window_id: String,
     writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
     debouncer: Debouncer,
+    driver_tx: std::sync::mpsc::Sender<DriverCommand>,
+    driver_rx: std::sync::mpsc::Receiver<DriverCommand>,
+    driver_pending: Vec<PendingDriverCmd>,
+    harness_started: bool,
+}
+
+struct PendingDriverCmd {
+    cmd: DriverCommand,
+    started: Instant,
+    woke: bool,
 }
 
 #[derive(Clone)]
@@ -188,6 +198,7 @@ impl Shared {
         kind: WindowKind,
         writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
     ) -> Self {
+        let (driver_tx, driver_rx) = std::sync::mpsc::channel();
         Self(Arc::new(Mutex::new(State {
             chrome: None,
             window: Some(window),
@@ -203,6 +214,10 @@ impl Shared {
             window_id: uuid::Uuid::new_v4().to_string(),
             writer_tx,
             debouncer: Debouncer::new(Duration::from_secs(1)),
+            driver_tx,
+            driver_rx,
+            driver_pending: Vec::new(),
+            harness_started: false,
         })))
     }
 
@@ -417,6 +432,7 @@ impl Shared {
         };
         let view = build_child(
             builder
+                .with_initialization_script(PRELUDE_JS)
                 .with_html(NEW_TAB_HTML)
                 .with_background_color((255, 255, 255, 255))
                 .with_navigation_handler(|url| {
@@ -1625,6 +1641,13 @@ impl BrowserWindow {
     }
 
     /// True when the last tab closed and the window must close now.
+    /// Window-bound PageDriver handle (per-window TabIds).
+    #[allow(dead_code)] // 02-02 verb surface
+    pub fn page_driver(&self) -> super::driver::JsPageDriver {
+        let tx = self.shared.0.lock().unwrap().driver_tx.clone();
+        super::driver::JsPageDriver::new(tx, self.window.clone())
+    }
+
     pub fn poll(&self) -> bool {
         self.shared.poll()
     }

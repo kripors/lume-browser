@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>closed shadow</title></head>
+<body>
+  <closed-host id="closed1"></closed-host>
+  <button id="outside">Outside button</button>
+  <script>
+    class ClosedHost extends HTMLElement {
+      constructor() {
+        super();
+        this.attachShadow({ mode: 'closed' }).innerHTML =
+          '<button>Inside closed shadow</button>';
+      }
+    }
+    customElements.define('closed-host', ClosedHost);
+  </script>
+</body></html>
