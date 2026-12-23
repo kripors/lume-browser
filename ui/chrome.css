@@ -1,3 +1,6 @@
+/* UA [hidden] rule does not cover SVG elements. */
+svg[hidden] { display: none; }
+
 :root {
   --dominant: #ECECEC;
   --secondary: #FFFFFF;

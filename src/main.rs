@@ -1,7 +1,7 @@
 mod browser;
 
 use anyhow::Result;
-use browser::shortcuts::lookup;
+use browser::shortcuts::{SHORTCUTS, ShortcutAction, lookup};
 use browser::window::{BrowserWindow, open_private_window};
 use tao::event::{ElementState, Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
@@ -9,6 +9,42 @@ use tao::keyboard::{KeyCode, ModifiersState};
 
 // muda menu item id for Help > Keyboard Shortcuts (⌘/).
 const MENU_CHEAT_SHEET: &str = "lume-cheat-sheet";
+// Prefix for Tabs-menu items; the suffix is the index into SHORTCUTS.
+const MENU_SHORTCUT_PREFIX: &str = "lume-sc-";
+
+/// Menu accelerator for a SHORTCUTS row. Key equivalents are the only path
+/// that fires while a page WKWebView is first responder (tao never sees those keys).
+fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
+    use muda::accelerator::{Accelerator, Code, Modifiers};
+    let (mods, code) = match action {
+        ShortcutAction::NewTab => (Modifiers::META, Code::KeyT),
+        ShortcutAction::CloseTab => (Modifiers::META, Code::KeyW),
+        ShortcutAction::FocusAddressBar => (Modifiers::META, Code::KeyL),
+        ShortcutAction::Reload => (Modifiers::META, Code::KeyR),
+        ShortcutAction::SwitchToTab(n) => (
+            Modifiers::META,
+            [
+                Code::Digit1,
+                Code::Digit2,
+                Code::Digit3,
+                Code::Digit4,
+                Code::Digit5,
+                Code::Digit6,
+                Code::Digit7,
+                Code::Digit8,
+                Code::Digit9,
+            ][usize::from(n.clamp(1, 9)) - 1],
+        ),
+        ShortcutAction::PreviousTab => (Modifiers::META, Code::BracketLeft),
+        ShortcutAction::NextTab => (Modifiers::META, Code::BracketRight),
+        ShortcutAction::ZoomIn => (Modifiers::META, Code::Equal),
+        ShortcutAction::ZoomOut => (Modifiers::META, Code::Minus),
+        ShortcutAction::ActualSize => (Modifiers::META, Code::Digit0),
+        ShortcutAction::NewPrivateWindow => (Modifiers::META | Modifiers::SHIFT, Code::KeyN),
+        ShortcutAction::ToggleCheatSheet => (Modifiers::META, Code::Slash),
+    };
+    Accelerator::new(mods, code)
+}
 
 /// Native menu (D-04). The shortcuts table is the single source for key
 /// handling and the cheat-sheet; the Help item carries ⌘/ as its accelerator
@@ -44,14 +80,28 @@ fn build_menu() -> muda::Menu {
     .expect("edit submenu items are valid");
     let _ = menu.append(&edit);
 
+    let tabs_menu = muda::Submenu::new("Tabs", true);
+    for (i, sc) in SHORTCUTS.iter().enumerate() {
+        let label = match sc.action {
+            ShortcutAction::ToggleCheatSheet => continue, // lives under Help
+            ShortcutAction::SwitchToTab(n) => format!("Tab {n}"),
+            _ => sc.label.to_string(),
+        };
+        let item = muda::MenuItem::with_id(
+            format!("{MENU_SHORTCUT_PREFIX}{i}"),
+            label,
+            true,
+            Some(accelerator(sc.action)),
+        );
+        let _ = tabs_menu.append(&item);
+    }
+    let _ = menu.append(&tabs_menu);
+
     let cheat = muda::MenuItem::with_id(
         MENU_CHEAT_SHEET,
         "Keyboard Shortcuts",
         true,
-        Some(muda::accelerator::Accelerator::new(
-            muda::accelerator::Modifiers::META,
-            muda::accelerator::Code::Slash,
-        )),
+        Some(accelerator(ShortcutAction::ToggleCheatSheet)),
     );
     let help =
         muda::Submenu::with_items("Help", true, &[&cheat]).expect("help submenu items are valid");
@@ -205,10 +255,27 @@ fn main() -> Result<()> {
             }
             Event::MainEventsCleared => {
                 while let Ok(ev) = muda::MenuEvent::receiver().try_recv() {
-                    if ev.id.0 == MENU_CHEAT_SHEET
-                        && let Some(win) = windows.last()
+                    let action = if ev.id.0 == MENU_CHEAT_SHEET {
+                        Some(ShortcutAction::ToggleCheatSheet)
+                    } else {
+                        ev.id
+                            .0
+                            .strip_prefix(MENU_SHORTCUT_PREFIX)
+                            .and_then(|i| i.parse::<usize>().ok())
+                            .and_then(|i| SHORTCUTS.get(i))
+                            .map(|sc| sc.action)
+                    };
+                    let Some(action) = action else { continue };
+                    if action == ShortcutAction::NewPrivateWindow {
+                        if let Ok(w) = open_private_window(event_loop) {
+                            windows.push(w);
+                        }
+                    } else if let Some(win) = windows
+                        .iter()
+                        .find(|w| w.is_focused())
+                        .or_else(|| windows.last())
                     {
-                        win.execute_action(browser::shortcuts::ShortcutAction::ToggleCheatSheet);
+                        win.execute_action(action);
                     }
                 }
                 // Poll every window; a window whose last tab closed is

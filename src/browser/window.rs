@@ -1008,6 +1008,12 @@ impl Shared {
                 let _ = chrome.set_bounds(full_bounds(size));
             }
         }
+        // Child webviews stack page-over-chrome; hide the page so the grown chrome overlay is visible.
+        if let Some(id) = self.active_id() {
+            self.with_page(id, |view| {
+                let _ = view.set_visible(false);
+            });
+        }
         let rows = cheat_sheet_rows()
             .into_iter()
             .map(|r| ShortcutRow {
@@ -1034,6 +1040,11 @@ impl Shared {
             }
         }
         self.emit(&ChromeEvent::CheatSheetClosed);
+        if let Some(id) = self.active_id() {
+            self.with_page(id, |view| {
+                let _ = view.set_visible(true);
+            });
+        }
         if was_address_focus {
             self.focus_address_js();
         } else if let Some(id) = self.active_id() {
@@ -1178,8 +1189,12 @@ impl Shared {
                 self.fail(id);
             }
         }
+        // Progress only while loading: estimatedProgress keeps changing after didFinish and would re-arm stop.
         #[cfg(target_os = "macos")]
-        if let Some(id) = self.active_id() {
+        if let Some(id) = self
+            .active_id()
+            .filter(|id| self.0.lock().unwrap().model.get(*id).is_some_and(|t| t.loading))
+        {
             use wry::WebViewExtMacOS;
             let last = self
                 .0
@@ -1498,6 +1513,10 @@ impl BrowserWindow {
 
     pub fn window_id(&self) -> WindowId {
         self.window.id()
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.window.is_focused()
     }
 
     pub fn execute_action(&self, action: ShortcutAction) {

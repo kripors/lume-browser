@@ -64,7 +64,8 @@ function renderAddress() {
   }
   const isHttp = url.startsWith("http://");
   const isHttps = url.startsWith("https://");
-  lockIcon.hidden = !isHttps;
+  // SVGElement has no `hidden` IDL property; toggle the attribute.
+  lockIcon.toggleAttribute("hidden", !isHttps);
   notSecure.hidden = !(isHttp && url);
   lockIcon.setAttribute("aria-label", "Secure connection");
   const zoom = tab ? tab.zoom : 100;
@@ -78,8 +79,8 @@ function renderProgress() {
   if (loading && progress != null) {
     progressFill.style.width = Math.round(Math.min(1, Math.max(0, progress)) * 100) + "%";
   }
-  reloadIcon.hidden = loading;
-  stopIcon.hidden = !loading;
+  reloadIcon.toggleAttribute("hidden", loading);
+  stopIcon.toggleAttribute("hidden", !loading);
   reloadStopBtn.setAttribute("aria-label", loading ? "Stop" : "Reload");
   reloadStopBtn.title = loading ? "Stop" : "Reload";
 }
