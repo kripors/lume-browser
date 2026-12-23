@@ -168,6 +168,7 @@ fn main() -> Result<()> {
 
         if !booted {
             booted = true;
+            set_dock_icon();
             match BrowserWindow::new(event_loop) {
                 Ok(w) => windows.push(w),
                 Err(_) => {
