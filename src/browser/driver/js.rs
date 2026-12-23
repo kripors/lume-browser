@@ -344,6 +344,15 @@ struct InFlightGuard {
     shared: Arc<DriverShared>,
     tab: TabId,
 }
+impl InFlightGuard {
+    /// The ONLY constructor: increments the in-flight count, so an
+    /// outer guard held across waits/evidence windows genuinely blocks
+    /// sleep (D-14) and cannot release someone else's hold on drop.
+    fn new(shared: Arc<DriverShared>, tab: TabId) -> Self {
+        shared.inc(tab);
+        Self { shared, tab }
+    }
+}
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.shared.dec(self.tab);
@@ -396,11 +405,7 @@ impl JsPageDriver {
         script: String,
         timeout: Duration,
     ) -> Result<String, DriverError> {
-        self.shared.inc(tab);
-        let _guard = InFlightGuard {
-            shared: self.shared.clone(),
-            tab,
-        };
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
         let deadline = Instant::now() + timeout;
         self.tx
@@ -525,11 +530,7 @@ impl JsPageDriver {
     /// load has been dispatched (not finished — see wait_nav). The queue
     /// wakes sleeping tabs first (ensure-live), exactly like evaluate.
     fn dispatch_nav(&self, tab: TabId, action: NavAction) -> Result<String, DriverError> {
-        self.shared.inc(tab);
-        let _guard = InFlightGuard {
-            shared: self.shared.clone(),
-            tab,
-        };
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
         self.tx
             .send(DriverCommand {
@@ -552,11 +553,7 @@ impl JsPageDriver {
     /// can switch tabs between prepare and post), converts the client
     /// point, and posts to Lume's own pid. Never wakes a sleeping tab.
     fn dispatch_trusted_post(&self, tab: TabId, post: TrustedPost) -> Result<(), DriverError> {
-        self.shared.inc(tab);
-        let _guard = InFlightGuard {
-            shared: self.shared.clone(),
-            tab,
-        };
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
         self.tx
             .send(DriverCommand {
@@ -915,10 +912,7 @@ impl PageDriver for JsPageDriver {
     fn click(&self, tab: TabId, r: &RefId, trusted: bool) -> Result<ClickOutcome, DriverError> {
         self.check_ref(tab, r)?;
         if trusted {
-            let _guard = InFlightGuard {
-                shared: self.shared.clone(),
-                tab,
-            };
+            let _guard = InFlightGuard::new(self.shared.clone(), tab);
             // Gates in plan order; nothing is delivered on any failure.
             self.trusted_pre_gates(tab)?;
             let call = format!("prepareTrusted({})", serde_json::to_string(&r.0).unwrap());
@@ -927,9 +921,16 @@ impl PageDriver for JsPageDriver {
             let cx = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
             let cy = v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0);
             // A native <select> popup can enter a blocking tracking
-            // loop inside mouseDown: refuse trusted clicks on it and
-            // point the caller at fill instead.
-            if v.get("tag").and_then(|x| x.as_str()) == Some("select") {
+            // loop inside mouseDown: refuse trusted clicks on it (or
+            // inside it) and point the caller at fill instead.
+            let in_select = v
+                .get("in_select")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if trusted_click_select_refused(
+                v.get("tag").and_then(|x| x.as_str()).unwrap_or(""),
+                in_select,
+            ) {
                 return Err(DriverError::NotActionable {
                     reason: "trusted_click_select_use_fill",
                 });
@@ -970,10 +971,7 @@ impl PageDriver for JsPageDriver {
             });
         }
         // Hold the D-14 sleep exemption across the evidence window too.
-        let _guard = InFlightGuard {
-            shared: self.shared.clone(),
-            tab,
-        };
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let href_before = self.top_href(tab, Duration::from_secs(3));
         let call = format!("click({})", serde_json::to_string(&r.0).unwrap());
         let body = self.dispatch(tab, self.verb_script(call))?;
@@ -993,10 +991,7 @@ impl PageDriver for JsPageDriver {
     ) -> Result<FillOutcome, DriverError> {
         self.check_ref(tab, r)?;
         if trusted {
-            let _guard = InFlightGuard {
-                shared: self.shared.clone(),
-                tab,
-            };
+            let _guard = InFlightGuard::new(self.shared.clone(), tab);
             self.trusted_pre_gates(tab)?;
             let href_before = self.top_href(tab, Duration::from_secs(3));
             let call = format!("focusTrusted({})", serde_json::to_string(&r.0).unwrap());
@@ -1018,13 +1013,9 @@ impl PageDriver for JsPageDriver {
             } else {
                 value.chars().filter(|c| *c != '\n' && *c != '\r').collect()
             };
-            self.dispatch_trusted_post(
-                tab,
-                TrustedPost::Type {
-                    text: effective.clone(),
-                    allow_newline: multiline,
-                },
-            )?;
+            // Empty request: typing "" is a no-op that would leave the
+            // selected text in place; Backspace clears it instead.
+            self.dispatch_trusted_post(tab, trusted_fill_post(&effective, multiline))?;
             // NSEvent delivery may be asynchronous: poll the read-back on
             // the caller thread (never the main thread) until the
             // typed text lands or the bound elapses.
@@ -1053,10 +1044,7 @@ impl PageDriver for JsPageDriver {
                 },
             });
         }
-        let _guard = InFlightGuard {
-            shared: self.shared.clone(),
-            tab,
-        };
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let href_before = self.top_href(tab, Duration::from_secs(3));
         // Pre-fill value for the late-revert check after the evidence
         // window; unreadable pre-value skips that check, never the fill.
@@ -1102,6 +1090,7 @@ impl PageDriver for JsPageDriver {
     }
 
     fn navigate(&self, tab: TabId, url: &str) -> Result<NavOutcome, DriverError> {
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         if !navigation_url_allowed(url) {
             return Err(DriverError::NavigationFailed);
         }
@@ -1124,6 +1113,7 @@ impl PageDriver for JsPageDriver {
     }
 
     fn back(&self, tab: TabId) -> Result<NavOutcome, DriverError> {
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let before = self.shared.nav_snapshot(tab);
         if !before.can_back {
             // At history bounds: observed current url, completed, no dispatch.
@@ -1144,6 +1134,7 @@ impl PageDriver for JsPageDriver {
     }
 
     fn forward(&self, tab: TabId) -> Result<NavOutcome, DriverError> {
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let before = self.shared.nav_snapshot(tab);
         if !before.can_forward {
             let url = self
@@ -1163,6 +1154,7 @@ impl PageDriver for JsPageDriver {
     }
 
     fn wait(&self, tab: TabId, cond: WaitCondition, timeout: Duration) -> Result<(), DriverError> {
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
         // Unknown / previous-generation ref: StaleRef immediately, no polling.
         if let WaitCondition::RefPresent(r) = &cond {
             self.check_ref(tab, r)?;
