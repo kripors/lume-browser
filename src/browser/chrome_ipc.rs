@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 /// Chrome -> host commands (T-01-01: serde-decoded, unknown variants rejected).
+/// Tab ids are validated against the TabModel host-side before any wry call
+/// (T-02-01); zoom percents are clamped/snapped to the ladder host-side.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChromeCommand {
@@ -11,9 +13,44 @@ pub enum ChromeCommand {
     Forward,
     FocusAddressBar,
     Retry,
+    NewTab,
+    CloseTab { tab_id: u64 },
+    ActivateTab { tab_id: u64 },
+    MoveTab { tab_id: u64, to_index: usize },
+    PreviousTab,
+    NextTab,
+    ZoomIn,
+    ZoomOut,
+    /// Reset-to-100 click on the zoom indicator (D-02); host snaps anyway.
+    SetZoom { percent: f64 },
+    ToggleShortcuts,
+    CloseShortcuts,
+    AddressFocusChanged { focused: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabInfo {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub favicon: Option<String>,
+    pub loading: bool,
+    pub secure: bool,
+    pub zoom: f64,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShortcutRow {
+    pub glyph: String,
+    pub label: String,
 }
 
 /// Host -> chrome events, pushed via `evaluate_script`.
+/// `TabsChanged` is the full tab-strip snapshot (every tab); the legacy
+/// per-field events mirror the *active* tab only (address bar, progress,
+/// nav buttons) and are re-emitted on tab activation.
 #[allow(clippy::enum_variant_names)] // variant names are the plan-mandated IPC contract
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -25,6 +62,11 @@ pub enum ChromeEvent {
     SecureStateChanged { secure: bool },
     UrlChanged { url: String },
     NavigationStateChanged { can_go_back: bool, can_go_forward: bool },
+    TabsChanged { tabs: Vec<TabInfo>, active_id: Option<u64> },
+    TabActivated { tab_id: u64 },
+    ZoomChanged { zoom: f64 },
+    CheatSheetOpened { rows: Vec<ShortcutRow> },
+    CheatSheetClosed,
 }
 
 pub fn parse_command(body: &str) -> Option<ChromeCommand> {
@@ -43,12 +85,25 @@ mod tests {
         );
         assert_eq!(parse_command(r#"{"type":"reload"}"#), Some(ChromeCommand::Reload));
         assert_eq!(parse_command(r#"{"type":"stop"}"#), Some(ChromeCommand::Stop));
+        assert_eq!(
+            parse_command(r#"{"type":"close_tab","tab_id":3}"#),
+            Some(ChromeCommand::CloseTab { tab_id: 3 })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"move_tab","tab_id":2,"to_index":0}"#),
+            Some(ChromeCommand::MoveTab { tab_id: 2, to_index: 0 })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"set_zoom","percent":150.0}"#),
+            Some(ChromeCommand::SetZoom { percent: 150.0 })
+        );
     }
 
     #[test]
     fn unknown_or_malformed_rejected() {
         assert_eq!(parse_command(r#"{"type":"__pwned"}"#), None);
         assert_eq!(parse_command(r#"{"type":"navigate"}"#), None);
+        assert_eq!(parse_command(r#"{"type":"close_tab"}"#), None);
         assert_eq!(parse_command("not json"), None);
         assert_eq!(parse_command(""), None);
     }
@@ -57,5 +112,7 @@ mod tests {
     fn events_round_trip() {
         let json = serde_json::to_string(&ChromeEvent::ProgressChanged { progress: Some(0.5) }).unwrap();
         assert_eq!(json, r#"{"type":"progress_changed","progress":0.5}"#);
+        let json = serde_json::to_string(&ChromeEvent::TabActivated { tab_id: 3 }).unwrap();
+        assert_eq!(json, r#"{"type":"tab_activated","tab_id":3}"#);
     }
 }

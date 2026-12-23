@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,10 @@ use wry::{Rect, WebView, WebViewBuilder};
 use wry::WebViewBuilderExtUnix;
 
 use super::address::{display_url, is_secure, resolve_input};
-use super::chrome_ipc::{ChromeCommand, ChromeEvent, parse_command};
+use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
+use super::shortcuts::{ShortcutAction, cheat_sheet_rows};
+use super::tabs::{TabId, TabModel};
+use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
 
 pub const CHROME_HEIGHT: u32 = 80;
 
@@ -61,29 +65,41 @@ pub fn chrome_bounds(size: PhysicalSize<u32>) -> Rect {
     }
 }
 
-/// D-01/D-03: the page area is the window minus the 80px chrome rect.
-/// Phase 4's chat column will shrink this further; nothing else computes bounds.
-pub fn page_bounds(size: PhysicalSize<u32>) -> Rect {
+/// Cheat-sheet open: chrome grows to full window (page webview NOT resized).
+pub fn full_bounds(size: PhysicalSize<u32>) -> Rect {
     Rect {
-        position: tao::dpi::LogicalPosition::new(0, CHROME_HEIGHT.min(size.height)).into(),
-        size: tao::dpi::LogicalSize::new(
-            size.width,
-            size.height.saturating_sub(CHROME_HEIGHT),
-        )
-        .into(),
+        position: tao::dpi::LogicalPosition::new(0, 0).into(),
+        size: tao::dpi::LogicalSize::new(size.width, size.height).into(),
     }
 }
 
-struct State {
-    chrome: Option<WebView>,
-    page: Option<WebView>,
-    loading: bool,
+/// D-01/D-03: the page area is the window minus the 80px chrome rect.
+pub fn page_bounds(size: PhysicalSize<u32>) -> Rect {
+    Rect {
+        position: tao::dpi::LogicalPosition::new(0, CHROME_HEIGHT.min(size.height)).into(),
+        size: tao::dpi::LogicalSize::new(size.width, size.height.saturating_sub(CHROME_HEIGHT)).into(),
+    }
+}
+
+#[derive(Default)]
+struct PageRuntime {
+    view: Option<WebView>,
     committed: bool,
-    current_url: String,
     failed_url: Option<String>,
     showing_error: bool,
     load_started: Option<Instant>,
     last_progress: f64,
+}
+
+struct State {
+    chrome: Option<WebView>,
+    window: Option<Arc<Window>>,
+    size: PhysicalSize<u32>,
+    model: TabModel,
+    pages: HashMap<TabId, PageRuntime>,
+    cheat_open: bool,
+    address_focused: bool,
+    close_requested: bool,
 }
 
 #[derive(Clone)]
@@ -93,17 +109,16 @@ impl Shared {
     // State is main-thread-affine (wry WebViews are !Send); every access is
     // on the tao main thread, so Arc is used purely as a shared handle.
     #[allow(clippy::arc_with_non_send_sync)]
-    fn new() -> Self {
+    fn new(window: Arc<Window>, size: PhysicalSize<u32>) -> Self {
         Self(Arc::new(Mutex::new(State {
             chrome: None,
-            page: None,
-            loading: false,
-            committed: false,
-            current_url: String::new(),
-            failed_url: None,
-            showing_error: false,
-            load_started: None,
-            last_progress: -1.0,
+            window: Some(window),
+            size,
+            model: TabModel::new(),
+            pages: HashMap::new(),
+            cheat_open: false,
+            address_focused: false,
+            close_requested: false,
         })))
     }
 
@@ -115,230 +130,677 @@ impl Shared {
         }
     }
 
-    fn set_loading(&self, loading: bool, progress: Option<f64>) {
-        self.0.lock().unwrap().loading = loading;
-        self.emit(&ChromeEvent::ProgressChanged { progress });
+    fn emit_tabs(&self) {
+        let (tabs, active_id) = {
+            let state = self.0.lock().unwrap();
+            let tabs = state
+                .model
+                .tabs()
+                .iter()
+                .map(|t| TabInfo {
+                    id: t.id.0,
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    favicon: t.favicon.clone(),
+                    loading: t.loading,
+                    secure: t.secure,
+                    zoom: t.zoom,
+                    can_go_back: t.can_go_back,
+                    can_go_forward: t.can_go_forward,
+                })
+                .collect();
+            (tabs, state.model.active_id().map(|id| id.0))
+        };
+        self.emit(&ChromeEvent::TabsChanged { tabs, active_id });
     }
+
+    /// Mirror the active tab into the legacy address-bar/progress events.
+    fn emit_active(&self) {
+        let snapshot = {
+            let state = self.0.lock().unwrap();
+            let Some(tab) = state.model.active_tab() else { return };
+            let progress = state
+                .pages
+                .get(&tab.id)
+                .map_or(0.0, |p| if p.last_progress < 0.0 { 0.0 } else { p.last_progress });
+            (
+                tab.url.clone(),
+                tab.secure,
+                tab.title.clone(),
+                tab.favicon.clone(),
+                tab.loading,
+                progress,
+                tab.can_go_back,
+                tab.can_go_forward,
+                tab.zoom,
+            )
+        };
+        let (url, secure, title, favicon, loading, progress, back, forward, zoom) = snapshot;
+        self.emit(&ChromeEvent::UrlChanged { url });
+        self.emit(&ChromeEvent::SecureStateChanged { secure });
+        self.emit(&ChromeEvent::TitleChanged { title });
+        self.emit(&ChromeEvent::FaviconChanged { url: favicon });
+        self.emit(&ChromeEvent::ProgressChanged {
+            progress: loading.then_some(progress),
+        });
+        self.emit(&ChromeEvent::NavigationStateChanged {
+            can_go_back: back,
+            can_go_forward: forward,
+        });
+        self.emit(&ChromeEvent::ZoomChanged { zoom });
+    }
+
+    fn sync_visibility(&self) {
+        let state = self.0.lock().unwrap();
+        let active = state.model.active_id();
+        for (id, page) in &state.pages {
+            if let Some(view) = &page.view {
+                let _ = view.set_visible(Some(*id) == active);
+            }
+        }
+    }
+
+    fn active_id(&self) -> Option<TabId> {
+        self.0.lock().unwrap().model.active_id()
+    }
+
+    fn tab(&self, id: TabId) -> bool {
+        self.0.lock().unwrap().model.get(id).is_some()
+    }
+
+    // ---- tab lifecycle ----
+
+    fn open_tab(&self, focus_address: bool) {
+        let (window, size) = {
+            let mut state = self.0.lock().unwrap();
+            let id = state.model.open();
+            state.pages.insert(id, PageRuntime::default());
+            (state.window.clone(), state.size)
+        };
+        let Some(id) = self.active_id() else { return };
+        let Some(window) = window else { return };
+        match self.create_page(&window, size, id) {
+            Ok(view) => {
+                let _ = view.set_visible(true);
+                self.0.lock().unwrap().pages.get_mut(&id).unwrap().view = Some(view);
+            }
+            Err(e) => tracing::error!("failed to create tab webview: {e}"),
+        }
+        self.sync_visibility();
+        self.emit(&ChromeEvent::TabActivated { tab_id: id.0 });
+        self.emit_tabs();
+        self.emit_active();
+        if focus_address {
+            self.focus_address_js();
+        }
+    }
+
+    fn create_page(&self, window: &Window, size: PhysicalSize<u32>, id: TabId) -> Result<WebView> {
+        let started = self.clone();
+        let finished = self.clone();
+        let title = self.clone();
+        let ipc = self.clone();
+        let view = build_child(
+            WebViewBuilder::new()
+                .with_html(NEW_TAB_HTML)
+                .with_background_color((255, 255, 255, 255))
+                .with_navigation_handler(|url| {
+                    url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("file://")
+                        || url.starts_with("about:")
+                        || url.starts_with("data:")
+                })
+                .with_document_title_changed_handler(move |t| title.on_title_changed(id, t))
+                .with_on_page_load_handler(move |event, _url| match event {
+                    wry::PageLoadEvent::Started => started.on_started(id),
+                    wry::PageLoadEvent::Finished => finished.on_finished(id),
+                })
+                .with_ipc_handler(move |request: Request<String>| {
+                    #[derive(serde::Deserialize)]
+                    struct FaviconMsg {
+                        #[serde(rename = "type")]
+                        kind: String,
+                        url: Option<String>,
+                    }
+                    if let Ok(msg) = serde_json::from_str::<FaviconMsg>(request.body())
+                        && msg.kind == "favicon"
+                    {
+                        ipc.on_favicon_message(id, msg.url);
+                        return;
+                    }
+                    if parse_command(request.body()) == Some(ChromeCommand::Retry)
+                        || request.body().trim() == "retry"
+                    {
+                        ipc.reload_tab(id);
+                    }
+                }),
+            window,
+            page_bounds(size),
+        )?;
+        Ok(view)
+    }
+
+    fn close_tab(&self, id: TabId) {
+        let outcome = {
+            let mut state = self.0.lock().unwrap();
+            if state.model.get(id).is_none() {
+                return; // T-02-01: unknown ids never reach a wry call.
+            }
+            state.pages.remove(&id);
+            state.model.close(id)
+        };
+        let _ = outcome;
+        if self.0.lock().unwrap().model.should_close_window() {
+            // Closing the last tab closes the window; main loop exits on poll.
+            self.0.lock().unwrap().close_requested = true;
+            return;
+        }
+        self.sync_visibility();
+        if let Some(active) = self.active_id() {
+            self.emit(&ChromeEvent::TabActivated { tab_id: active.0 });
+        }
+        self.emit_tabs();
+        self.emit_active();
+    }
+
+    fn activate_tab(&self, id: TabId) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if !state.model.activate(id) {
+                return;
+            }
+        }
+        self.sync_visibility();
+        // Reapply stored zoom to the freshly shown webview (sleep/wake path).
+        if let Some(z) = self.0.lock().unwrap().model.get(id).map(|t| t.zoom) {
+            self.with_page(id, |view| {
+                let _ = view.zoom(zoom_factor(z));
+            });
+        }
+        self.emit(&ChromeEvent::TabActivated { tab_id: id.0 });
+        self.emit_tabs();
+        self.emit_active();
+    }
+
+    fn move_tab(&self, id: TabId, to_index: usize) {
+        let ok = self.0.lock().unwrap().model.move_tab(id, to_index);
+        if ok {
+            self.emit_tabs();
+        }
+    }
+
+    fn with_page(&self, id: TabId, f: impl FnOnce(&WebView)) {
+        let state = self.0.lock().unwrap();
+        if let Some(page) = state.pages.get(&id)
+            && let Some(view) = &page.view
+        {
+            f(view);
+        }
+    }
+
+    // ---- navigation (active tab unless stated) ----
 
     fn navigate(&self, input: &str) {
+        let Some(id) = self.active_id() else { return };
         let url = resolve_input(input);
-        self.navigate_to(url);
+        self.navigate_to(id, url);
     }
 
-    /// E5 error state: keep the failed URL in the address bar, title becomes
-    /// "Can't reach this page" with the globe favicon, stop reverts to reload.
-    fn fail(&self) {
+    fn navigate_to(&self, id: TabId, url: String) {
+        let is_active = self.active_id() == Some(id);
+        {
+            let mut state = self.0.lock().unwrap();
+            let Some(tab) = state.model.get_mut(id) else { return };
+            tab.url = url.clone();
+            tab.secure = is_secure(&url);
+            tab.loading = true;
+            tab.favicon = None;
+            tab.title = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| display_url(&url));
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.failed_url = None;
+                page.showing_error = false;
+                page.committed = false;
+                page.load_started = Some(Instant::now());
+                page.last_progress = -1.0;
+            }
+        }
+        self.with_page(id, |view| {
+            let _ = view.load_url(&url);
+        });
+        self.emit_tabs();
+        if is_active {
+            self.emit_active();
+        }
+    }
+
+    fn reload_tab(&self, id: TabId) {
+        if !self.tab(id) {
+            return;
+        }
+        let is_active = self.active_id() == Some(id);
+        let failed = {
+            let state = self.0.lock().unwrap();
+            state
+                .pages
+                .get(&id)
+                .filter(|p| p.showing_error)
+                .and_then(|p| p.failed_url.clone())
+        };
+        if let Some(url) = failed {
+            self.navigate_to(id, url);
+            return;
+        }
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.loading = true;
+            }
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.committed = false;
+                page.load_started = Some(Instant::now());
+                page.last_progress = -1.0;
+            }
+        }
+        self.with_page(id, |view| {
+            let _ = view.reload();
+        });
+        self.emit_tabs();
+        if is_active {
+            self.emit_active();
+        }
+    }
+
+    fn stop_tab(&self, id: TabId) {
+        if !self.tab(id) {
+            return;
+        }
+        {
+            let state = self.0.lock().unwrap();
+            stop_page(state.pages.get(&id).and_then(|p| p.view.as_ref()));
+        }
+        self.set_loading(id, false);
+    }
+
+    fn set_loading(&self, id: TabId, loading: bool) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.loading = loading;
+            }
+        }
+        self.emit_tabs();
+        if self.active_id() == Some(id) {
+            self.emit(&ChromeEvent::ProgressChanged {
+                progress: loading.then_some(0.0),
+            });
+        }
+    }
+
+    fn fail(&self, id: TabId) {
         let failed = {
             let mut state = self.0.lock().unwrap();
-            state.loading = false;
-            state.load_started = None;
-            state.showing_error = true;
-            state.failed_url = Some(state.current_url.clone());
-            state.current_url.clone()
+            let Some(tab) = state.model.get_mut(id) else { return };
+            tab.loading = false;
+            tab.title = "Can't reach this page".into();
+            tab.favicon = None;
+            tab.can_go_back = false;
+            tab.can_go_forward = false;
+            let url = tab.url.clone();
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.showing_error = true;
+                page.failed_url = Some(url.clone());
+                page.load_started = None;
+            }
+            url
         };
-        self.emit(&ChromeEvent::ProgressChanged { progress: None });
-        self.emit(&ChromeEvent::UrlChanged { url: failed.clone() });
-        self.emit(&ChromeEvent::SecureStateChanged { secure: is_secure(&failed) });
-        self.emit(&ChromeEvent::TitleChanged { title: "Can't reach this page".into() });
-        self.emit(&ChromeEvent::FaviconChanged { url: None });
         let host = url::Url::parse(&failed)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_else(|| failed.clone());
         let html = ERROR_HTML.replace("__LUME_HOST__", &escape_html(&host));
-        if let Some(page) = self.0.lock().unwrap().page.as_ref() {
-            let _ = page.load_html(&html);
+        self.with_page(id, |view| {
+            let _ = view.load_html(&html);
+        });
+        self.emit_tabs();
+        if self.active_id() == Some(id) {
+            self.emit_active();
+            self.emit(&ChromeEvent::ProgressChanged { progress: None });
         }
     }
 
-    fn navigate_to(&self, url: String) {
+    fn on_started(&self, id: TabId) {
+        if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+            page.committed = true;
+        }
+    }
+
+    fn on_finished(&self, id: TabId) {
+        let is_active = self.active_id() == Some(id);
         {
             let mut state = self.0.lock().unwrap();
-            state.current_url = url.clone();
-            state.failed_url = None;
-            state.showing_error = false;
-            state.committed = false;
-            state.load_started = Some(Instant::now());
-            state.last_progress = -1.0;
-        }
-        self.set_loading(true, Some(0.0));
-        self.emit(&ChromeEvent::UrlChanged { url: url.clone() });
-        self.emit(&ChromeEvent::SecureStateChanged { secure: is_secure(&url) });
-        let host = url::Url::parse(&url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_else(|| display_url(&url));
-        self.emit(&ChromeEvent::TitleChanged { title: host });
-        self.emit(&ChromeEvent::FaviconChanged { url: None });
-        if let Some(page) = &self.0.lock().unwrap().page {
-            let _ = page.load_url(&url);
-        }
-    }
-
-    fn reload(&self) {
-        // From the error page: retry the retained failed URL. The error page
-        // stays visible until the new load commits (native WKWebView behaviour);
-        // a repeat failure re-renders it via poll()'s commit timeout.
-        let failed = {
-            let state = self.0.lock().unwrap();
-            if state.showing_error { state.failed_url.clone() } else { None }
-        };
-        if let Some(url) = failed {
-            self.navigate_to(url);
-            return;
-        }
-        let mut state = self.0.lock().unwrap();
-        state.committed = false;
-        state.load_started = Some(Instant::now());
-        state.last_progress = -1.0;
-        drop(state);
-        self.set_loading(true, Some(0.0));
-        if let Some(page) = &self.0.lock().unwrap().page {
-            let _ = page.reload();
-        }
-    }
-
-    fn stop(&self) {
-        stop_page(&self.0.lock().unwrap().page);
-        self.on_load_stopped();
-    }
-
-    fn on_load_stopped(&self) {
-        self.set_loading(false, None);
-    }
-
-    fn on_started(&self) {
-        self.0.lock().unwrap().committed = true;
-    }
-
-    fn on_finished(&self) {
-        {
-            let mut state = self.0.lock().unwrap();
-            state.loading = false;
-            state.load_started = None;
-            if let Some(page) = &state.page
-                && let Ok(url) = page.url()
-                && !url.is_empty()
-                && url != "about:blank"
-            {
-                // Internal surfaces report about:blank for load_html pages;
-                // keep the host-tracked URL for those.
-                state.current_url = url;
+            let page = state.pages.get(&id);
+            let live_url = page
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.url().ok())
+                .filter(|u| !u.is_empty() && u != "about:blank");
+            let (back, forward) = page.and_then(|p| p.view.as_ref()).map_or((false, false), |v| {
+                (
+                    v.can_go_back().unwrap_or(false),
+                    v.can_go_forward().unwrap_or(false),
+                )
+            });
+            let Some(tab) = state.model.get_mut(id) else { return };
+            tab.loading = false;
+            if let Some(url) = live_url {
+                tab.secure = is_secure(&url);
+                tab.url = url;
+            }
+            tab.can_go_back = back;
+            tab.can_go_forward = forward;
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.load_started = None;
             }
         }
-        self.emit(&ChromeEvent::ProgressChanged { progress: None });
-        let url = self.0.lock().unwrap().current_url.clone();
-        self.emit(&ChromeEvent::UrlChanged { url: url.clone() });
-        self.emit(&ChromeEvent::SecureStateChanged { secure: is_secure(&url) });
-        self.emit_nav_state();
-        self.extract_favicon();
+        self.emit_tabs();
+        if is_active {
+            self.emit_active();
+        }
+        self.extract_favicon(id);
     }
 
-    fn on_title_changed(&self, title: String) {
-        if !title.is_empty() {
+    fn on_title_changed(&self, id: TabId, title: String) {
+        if title.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.0.lock().unwrap();
+            let Some(tab) = state.model.get_mut(id) else { return };
+            tab.title = title.clone();
+        }
+        self.emit_tabs();
+        if self.active_id() == Some(id) {
             self.emit(&ChromeEvent::TitleChanged { title });
         }
     }
 
-    fn emit_nav_state(&self) {
-        let state = self.0.lock().unwrap();
-        let (back, forward) = state.page.as_ref().map_or((false, false), |p| {
-            (
-                p.can_go_back().unwrap_or(false),
-                p.can_go_forward().unwrap_or(false),
-            )
-        });
-        drop(state);
-        self.emit(&ChromeEvent::NavigationStateChanged {
-            can_go_back: back,
-            can_go_forward: forward,
+    fn extract_favicon(&self, id: TabId) {
+        let script = r#"(()=>{try{const l=document.querySelector('link[rel="icon"],link[rel="shortcut icon"],link[rel="apple-touch-icon"]');window.ipc.postMessage(JSON.stringify({type:"favicon",url:l?l.href:null}));}catch(e){try{window.ipc.postMessage(JSON.stringify({type:"favicon",url:null}));}catch(_){}}})()"#;
+        self.with_page(id, |view| {
+            let _ = view.evaluate_script(script);
         });
     }
 
-    fn extract_favicon(&self) {
-        // Result returns through the page IPC handler: wry's
-        // evaluate_script_with_callback requires a Send closure, but the
-        // main-thread-affine WebView state is deliberately not Send.
-        let script = r#"(()=>{try{const l=document.querySelector('link[rel="icon"],link[rel="shortcut icon"],link[rel="apple-touch-icon"]');window.ipc.postMessage(JSON.stringify({type:"favicon",url:l?l.href:null}));}catch(e){try{window.ipc.postMessage(JSON.stringify({type:"favicon",url:null}));}catch(_){}}})()"#;
-        if let Some(page) = self.0.lock().unwrap().page.as_ref() {
-            let _ = page.evaluate_script(script);
+    fn on_favicon_message(&self, id: TabId, url: Option<String>) {
+        {
+            let mut state = self.0.lock().unwrap();
+            let Some(tab) = state.model.get_mut(id) else { return };
+            tab.favicon = url.filter(|s| !s.is_empty());
+        }
+        self.emit_tabs();
+        if self.active_id() == Some(id) {
+            let fav = self.0.lock().unwrap().model.get(id).and_then(|t| t.favicon.clone());
+            self.emit(&ChromeEvent::FaviconChanged { url: fav });
         }
     }
 
-    fn on_favicon_message(&self, url: Option<String>) {
-        self.emit(&ChromeEvent::FaviconChanged {
-            url: url.filter(|s| !s.is_empty()),
+    // ---- zoom ----
+
+    fn set_zoom(&self, id: TabId, percent: f64) {
+        if !percent.is_finite() {
+            return;
+        }
+        let snapped = snap_zoom(percent);
+        {
+            let mut state = self.0.lock().unwrap();
+            let Some(tab) = state.model.get_mut(id) else { return };
+            tab.zoom = snapped;
+        }
+        self.with_page(id, |view| {
+            let _ = view.zoom(zoom_factor(snapped));
         });
+        self.emit_tabs();
+        if self.active_id() == Some(id) {
+            self.emit(&ChromeEvent::ZoomChanged { zoom: snapped });
+        }
     }
+
+    fn zoom_step(&self, in_step: bool) {
+        let (Some(id), Some(current)) = (
+            self.active_id(),
+            self.active_id().and_then(|id| self.0.lock().unwrap().model.get(id).map(|t| t.zoom)),
+        ) else {
+            return;
+        };
+        let next = if in_step { next_zoom_in(current) } else { next_zoom_out(current) };
+        self.set_zoom(id, next);
+    }
+
+    // ---- cheat sheet ----
+
+    pub fn is_cheat_open(&self) -> bool {
+        self.0.lock().unwrap().cheat_open
+    }
+
+    fn toggle_cheat_sheet(&self) {
+        if self.is_cheat_open() {
+            self.close_cheat_sheet();
+        } else {
+            self.open_cheat_sheet();
+        }
+    }
+
+    fn open_cheat_sheet(&self) {
+        let size = {
+            let mut state = self.0.lock().unwrap();
+            if state.cheat_open {
+                return;
+            }
+            state.cheat_open = true;
+            state.size
+        };
+        {
+            let state = self.0.lock().unwrap();
+            if let Some(chrome) = &state.chrome {
+                let _ = chrome.set_bounds(full_bounds(size));
+            }
+        }
+        let rows = cheat_sheet_rows()
+            .into_iter()
+            .map(|r| ShortcutRow { glyph: r.glyph, label: r.label })
+            .collect();
+        self.emit(&ChromeEvent::CheatSheetOpened { rows });
+    }
+
+    fn close_cheat_sheet(&self) {
+        let (size, was_address_focus) = {
+            let mut state = self.0.lock().unwrap();
+            if !state.cheat_open {
+                return;
+            }
+            state.cheat_open = false;
+            (state.size, state.address_focused)
+        };
+        {
+            let state = self.0.lock().unwrap();
+            if let Some(chrome) = &state.chrome {
+                let _ = chrome.set_bounds(chrome_bounds(size));
+            }
+        }
+        self.emit(&ChromeEvent::CheatSheetClosed);
+        if was_address_focus {
+            self.focus_address_js();
+        } else if let Some(id) = self.active_id() {
+            self.with_page(id, |view| {
+                let _ = view.focus();
+            });
+        }
+    }
+
+    fn focus_address_js(&self) {
+        let state = self.0.lock().unwrap();
+        if let Some(chrome) = &state.chrome {
+            let _ = chrome.evaluate_script("window.__lume_focus_address && window.__lume_focus_address()");
+        }
+    }
+
+    // ---- command dispatch ----
 
     fn handle_command(&self, cmd: ChromeCommand) {
         match cmd {
             ChromeCommand::Navigate { input } => self.navigate(&input),
-            ChromeCommand::Reload | ChromeCommand::Retry => self.reload(),
-            ChromeCommand::Stop => self.stop(),
+            ChromeCommand::Reload | ChromeCommand::Retry => {
+                if let Some(id) = self.active_id() {
+                    self.reload_tab(id);
+                }
+            }
+            ChromeCommand::Stop => {
+                if let Some(id) = self.active_id() {
+                    self.stop_tab(id);
+                }
+            }
             ChromeCommand::Back => {
-                if let Some(page) = &self.0.lock().unwrap().page {
-                    let _ = page.go_back();
+                if let Some(id) = self.active_id() {
+                    self.with_page(id, |v| {
+                        let _ = v.go_back();
+                    });
                 }
             }
             ChromeCommand::Forward => {
-                if let Some(page) = &self.0.lock().unwrap().page {
-                    let _ = page.go_forward();
+                if let Some(id) = self.active_id() {
+                    self.with_page(id, |v| {
+                        let _ = v.go_forward();
+                    });
                 }
             }
-            ChromeCommand::FocusAddressBar => {
-                if let Some(chrome) = &self.0.lock().unwrap().chrome {
-                    let _ = chrome.evaluate_script("window.__lume_focus_address && window.__lume_focus_address()");
+            ChromeCommand::FocusAddressBar => self.focus_address_js(),
+            ChromeCommand::NewTab => self.open_tab(true),
+            ChromeCommand::CloseTab { tab_id } => self.close_tab(TabId(tab_id)),
+            ChromeCommand::ActivateTab { tab_id } => self.activate_tab(TabId(tab_id)),
+            ChromeCommand::MoveTab { tab_id, to_index } => self.move_tab(TabId(tab_id), to_index),
+            ChromeCommand::PreviousTab => self.step_tab(false),
+            ChromeCommand::NextTab => self.step_tab(true),
+            ChromeCommand::ZoomIn => self.zoom_step(true),
+            ChromeCommand::ZoomOut => self.zoom_step(false),
+            ChromeCommand::SetZoom { percent } => {
+                if let Some(id) = self.active_id() {
+                    self.set_zoom(id, percent);
                 }
+            }
+            ChromeCommand::ToggleShortcuts => self.toggle_cheat_sheet(),
+            ChromeCommand::CloseShortcuts => self.close_cheat_sheet(),
+            ChromeCommand::AddressFocusChanged { focused } => {
+                self.0.lock().unwrap().address_focused = focused;
             }
         }
     }
 
-    /// Per-tick hook from the main loop: estimated-progress polling on macOS,
-    /// plus the navigation-failure timeout (see COMMIT_TIMEOUT).
-    fn poll(&self) {
-        let (deadline_hit, committed) = {
-            let mut s = self.0.lock().unwrap();
-            let hit = s.loading
-                && s.load_started.is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT);
-            if hit && s.committed {
-                // Content committed; give a slow load another window.
-                s.load_started = Some(Instant::now());
+    fn step_tab(&self, next: bool) {
+        let next_id = {
+            let mut state = self.0.lock().unwrap();
+            if next {
+                state.model.activate_next()
+            } else {
+                state.model.activate_previous()
             }
-            (hit, s.committed)
         };
-        if deadline_hit && !committed {
-            self.fail();
-            return;
+        if let Some(id) = next_id {
+            self.activate_tab(id);
         }
-        let (loading, last) = {
-            let s = self.0.lock().unwrap();
-            (s.loading, s.last_progress)
-        };
-        if !loading {
-            return;
+    }
+
+    pub fn execute_action(&self, action: ShortcutAction) {
+        match action {
+            ShortcutAction::NewTab => self.open_tab(true),
+            ShortcutAction::CloseTab => {
+                if let Some(id) = self.active_id() {
+                    self.close_tab(id);
+                }
+            }
+            ShortcutAction::FocusAddressBar => self.focus_address_js(),
+            ShortcutAction::Reload => {
+                if let Some(id) = self.active_id() {
+                    self.reload_tab(id);
+                }
+            }
+            ShortcutAction::SwitchToTab(n) => {
+                let id = self.0.lock().unwrap().model.tab_for_index(n as usize);
+                if let Some(id) = id {
+                    self.activate_tab(id);
+                }
+            }
+            ShortcutAction::PreviousTab => self.step_tab(false),
+            ShortcutAction::NextTab => self.step_tab(true),
+            ShortcutAction::ZoomIn => self.zoom_step(true),
+            ShortcutAction::ZoomOut => self.zoom_step(false),
+            ShortcutAction::ActualSize => {
+                if let Some(id) = self.active_id() {
+                    self.set_zoom(id, ACTUAL_SIZE);
+                }
+            }
+            // Plan 04 owns WindowKind::Private creation.
+            ShortcutAction::NewPrivateWindow => {}
+            ShortcutAction::ToggleCheatSheet => self.toggle_cheat_sheet(),
+        }
+    }
+
+    /// Per-tick hook: commit-timeout failure detection + active-tab progress.
+    /// Returns true when the last tab was closed and the window must close.
+    fn poll(&self) -> bool {
+        let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
+        for id in tab_ids {
+            let (deadline_hit, committed) = {
+                let mut s = self.0.lock().unwrap();
+                let loading = s.model.get(id).is_some_and(|t| t.loading);
+                let Some(page) = s.pages.get_mut(&id) else { continue };
+                let hit = loading
+                    && page.load_started.is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT);
+                if hit && page.committed {
+                    page.load_started = Some(Instant::now());
+                }
+                (hit, page.committed)
+            };
+            if deadline_hit && !committed {
+                self.fail(id);
+            }
         }
         #[cfg(target_os = "macos")]
-        {
+        if let Some(id) = self.active_id() {
             use wry::WebViewExtMacOS;
+            let last = self
+                .0
+                .lock()
+                .unwrap()
+                .pages
+                .get(&id)
+                .map_or(-1.0, |p| p.last_progress);
             let progress = {
                 let state = self.0.lock().unwrap();
-                state.page.as_ref().map(|page| unsafe { page.webview().estimatedProgress() })
+                state
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|page| unsafe { page.webview().estimatedProgress() })
             };
             if let Some(p) = progress
                 && (p - last).abs() > 0.01
             {
-                self.0.lock().unwrap().last_progress = p;
+                if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+                    page.last_progress = p;
+                }
                 self.emit(&ChromeEvent::ProgressChanged { progress: Some(p) });
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = last;
+        let mut state = self.0.lock().unwrap();
+        std::mem::replace(&mut state.close_requested, false)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn stop_page(page: &Option<WebView>) {
+fn stop_page(page: Option<&WebView>) {
     use wry::WebViewExtMacOS;
     if let Some(page) = page {
         unsafe { page.webview().stopLoading() };
@@ -346,18 +808,14 @@ fn stop_page(page: &Option<WebView>) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn stop_page(page: &Option<WebView>) {
+fn stop_page(page: Option<&WebView>) {
     // shortcut: wry exposes no stop on this platform yet; about:blank cancels the load.
     if let Some(page) = page {
         let _ = page.load_url("about:blank");
     }
 }
 
-fn build_child(
-    builder: WebViewBuilder,
-    window: &Window,
-    bounds: Rect,
-) -> Result<WebView> {
+fn build_child(builder: WebViewBuilder, window: &Window, bounds: Rect) -> Result<WebView> {
     #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
     {
         let _ = bounds;
@@ -390,19 +848,21 @@ fn chrome_protocol(_id: wry::WebViewId, request: Request<Vec<u8>>) -> Response<C
 pub struct BrowserWindow {
     #[allow(dead_code)]
     kind: WindowKind,
-    window: Window,
+    window: Arc<Window>,
     shared: Shared,
 }
 
 impl BrowserWindow {
     pub fn new<T: 'static>(target: &EventLoopWindowTarget<T>) -> Result<Self> {
-        let window = WindowBuilder::new()
-            .with_title("Lume")
-            .with_inner_size(LogicalSize::new(1024.0, 768.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 320.0))
-            .build(target)?;
+        let window = Arc::new(
+            WindowBuilder::new()
+                .with_title("Lume")
+                .with_inner_size(LogicalSize::new(1024.0, 768.0))
+                .with_min_inner_size(LogicalSize::new(480.0, 320.0))
+                .build(target)?,
+        );
         let size = window.inner_size();
-        let shared = Shared::new();
+        let shared = Shared::new(window.clone(), size);
 
         let ipc = shared.clone();
         let chrome = build_child(
@@ -418,70 +878,27 @@ impl BrowserWindow {
             &window,
             chrome_bounds(size),
         )?;
+        shared.0.lock().unwrap().chrome = Some(chrome);
 
-        let page_shared = shared.clone();
-        let title_shared = shared.clone();
-        let page_ipc = shared.clone();
-        let page = build_child(
-            WebViewBuilder::new()
-                .with_html(NEW_TAB_HTML)
-                .with_background_color((255, 255, 255, 255))
-                .with_navigation_handler(|url| {
-                    // Bundled surfaces and real navigations only; block odd schemes.
-                    url.starts_with("http://")
-                        || url.starts_with("https://")
-                        || url.starts_with("file://")
-                        || url.starts_with("about:")
-                        || url.starts_with("data:")
-                })
-                .with_document_title_changed_handler(move |title| {
-                    title_shared.on_title_changed(title);
-                })
-                .with_on_page_load_handler(move |event, _url| match event {
-                    wry::PageLoadEvent::Started => page_shared.on_started(),
-                    wry::PageLoadEvent::Finished => page_shared.on_finished(),
-                })
-                .with_ipc_handler(move |request: Request<String>| {
-                    #[derive(serde::Deserialize)]
-                    struct FaviconMsg {
-                        #[serde(rename = "type")]
-                        kind: String,
-                        url: Option<String>,
-                    }
-                    if let Ok(msg) = serde_json::from_str::<FaviconMsg>(request.body())
-                        && msg.kind == "favicon"
-                    {
-                        page_ipc.on_favicon_message(msg.url);
-                        return;
-                    }
-                    if parse_command(request.body()) == Some(ChromeCommand::Retry)
-                        || request.body().trim() == "retry"
-                    {
-                        page_ipc.reload();
-                    }
-                }),
-            &window,
-            page_bounds(size),
-        )?;
-
-        {
-            let mut state = shared.0.lock().unwrap();
-            state.chrome = Some(chrome);
-            state.page = Some(page);
-        }
-        Ok(Self {
+        let win = Self {
             kind: WindowKind::Normal,
             window,
             shared,
-        })
+        };
+        win.shared.open_tab(false);
+        Ok(win)
     }
 
     pub fn window_id(&self) -> WindowId {
         self.window.id()
     }
 
-    pub fn handle_chrome_command(&self, cmd: ChromeCommand) {
-        self.shared.handle_command(cmd);
+    pub fn execute_action(&self, action: ShortcutAction) {
+        self.shared.execute_action(action);
+    }
+
+    pub fn is_cheat_open(&self) -> bool {
+        self.shared.is_cheat_open()
     }
 
     #[allow(dead_code)] // plan-mandated seam for later plans
@@ -490,21 +907,22 @@ impl BrowserWindow {
     }
 
     pub fn apply_bounds(&self, size: PhysicalSize<u32>) {
-        let state = self.shared.0.lock().unwrap();
+        let mut state = self.shared.0.lock().unwrap();
+        state.size = size;
         if let Some(chrome) = &state.chrome {
-            let _ = chrome.set_bounds(chrome_bounds(size));
+            let bounds = if state.cheat_open { full_bounds(size) } else { chrome_bounds(size) };
+            let _ = chrome.set_bounds(bounds);
         }
-        if let Some(page) = &state.page {
-            let _ = page.set_bounds(page_bounds(size));
+        for page in state.pages.values() {
+            if let Some(view) = &page.view {
+                let _ = view.set_bounds(page_bounds(size));
+            }
         }
     }
 
-    pub fn focus_address_bar(&self) {
-        self.shared.handle_command(ChromeCommand::FocusAddressBar);
-    }
-
-    pub fn poll(&self) {
-        self.shared.poll();
+    /// True when the last tab closed and the window must close now.
+    pub fn poll(&self) -> bool {
+        self.shared.poll()
     }
 }
 
@@ -525,5 +943,6 @@ mod tests {
         let tiny = page_bounds(PhysicalSize::new(480, 40));
         assert!(matches!(tiny.size, Size::Logical(s) if s.height == 0.0));
         assert!(matches!(chrome_bounds(size).size, Size::Logical(s) if s.height == 80.0));
+        assert!(matches!(full_bounds(size).size, Size::Logical(s) if s.height == 768.0));
     }
 }

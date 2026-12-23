@@ -34,6 +34,15 @@ pub fn next_zoom_out(percent: f64) -> f64 {
         .unwrap_or(*ZOOM_LADDER.first().unwrap())
 }
 
+/// Nearest ladder rung to `percent` (host-side validation, T-02-01).
+pub fn snap_zoom(percent: f64) -> f64 {
+    let p = clamp_zoom(percent);
+    *ZOOM_LADDER
+        .iter()
+        .min_by(|&&a, &&b| (a - p).abs().partial_cmp(&(b - p).abs()).unwrap())
+        .unwrap()
+}
+
 /// wry zoom factor for a ladder percent.
 pub fn zoom_factor(percent: f64) -> f64 {
     clamp_zoom(percent) / 100.0
