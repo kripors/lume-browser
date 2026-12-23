@@ -274,6 +274,7 @@ struct State {
     driver_rx: std::sync::mpsc::Receiver<DriverCommand>,
     driver_pending: Vec<PendingDriverCmd>,
     driver_shared: std::sync::Arc<super::driver::js::DriverShared>,
+    #[cfg(debug_assertions)]
     harness_started: bool,
 }
 
@@ -315,6 +316,7 @@ impl Shared {
             driver_rx,
             driver_pending: Vec::new(),
             driver_shared: std::sync::Arc::new(super::driver::js::DriverShared::default()),
+            #[cfg(debug_assertions)]
             harness_started: false,
         })))
     }
@@ -1584,6 +1586,11 @@ impl Shared {
         for id in wake_ids {
             self.wake_tab(id);
         }
+        // Debug-only: release has no TabCmd path (senders are gated
+        // out in js.rs, so tab_ready is always empty there).
+        #[cfg(not(debug_assertions))]
+        let _ = tab_ready;
+        #[cfg(debug_assertions)]
         for cmd in tab_ready {
             let result = match &cmd.tab_cmd {
                 Some(super::driver::js::TabCmd::Open) => {

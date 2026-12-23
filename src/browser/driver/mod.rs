@@ -18,6 +18,29 @@ pub use js::JsPageDriver;
 pub const SNAPSHOT_NODE_CAP: usize = 500;
 /// Accessible names are capped so a hostile page cannot blow up payloads.
 pub const NAME_CAP_CHARS: usize = 120;
+/// Per-node value cap (Unicode scalars), enforced prelude-side and again
+/// in the decoder; truncation is reported via `truncated.omitted`.
+pub const VALUE_CAP_CHARS: usize = 1000;
+/// Unseen entries cap, enforced both sides; excess counts as omitted.
+pub const UNSEEN_CAP: usize = 50;
+/// Generic string-field cap (unseen src/host/url, error strings).
+pub const STRING_CAP_CHARS: usize = 500;
+/// Extract meta value cap (Unicode scalars).
+pub const META_VALUE_CAP_CHARS: usize = 500;
+/// First json_ld entry serialized-size cap; oversized first entries drop.
+pub const JSON_LD_ENTRY_CAP_CHARS: usize = 10_000;
+
+/// Cap a string to `n` Unicode scalars; returns (text, was_truncated).
+pub fn cap_chars(s: &str, n: usize) -> (String, bool) {
+    let mut out = String::new();
+    for (count, c) in s.chars().enumerate() {
+        if count >= n {
+            return (out, true);
+        }
+        out.push(c);
+    }
+    (out, false)
+}
 pub const TRUNCATED_HINT: &str = "scroll or scope";
 /// D-06: advisory hint attached when a synthetic verb shows no acceptance
 /// evidence shortly after dispatch. Advisory only — the driver never
@@ -350,16 +373,24 @@ pub fn decode_extract(body: &str, limit: usize) -> Result<Extracted, DriverError
     // of serialized form, allowlisted meta keys only.
     let mut structured = StructuredData::default();
     let mut budget_used: usize = 0;
+    let mut extra_omitted = 0usize;
     if let Some(arr) = value
         .get("structured")
         .and_then(|s| s.get("json_ld"))
         .and_then(|v| v.as_array())
     {
-        for entry in arr {
+        for (idx, entry) in arr.iter().enumerate() {
             let size = serde_json::to_string(entry)
                 .map(|s| s.chars().count())
                 .unwrap_or(0);
+            // First-entry cap: an oversized first block drops (reported),
+            // never shipped unbounded just for being first.
+            if idx == 0 && size > JSON_LD_ENTRY_CAP_CHARS {
+                extra_omitted += size;
+                continue;
+            }
             if budget_used + size > limit && !structured.json_ld.is_empty() {
+                extra_omitted += size;
                 break;
             }
             budget_used += size;
@@ -375,10 +406,17 @@ pub fn decode_extract(body: &str, limit: usize) -> Result<Extracted, DriverError
             if EXTRACT_META_KEYS.contains(&k.as_str())
                 && let Some(s) = v.as_str()
             {
-                structured.meta.insert(k.clone(), strip_control_chars(s));
+                let cleaned = strip_control_chars(s);
+                let (capped, was_truncated) = cap_chars(&cleaned, META_VALUE_CAP_CHARS);
+                if was_truncated {
+                    extra_omitted += 1;
+                }
+                structured.meta.insert(k.clone(), capped);
             }
         }
     }
+    let omitted_chars = omitted_chars + extra_omitted;
+    let truncated = truncated || extra_omitted > 0;
     Ok(Extracted {
         text,
         structured,
@@ -469,6 +507,8 @@ pub fn decode_envelope(body: &str) -> Result<serde_json::Value, DriverError> {
 /// `csp_blocked` means the prelude handshake/evaluation failed on this
 /// document (error page, PDF, `about:`), surfaced from the error text.
 fn map_js_error(msg: &str) -> DriverError {
+    let (capped_msg, _) = cap_chars(msg, STRING_CAP_CHARS);
+    let msg = capped_msg.as_str();
     // Prelude verb errors carry stable codes as prefixes (02-02 verbs).
     if let Some(rest) = msg.strip_prefix("obscured:") {
         let mut s = rest.trim().to_string();
@@ -502,13 +542,43 @@ fn map_js_error(msg: &str) -> DriverError {
 }
 
 /// Re-enforce cap/redaction/name-cap on an untrusted snapshot value.
+/// Bounds: node count, per-node value/name/role lengths, unseen count
+/// and unseen string fields. Truncation is reported via `omitted`,
+/// never silent. Secret nodes (explicit `secret:true` flag from the
+/// prelude, or `type=password`) always decode with a null value.
 fn clean_snapshot_value(value: &mut serde_json::Value) {
     let mut omitted = value
         .get("truncated")
         .and_then(|t| t.get("omitted"))
         .and_then(|o| o.as_u64())
         .unwrap_or(0) as usize;
+    // Unseen bounds first (independent of the nodes walk below).
+    if let Some(unseen) = value.get_mut("unseen").and_then(|u| u.as_array_mut()) {
+        if unseen.len() > UNSEEN_CAP {
+            omitted += unseen.len() - UNSEEN_CAP;
+            unseen.truncate(UNSEEN_CAP);
+        }
+        for entry in unseen.iter_mut() {
+            for key in ["src", "host", "url", "error"] {
+                if let Some(s) = entry.get(key).and_then(|v| v.as_str()) {
+                    let (capped, was_truncated) = cap_chars(s, STRING_CAP_CHARS);
+                    if was_truncated {
+                        omitted += 1;
+                        entry[key] = serde_json::Value::String(capped);
+                    }
+                }
+            }
+        }
+    }
     let Some(nodes) = value.get_mut("nodes").and_then(|n| n.as_array_mut()) else {
+        if omitted > 0
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.insert(
+                "truncated".into(),
+                serde_json::json!({ "omitted": omitted, "hint": TRUNCATED_HINT }),
+            );
+        }
         return;
     };
     if nodes.len() > SNAPSHOT_NODE_CAP {
@@ -519,18 +589,35 @@ fn clean_snapshot_value(value: &mut serde_json::Value) {
         let is_password = ["type", "input_type"]
             .iter()
             .any(|k| node.get(k).and_then(|v| v.as_str()) == Some("password"));
-        if is_password && let Some(obj) = node.as_object_mut() {
+        let flagged_secret = node.get("secret").and_then(|v| v.as_bool()) == Some(true);
+        if (is_password || flagged_secret)
+            && let Some(obj) = node.as_object_mut()
+        {
             obj.insert("value".into(), serde_json::Value::Null);
+        } else if let Some(v) = node.get("value").and_then(|v| v.as_str()) {
+            let (capped, was_truncated) = cap_chars(v, VALUE_CAP_CHARS);
+            if was_truncated {
+                omitted += 1;
+                node["value"] = serde_json::Value::String(capped);
+            }
         }
         if let Some(name) = node.get_mut("name").and_then(|n| n.as_str()) {
             let mut owned = name.to_string();
             cap_name(&mut owned);
             node["name"] = serde_json::Value::String(owned);
         }
-        // Page-supplied per-node type hints never reach the typed Node.
+        if let Some(role) = node.get("role").and_then(|r| r.as_str()) {
+            let (capped, was_truncated) = cap_chars(role, NAME_CAP_CHARS);
+            if was_truncated {
+                omitted += 1;
+                node["role"] = serde_json::Value::String(capped);
+            }
+        }
+        // Page-supplied per-node hints never reach the typed Node.
         if let Some(obj) = node.as_object_mut() {
             obj.remove("type");
             obj.remove("input_type");
+            obj.remove("secret");
         }
     }
     if omitted > 0
@@ -841,6 +928,71 @@ mod tests {
         assert!(!ex.structured.meta.contains_key("robots"));
         assert!(ex.truncated);
         assert_eq!(ex.omitted_chars, 4);
+    }
+
+    #[test]
+    fn secret_flag_and_bounds_re_null_and_report() {
+        // Explicit secret flag (toggled password): value re-nulled host-side.
+        let body = envelope(
+            r#"{"nodes":[{"ref_id":"e1","role":"textbox","name":"Secret","value":"hunter2secret","secret":true,"disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false}],"truncated":null,"unseen":[]}"#,
+        );
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.nodes[0].value, None);
+        // Value length cap reported through truncated.omitted.
+        let long = "x".repeat(VALUE_CAP_CHARS + 50);
+        let body = envelope(&format!(
+            r#"{{"nodes":[{{"ref_id":"e1","role":"textbox","name":"N","value":"{long}","disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false}}],"truncated":null,"unseen":[]}}"#
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(
+            snap.nodes[0].value.as_ref().unwrap().chars().count(),
+            VALUE_CAP_CHARS
+        );
+        assert_eq!(snap.truncated.unwrap().omitted, 1);
+        // Unseen count + string caps reported.
+        let unseen: Vec<String> = (0..(UNSEEN_CAP + 5))
+            .map(|_| r#"{"kind":"closed_shadow_root","host":"h"}"#.to_string())
+            .collect();
+        let body = envelope(&format!(
+            r#"{{"nodes":[],"truncated":null,"unseen":[{}]}}"#,
+            unseen.join(",")
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.unseen.len(), UNSEEN_CAP);
+        assert_eq!(snap.truncated.unwrap().omitted, 5);
+        // Oversized unseen src capped at STRING_CAP and reported.
+        let long_src = "y".repeat(STRING_CAP_CHARS + 10);
+        let body = envelope(&format!(
+            r#"{{"nodes":[],"truncated":null,"unseen":[{{"kind":"cross_origin_iframe","src":"{long_src}","rect":{{"x":0.0,"y":0.0,"width":1.0,"height":1.0}}}}]}}"#
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        match &snap.unseen[0] {
+            Unseen::CrossOriginIframe { src, .. } => {
+                assert_eq!(src.chars().count(), STRING_CAP_CHARS)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(snap.truncated.is_some());
+        // Meta value cap + oversized first json_ld entry drop, both reported.
+        let big = "z".repeat(JSON_LD_ENTRY_CAP_CHARS + 100);
+        let body = envelope(&format!(
+            r#"{{"text":"x","truncated":false,"omitted_chars":0,"structured":{{"json_ld":[{{"blob":"{big}"}}],"meta":{{"og:title":"{long}"}}}}}}"#
+        ));
+        let ex = decode_extract(&body, 50_000).unwrap();
+        assert!(ex.structured.json_ld.is_empty());
+        assert_eq!(
+            ex.structured.meta["og:title"].chars().count(),
+            META_VALUE_CAP_CHARS
+        );
+        assert!(ex.truncated);
+        assert!(ex.omitted_chars > 0);
+        // Error strings capped.
+        let err = decode_envelope(&format!(
+            r#"{{"ok":false,"error":{}}}"#,
+            serde_json::json!("e".repeat(STRING_CAP_CHARS + 500))
+        ))
+        .unwrap_err();
+        assert!(err.to_string().chars().count() <= STRING_CAP_CHARS + 20);
     }
 
     #[test]

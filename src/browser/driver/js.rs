@@ -106,6 +106,10 @@ pub enum TabCmd {
     SetZoom(f64),
 }
 
+#[cfg(not(debug_assertions))]
+#[derive(Clone)]
+pub enum TabCmd {}
+
 pub struct DriverCommand {
     pub tab: TabId,
     pub script: String,
@@ -610,6 +614,7 @@ impl JsPageDriver {
     }
 
     /// Debug-harness tab operations, executed on the main thread.
+    #[cfg(debug_assertions)]
     pub fn open_tab(&self) -> Result<TabId, DriverError> {
         let reply = self.send_tab_cmd(TabId(0), TabCmd::Open)?;
         reply
@@ -619,16 +624,19 @@ impl JsPageDriver {
             .map_err(|_| DriverError::Js("open_tab: bad reply".into()))
     }
 
+    #[cfg(debug_assertions)]
     pub fn set_zoom(&self, tab: TabId, percent: f64) -> Result<(), DriverError> {
         self.send_tab_cmd(tab, TabCmd::SetZoom(percent))?;
         Ok(())
     }
 
+    #[cfg(debug_assertions)]
     pub fn activate_tab(&self, tab: TabId) -> Result<(), DriverError> {
         self.send_tab_cmd(tab, TabCmd::Activate(tab))?;
         Ok(())
     }
 
+    #[cfg(debug_assertions)]
     fn send_tab_cmd(&self, tab: TabId, cmd: TabCmd) -> Result<String, DriverError> {
         let (reply, rx) = mpsc::channel();
         self.tx
@@ -754,6 +762,8 @@ impl JsPageDriver {
 
     /// Raw host evaluation (harness `eval` verb; Q1 spike probes).
     /// Returns the JSON string wry delivered for the script result.
+    /// Debug-only: release builds have no raw evaluation path.
+    #[cfg(debug_assertions)]
     pub fn evaluate(&self, tab: TabId, script: &str) -> Result<String, DriverError> {
         self.dispatch(tab, script.to_string())
     }
@@ -914,6 +924,98 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn guard_constructor_increments_and_drop_releases() {
+        let shared = Arc::new(DriverShared::default());
+        let tab = TabId(9);
+        assert!(!shared.is_driven(tab));
+        let outer = InFlightGuard::new(shared.clone(), tab);
+        // The constructor itself increments: an outer guard held across
+        // a wait/evidence window blocks sleep without any inner dispatch.
+        assert!(shared.is_driven(tab));
+        let inner = InFlightGuard::new(shared.clone(), tab);
+        assert!(shared.is_driven(tab));
+        drop(inner);
+        // Inner drop must NOT release the outer hold.
+        assert!(shared.is_driven(tab));
+        drop(outer);
+        assert!(!shared.is_driven(tab));
+    }
+
+    #[test]
+    fn page_started_resets_and_error_doc_never_clears_failure() {
+        let shared = DriverShared::default();
+        let tab = TabId(11);
+        shared.note_nav_started(tab, "https://a.test/start");
+        // Driver-initiated Started for the same URL dedupes (no seq bump)
+        // while the load is still in flight.
+        let seq = shared.nav_snapshot(tab).seq;
+        shared.note_page_started(tab, "https://a.test/start");
+        assert_eq!(shared.nav_snapshot(tab).seq, seq);
+        shared.note_finished(tab, "https://a.test/start", false, false);
+        assert!(shared.host_finished(tab));
+        // Page-initiated navigation to a new URL resets finished.
+        shared.note_page_started(tab, "https://a.test/next");
+        let s = shared.nav_snapshot(tab);
+        assert!(!s.finished && s.seq == seq + 1 && !s.failed);
+        assert!(!shared.host_finished(tab));
+        shared.note_finished(tab, "https://a.test/next", false, false);
+        assert!(shared.host_finished(tab));
+        // Same-URL reload after finish is a new load, not a dedupe hit.
+        shared.note_page_started(tab, "https://a.test/next");
+        assert!(!shared.host_finished(tab));
+        // Failed state survives the error document's Started + Finished.
+        shared.note_page_started(tab, "https://a.test/broken");
+        shared.note_load_failed(tab);
+        shared.note_page_started(tab, "about:blank");
+        shared.note_finished(tab, "about:blank", false, false);
+        let s = shared.nav_snapshot(tab);
+        assert!(s.failed && !s.finished && !shared.host_finished(tab));
+        // A later real navigation still resets.
+        shared.note_page_started(tab, "https://a.test/ok");
+        assert!(!shared.nav_snapshot(tab).failed);
+    }
+
+    #[test]
+    fn same_doc_url_marks_finished_for_later_waits() {
+        let shared = DriverShared::default();
+        let tab = TabId(13);
+        shared.note_nav_started(tab, "https://a.test/page");
+        // LoadSameDoc dispatch started a seq that never emits Finished.
+        assert!(!shared.host_finished(tab));
+        shared.note_same_doc_url(tab, "https://a.test/page#frag");
+        let s = shared.nav_snapshot(tab);
+        assert!(s.finished && s.finished_seq == s.seq);
+        assert!(shared.host_finished(tab));
+        assert_eq!(s.url, "https://a.test/page#frag");
+    }
+
+    #[test]
+    fn trusted_select_refusal_and_empty_fill_post() {
+        assert!(trusted_click_select_refused("select", false));
+        assert!(trusted_click_select_refused("option", true));
+        assert!(trusted_click_select_refused("div", true));
+        assert!(!trusted_click_select_refused("button", false));
+        assert!(matches!(
+            trusted_fill_post("", false),
+            TrustedPost::Backspace
+        ));
+        assert!(matches!(
+            trusted_fill_post("", true),
+            TrustedPost::Backspace
+        ));
+        match trusted_fill_post("héllo", false) {
+            TrustedPost::Type {
+                text,
+                allow_newline,
+            } => {
+                assert_eq!(text, "héllo");
+                assert!(!allow_newline);
+            }
+            _ => panic!("expected Type"),
+        }
     }
 
     #[test]
