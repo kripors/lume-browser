@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>nested cover</title>
+<style>
+  .veil { position: fixed; left: 0; top: 0; width: 420px; height: 200px; background: red; z-index: 99999; }
+  iframe { border: 2px solid #333; padding: 3px; }
+</style>
+</head>
+<body>
+  <!-- Case 1: srcdoc iframe button covered by an overlay in the PARENT doc. -->
+  <div id="case1">
+    <iframe id="f1" width="300" height="80" srcdoc="<button id='b1'>IframePlainBtn</button>"></iframe>
+    <div class="veil" id="veil1">veil1</div>
+  </div>
+  <!-- Case 2: shadow button inside an iframe, covered inside the iframe doc. -->
+  <div id="case2">
+    <iframe id="f2" width="300" height="80"></iframe>
+  </div>
+  <!-- Case 3: iframe inside a shadow root, host covered in the top document. -->
+  <div id="case3">
+    <x-host id="xh"></x-host>
+    <div class="veil" id="veil3" style="top:430px">veil3</div>
+  </div>
+<script>
+  // Case 2 document (same-origin srcdoc assigned after load so we can build it).
+  const f2doc = document.getElementById('f2').contentDocument;
+  const host2 = f2doc.createElement('div');
+  host2.id = 'host2';
+  host2.attachShadow({ mode: 'open' }).innerHTML = '<button id="b2">ShadowInIframeBtn</button>';
+  f2doc.body.appendChild(host2);
+  const veil2 = f2doc.createElement('div');
+  veil2.id = 'veil2';
+  veil2.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:100px;background:red;z-index:99999';
+  veil2.textContent = 'veil2';
+  f2doc.body.appendChild(veil2);
+
+  // Case 3: iframe inside shadow root.
+  class XHost extends HTMLElement {
+    constructor() {
+      super();
+      const sr = this.attachShadow({ mode: 'open' });
+      const fr = document.createElement('iframe');
+      fr.width = 300; fr.height = 80;
+      fr.srcdoc = "<button id='b3'>IframeInShadowBtn</button>";
+      sr.appendChild(fr);
+    }
+  }
+  customElements.define('x-host', XHost);
+  document.getElementById('case3').style.marginTop = '260px';
+</script>
+</body></html>

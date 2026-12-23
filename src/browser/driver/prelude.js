@@ -223,10 +223,32 @@
       const nm = nameFor(inner, roleFor(inner));
       return 'obscured:' + hostDesc(inner) + (nm ? ' "' + nm + '"' : '');
     }
+    // Ascend every boundary: shadow root -> host, document -> frameElement
+    // (iframe), in any nesting (shadow in iframe, iframe in shadow).
+    // Coordinates translate by the iframe border+padding origin.
     let curRoot = root;
-    while (curRoot && curRoot.host) {
-      const portal = curRoot.host;
-      if (portal.tagName === 'IFRAME') { const pr = rectOf(portal); cx += pr.x; cy += pr.y; }
+    while (curRoot) {
+      let portal = null;
+      let isFrame = false;
+      if (curRoot.host) {
+        portal = curRoot.host;
+      } else if (curRoot.nodeType === 9 && curRoot.defaultView && curRoot.defaultView.frameElement) {
+        portal = curRoot.defaultView.frameElement;
+        isFrame = true;
+      } else {
+        break;
+      }
+      if (isFrame) {
+        const pr = rectOf(portal);
+        let padL = 0, padT = 0;
+        try {
+          const cs = (portal.ownerDocument.defaultView || window).getComputedStyle(portal);
+          padL = parseFloat(cs.paddingLeft) || 0;
+          padT = parseFloat(cs.paddingTop) || 0;
+        } catch (e) {}
+        cx += pr.x + (portal.clientLeft || 0) + padL;
+        cy += pr.y + (portal.clientTop || 0) + padT;
+      }
       const outer = rootOf(portal);
       const stack = stackAt(outer, cx, cy);
       const idx = stack.indexOf(portal);
