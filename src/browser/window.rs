@@ -491,7 +491,9 @@ impl Shared {
         }
         self.sync_visibility();
         // Reapply stored zoom to the freshly shown webview (sleep/wake path).
-        if let Some(z) = self.0.lock().unwrap().model.get(id).map(|t| t.zoom) {
+        // Bind first: an `if let` scrutinee keeps the guard alive into the body, and with_page re-locks.
+        let zoom = self.0.lock().unwrap().model.get(id).map(|t| t.zoom);
+        if let Some(z) = zoom {
             self.with_page(id, |view| {
                 let _ = view.zoom(zoom_factor(z));
             });
