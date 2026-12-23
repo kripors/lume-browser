@@ -70,6 +70,7 @@
   function roleFor(el) {
     const explicit = el.getAttribute && clean(el.getAttribute('role'));
     if (explicit) return explicit.split(' ')[0];
+    if (el.isContentEditable) return 'textbox';
     const tag = el.tagName;
     if (tag === 'A') return el.hasAttribute('href') ? 'link' : null;
     if (tag === 'BUTTON') return 'button';
@@ -101,6 +102,146 @@
     if (tag === 'SELECT') { try { return el.value != null ? String(el.value) : null; } catch (e) { return null; } }
     if (tag === 'INPUT' || tag === 'TEXTAREA') { try { return el.value != null ? String(el.value) : null; } catch (e) { return null; } }
     return null;
+  }
+
+  function fail(error) { return { ok: false, error }; }
+  function resolve(ref) {
+    const refs = window.__lume_refs;
+    const el = refs && refs.get(ref);
+    if (!el || !el.isConnected) return null;
+    return el;
+  }
+  function highlight(el) {
+    // D-13: own shadow root, pointer-events none, ~600 ms, no ref label.
+    try {
+      const doc = el.ownerDocument;
+      const r = el.getBoundingClientRect();
+      const host = doc.createElement('div');
+      host.style.cssText = 'position:fixed;left:' + r.x + 'px;top:' + r.y + 'px;width:' + r.width + 'px;height:' + r.height + 'px;pointer-events:none;z-index:2147483647;margin:0;padding:0';
+      const sr = host.attachShadow({ mode: 'open' });
+      sr.innerHTML = '<style>:host{display:block;width:100%;height:100%}div{width:100%;height:100%;box-sizing:border-box;outline:2px solid #4da3ff;outline-offset:2px}</style><div></div>';
+      (doc.body || doc.documentElement).appendChild(host);
+      setTimeout(() => { try { host.remove(); } catch (e) {} }, 600);
+    } catch (e) {}
+  }
+  // Returns an error string, or null when the target is actionable. D-09.
+  function prepare(el) {
+    try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) return 'not_actionable:disabled';
+    const r = el.getBoundingClientRect();
+    if (!el.getClientRects || el.getClientRects().length === 0 || r.width === 0 || r.height === 0) return 'not_actionable:zero-rect';
+    const doc = el.ownerDocument;
+    const view = doc.defaultView || window;
+    const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    let hit = null;
+    try { hit = doc.elementsFromPoint(cx, cy)[0] || null; } catch (e) {}
+    if (hit && hit !== el && !el.contains(hit)) {
+      const nm = nameFor(hit, roleFor(hit));
+      return 'obscured:' + hostDesc(hit) + (nm ? ' "' + nm + '"' : '');
+    }
+    return null;
+  }
+  function click(ref) {
+    try {
+      const el = resolve(ref);
+      if (!el) return fail('stale_ref');
+      const err = prepare(el);
+      if (err) return fail(err);
+      highlight(el);
+      try { if (el.focus) el.focus(); } catch (e) {}
+      const r = el.getBoundingClientRect();
+      const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+      const view = el.ownerDocument.defaultView || window;
+      const mk = (t, Ctor) => new (Ctor || view.MouseEvent)(t, { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, view });
+      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+        el.dispatchEvent(mk(t, t.startsWith('pointer') ? (view.PointerEvent || view.MouseEvent) : view.MouseEvent));
+      }
+      return { ok: true, value: { clicked: true } };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
+  }
+  function nativeSetter(el) {
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const d = Object.getOwnPropertyDescriptor(proto, 'value');
+    return d && d.set;
+  }
+  function fill(ref, value) {
+    try {
+      const el = resolve(ref);
+      if (!el) return fail('stale_ref');
+      const err = prepare(el);
+      if (err) return fail(err);
+      highlight(el);
+      const tag = el.tagName;
+      const type = (el.type || '').toLowerCase();
+      let readback;
+      if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
+        const want = value === 'true';
+        try { el.focus(); } catch (e) {}
+        if (!!el.checked !== want) el.click();
+        readback = String(!!el.checked);
+      } else if (tag === 'SELECT') {
+        try { el.focus(); } catch (e) {}
+        el.value = value;
+        if ('selectedIndex' in el && el.selectedIndex < 0) { /* no such option: readback mismatch decides */ }
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        readback = el.value != null ? String(el.value) : '';
+      } else if (el.isContentEditable) {
+        try { el.focus(); } catch (e) {}
+        const sel = el.ownerDocument.defaultView.getSelection();
+        const range = el.ownerDocument.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges(); sel.addRange(range);
+        el.ownerDocument.execCommand('insertText', false, value);
+        readback = el.textContent || '';
+      } else if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        try { el.focus(); } catch (e) {}
+        const set = nativeSetter(el);
+        if (set) set.call(el, value); else el.value = value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        readback = el.value != null ? String(el.value) : '';
+      } else {
+        return fail('not_actionable:unsupported');
+      }
+      const focused = el.ownerDocument.activeElement === el;
+      const matches = (tag === 'INPUT' && (type === 'checkbox' || type === 'radio'))
+        ? readback === value
+        : readback.trim() === String(value).trim();
+      return { ok: true, value: { readback, evidence: !!(focused && matches) } };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
+  }
+  function scroll(target) {
+    try {
+      const pagePos = () => ({ scroll_top: window.scrollY || document.documentElement.scrollTop || 0, scroll_left: window.scrollX || document.documentElement.scrollLeft || 0 });
+      if (target && target.page) {
+        window.scrollBy(target.page.dx || 0, target.page.dy || 0);
+        return { ok: true, value: pagePos() };
+      }
+      const ref = target && (target.to_ref || target.container_of);
+      const el = ref && resolve(ref);
+      if (!el) return fail('stale_ref');
+      if (target.to_ref) {
+        el.scrollIntoView({ block: 'center' });
+        highlight(el);
+        return { ok: true, value: pagePos() };
+      }
+      for (let n = el.parentElement; n; n = n.parentElement) {
+        const cs = (n.ownerDocument.defaultView || window).getComputedStyle(n);
+        const scrollable = ['auto', 'scroll'].includes(cs.overflowY) || ['auto', 'scroll'].includes(cs.overflowX);
+        if (scrollable && (n.scrollHeight > n.clientHeight || n.scrollWidth > n.clientWidth)) {
+          // scrollIntoView alone did not move the container under
+          // WKWebView in the live spike (returned scrollTop 0); set the
+          // container scroll directly so the ref is centred in it.
+          const cr = n.getBoundingClientRect(), er = el.getBoundingClientRect();
+          n.scrollTop += (er.top - cr.top) - (n.clientHeight - er.height) / 2;
+          n.scrollLeft += (er.left - cr.left) - (n.clientWidth - er.width) / 2;
+          return { ok: true, value: { scroll_top: n.scrollTop, scroll_left: n.scrollLeft } };
+        }
+      }
+      // No scrollable ancestor: reported no-op (TOOL-06 flagged assumption).
+      return { ok: true, value: pagePos() };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
   }
 
   function snapshot() {
@@ -200,5 +341,5 @@
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
   }
-  window.__lume_page_driver = { snapshot };
+  window.__lume_page_driver = { snapshot, click, fill, scroll };
 })();

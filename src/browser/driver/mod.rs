@@ -18,6 +18,44 @@ pub const SNAPSHOT_NODE_CAP: usize = 500;
 /// Accessible names are capped so a hostile page cannot blow up payloads.
 pub const NAME_CAP_CHARS: usize = 120;
 pub const TRUNCATED_HINT: &str = "scroll or scope";
+/// D-06: advisory hint attached when a synthetic verb shows no acceptance
+/// evidence shortly after dispatch. Advisory only — the driver never
+/// escalates to trusted input on its own (Plan 04 wires CGEvent).
+pub const RETRY_TRUSTED_HINT: &str = "retry_trusted";
+/// No-effect heuristic window (RESEARCH Assumption A3): evidence is
+/// sampled synchronously in the prelude; this bounds how long a caller
+/// should consider the outcome unsettled. Tunable on benchmark evidence.
+#[allow(dead_code)] // 02-02 advisory window; sampled synchronously today
+pub const RETRY_HINT_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Scroll destination for `PageDriver::scroll` (TOOL-06).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollTarget {
+    Page { dx: f64, dy: f64 },
+    ToRef(RefId),
+    ContainerOf(RefId),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClickOutcome {
+    pub clicked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FillOutcome {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScrollOutcome {
+    pub scroll_top: f64,
+    pub scroll_left: f64,
+}
 
 /// Per-snapshot element reference (`e1`, `e2`, ...), assigned in walk
 /// order and replaced wholesale on every snapshot (D-01). Serialized as
@@ -137,6 +175,17 @@ impl DriverError {
 /// (click/fill/navigate/back/forward/wait/scroll/extract).
 pub trait PageDriver: Send + Sync {
     fn snapshot(&self, tab: TabId) -> Result<Snapshot, DriverError>;
+    fn click(&self, tab: TabId, r: &RefId, trusted: bool) -> Result<ClickOutcome, DriverError>;
+    /// `value` for checkbox/radio is the `"true"`/`"false"` convention:
+    /// fill clicks the control only when its checked state differs.
+    fn fill(
+        &self,
+        tab: TabId,
+        r: &RefId,
+        value: &str,
+        trusted: bool,
+    ) -> Result<FillOutcome, DriverError>;
+    fn scroll(&self, tab: TabId, target: ScrollTarget) -> Result<ScrollOutcome, DriverError>;
 }
 
 fn cap_name(name: &mut String) {
@@ -197,6 +246,25 @@ pub fn decode_envelope(body: &str) -> Result<serde_json::Value, DriverError> {
 /// `csp_blocked` means the prelude handshake/evaluation failed on this
 /// document (error page, PDF, `about:`), surfaced from the error text.
 fn map_js_error(msg: &str) -> DriverError {
+    // Prelude verb errors carry stable codes as prefixes (02-02 verbs).
+    if let Some(rest) = msg.strip_prefix("obscured:") {
+        let mut s = rest.trim().to_string();
+        cap_name(&mut s);
+        return DriverError::Obscured(s);
+    }
+    if msg.starts_with("stale_ref") {
+        return DriverError::StaleRef;
+    }
+    if msg.starts_with("fill_not_accepted") {
+        return DriverError::FillNotAccepted;
+    }
+    if let Some(rest) = msg.strip_prefix("not_actionable:") {
+        let reason: &'static str = match rest.trim() {
+            "invisible" | "zero-rect" => "invisible",
+            _ => "disabled",
+        };
+        return DriverError::NotActionable { reason };
+    }
     let lower = msg.to_ascii_lowercase();
     if lower.contains("__lume_page_driver")
         || lower.contains("is not defined")
@@ -374,6 +442,66 @@ mod tests {
         let snap = decode_snapshot(&body).expect("valid snapshot");
         assert_eq!(snap.nodes[0].name, "Visible");
         assert_eq!(snap.nodes[1].name, "Below fold");
+    }
+
+    #[test]
+    fn scroll_target_and_outcomes_round_trip() {
+        for (t, frag) in [
+            (ScrollTarget::Page { dx: 0.0, dy: 300.0 }, "\"page\""),
+            (ScrollTarget::ToRef(RefId::new(3)), "\"to_ref\":\"e3\""),
+            (
+                ScrollTarget::ContainerOf(RefId::new(2)),
+                "\"container_of\":\"e2\"",
+            ),
+        ] {
+            let s = serde_json::to_string(&t).unwrap();
+            assert!(s.contains(frag), "{s}");
+            assert_eq!(serde_json::from_str::<ScrollTarget>(&s).unwrap(), t);
+        }
+        let c = ClickOutcome {
+            clicked: true,
+            hint: Some(RETRY_TRUSTED_HINT.into()),
+        };
+        let s = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<ClickOutcome>(&s).unwrap(), c);
+        let f = FillOutcome {
+            accepted: true,
+            hint: None,
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert!(!s.contains("hint"), "{s}");
+        assert_eq!(serde_json::from_str::<FillOutcome>(&s).unwrap(), f);
+        assert_eq!(RETRY_HINT_WINDOW.as_millis(), 300);
+    }
+
+    #[test]
+    fn verb_error_prefixes_map_to_typed_codes() {
+        let err = |m: &str| {
+            decode_envelope(&format!(
+                r#"{{"ok":false,"error":{m}}}"#,
+                m = serde_json::json!(m).to_string()
+            ))
+            .unwrap_err()
+        };
+        assert!(matches!(err("stale_ref"), DriverError::StaleRef));
+        assert!(matches!(
+            err("fill_not_accepted"),
+            DriverError::FillNotAccepted
+        ));
+        assert!(matches!(
+            err("not_actionable:disabled"),
+            DriverError::NotActionable { reason: "disabled" }
+        ));
+        assert!(matches!(
+            err("not_actionable:zero-rect"),
+            DriverError::NotActionable {
+                reason: "invisible"
+            }
+        ));
+        match err("obscured:div#veil \"Cover\"") {
+            DriverError::Obscured(s) => assert_eq!(s, "div#veil \"Cover\""),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

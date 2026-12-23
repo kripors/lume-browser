@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use super::js::JsPageDriver;
-use super::{DriverError, PageDriver};
+use super::{DriverError, PageDriver, RefId, ScrollTarget};
 
 pub fn harness_enabled() -> bool {
     cfg!(debug_assertions) && std::env::var("LUME_DRIVER_HARNESS").ok().as_deref() == Some("1")
@@ -52,6 +52,32 @@ pub fn run_harness(driver: JsPageDriver) {
                 Ok(snap) => json!({"ok": true, "value": snap}).to_string(),
                 Err(e) => error_line(&e),
             },
+            ("click", Some(tab)) => {
+                let r = RefId(req.get("ref").and_then(|v| v.as_str()).unwrap_or("").into());
+                let trusted = req.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false);
+                match driver.click(tab, &r, trusted) {
+                    Ok(out) => json!({"ok": true, "value": out}).to_string(),
+                    Err(e) => error_line(&e),
+                }
+            }
+            ("fill", Some(tab)) => {
+                let r = RefId(req.get("ref").and_then(|v| v.as_str()).unwrap_or("").into());
+                let value = req.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                let trusted = req.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false);
+                match driver.fill(tab, &r, value, trusted) {
+                    Ok(out) => json!({"ok": true, "value": out}).to_string(),
+                    Err(e) => error_line(&e),
+                }
+            }
+            ("scroll", Some(tab)) => {
+                match req.get("target").cloned().map(serde_json::from_value::<ScrollTarget>) {
+                    Some(Ok(target)) => match driver.scroll(tab, target) {
+                        Ok(out) => json!({"ok": true, "value": out}).to_string(),
+                        Err(e) => error_line(&e),
+                    },
+                    _ => json!({"ok":false,"error":{"code":"js_error","message":"scroll: bad target"}}).to_string(),
+                }
+            }
             ("eval", Some(tab)) => {
                 let script = req.get("script").and_then(|v| v.as_str()).unwrap_or("");
                 match driver.evaluate(tab, script) {

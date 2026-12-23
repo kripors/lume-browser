@@ -177,6 +177,7 @@ struct State {
     driver_tx: std::sync::mpsc::Sender<DriverCommand>,
     driver_rx: std::sync::mpsc::Receiver<DriverCommand>,
     driver_pending: Vec<PendingDriverCmd>,
+    driver_shared: std::sync::Arc<super::driver::js::DriverShared>,
     harness_started: bool,
 }
 
@@ -217,6 +218,7 @@ impl Shared {
             driver_tx,
             driver_rx,
             driver_pending: Vec::new(),
+            driver_shared: std::sync::Arc::new(super::driver::js::DriverShared::default()),
             harness_started: false,
         })))
     }
@@ -825,7 +827,10 @@ impl Shared {
             let probe = probe.as_ref();
             // Probe is advisory only; its scroll value is a hint (already
             // captured before any drop, order per reversibility gate 2).
+            // D-14: a tab being driven is exempt while work is in flight.
             is_sleep_eligible(tab, state.model.active_id(), probe, now)
+                && !super::driver::js::blocks_sleep(state.driver_shared.is_driven(id))
+                && !state.driver_pending.iter().any(|p| p.cmd.tab == id)
         };
         if let Some(probe) = probe {
             let mut state = self.0.lock().unwrap();
@@ -943,6 +948,9 @@ impl Shared {
                         && t.live
                         && Some(t.id) != active
                         && now.duration_since(t.last_active_at) >= threshold
+                        // D-14: never probe-sleep a tab being driven.
+                        && !state.driver_shared.is_driven(t.id)
+                        && !state.driver_pending.iter().any(|p| p.cmd.tab == t.id)
                 })
                 .filter(|t| {
                     state.pages.get(&t.id).is_some_and(|p| {
@@ -1216,7 +1224,9 @@ impl Shared {
         {
             let mut state = self.0.lock().unwrap();
             while let Ok(cmd) = state.driver_rx.try_recv() {
-                state.driver_pending.push(PendingDriverCmd { cmd, woke: false });
+                state
+                    .driver_pending
+                    .push(PendingDriverCmd { cmd, woke: false });
             }
         }
         let pending = std::mem::take(&mut self.0.lock().unwrap().driver_pending);
@@ -1257,7 +1267,10 @@ impl Shared {
                 keep.push(p);
                 continue;
             }
-            if (sleeping || loading) && !has_view {
+            // Stay pending while asleep (post-wake) or loading: evaluating
+            // mid-load hits the interim document and its callback may
+            // never fire. The deadline check above bounds this wait.
+            if sleeping || loading {
                 keep.push(p);
                 continue;
             }
@@ -1286,12 +1299,16 @@ impl Shared {
         #[cfg(debug_assertions)]
         if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {
             self.0.lock().unwrap().harness_started = true;
-            let (tx, window) = {
+            let (tx, window, shared) = {
                 let state = self.0.lock().unwrap();
-                (state.driver_tx.clone(), state.window.clone())
+                (
+                    state.driver_tx.clone(),
+                    state.window.clone(),
+                    state.driver_shared.clone(),
+                )
             };
             if let Some(window) = window {
-                let driver = super::driver::JsPageDriver::new(tx, window);
+                let driver = super::driver::JsPageDriver::with_shared(tx, window, shared);
                 std::thread::spawn(move || super::driver::harness::run_harness(driver));
             }
         }
@@ -1727,8 +1744,12 @@ impl BrowserWindow {
     /// Window-bound PageDriver handle (per-window TabIds).
     #[allow(dead_code)] // 02-02 verb surface
     pub fn page_driver(&self) -> super::driver::JsPageDriver {
-        let tx = self.shared.0.lock().unwrap().driver_tx.clone();
-        super::driver::JsPageDriver::new(tx, self.window.clone())
+        let state = self.shared.0.lock().unwrap();
+        super::driver::JsPageDriver::with_shared(
+            state.driver_tx.clone(),
+            self.window.clone(),
+            state.driver_shared.clone(),
+        )
     }
 
     pub fn poll(&self) -> bool {
