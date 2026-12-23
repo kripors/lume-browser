@@ -151,7 +151,7 @@ mod macos {
         // SAFETY: plain CoreFoundation C calls with the exported
         // constant key and kCFType callbacks (value-equality lookup).
         unsafe {
-            let key = &*objc2_application_services::kAXTrustedCheckOptionPrompt as *const _
+            let key = objc2_application_services::kAXTrustedCheckOptionPrompt as *const _
                 as *const c_void;
             let dict = CFDictionaryCreateMutable(
                 kCFAllocatorDefault,
