@@ -96,6 +96,13 @@ pub fn run_harness(driver: JsPageDriver) {
                 Ok(()) => json!({"ok": true, "value": {"activated": tab.0}}).to_string(),
                 Err(e) => error_line(&e),
             },
+            ("zoom", Some(tab)) => {
+                let pct = req.get("percent").and_then(|v| v.as_f64()).unwrap_or(100.0);
+                match driver.set_zoom(tab, pct) {
+                    Ok(()) => json!({"ok": true, "value": {"zoom": pct}}).to_string(),
+                    Err(e) => error_line(&e),
+                }
+            }
             ("snapshot", Some(tab)) => match driver.snapshot(tab) {
                 Ok(snap) => json!({"ok": true, "value": snap}).to_string(),
                 Err(e) => error_line(&e),

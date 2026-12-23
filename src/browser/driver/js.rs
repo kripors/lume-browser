@@ -56,6 +56,8 @@ pub enum TrustedPost {
 pub enum TabCmd {
     Open,
     Activate(TabId),
+    /// Debug-harness zoom (percent) for Q6 calibration.
+    SetZoom(f64),
 }
 
 pub struct DriverCommand {
@@ -535,6 +537,11 @@ impl JsPageDriver {
             .parse::<u64>()
             .map(TabId)
             .map_err(|_| DriverError::Js("open_tab: bad reply".into()))
+    }
+
+    pub fn set_zoom(&self, tab: TabId, percent: f64) -> Result<(), DriverError> {
+        self.send_tab_cmd(tab, TabCmd::SetZoom(percent))?;
+        Ok(())
     }
 
     pub fn activate_tab(&self, tab: TabId) -> Result<(), DriverError> {

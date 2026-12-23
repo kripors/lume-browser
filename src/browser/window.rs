@@ -1445,6 +1445,10 @@ impl Shared {
                         None => Err(super::driver::DriverError::TabNotFound),
                     }
                 }
+                Some(super::driver::js::TabCmd::SetZoom(pct)) => {
+                    self.set_zoom(cmd.tab, *pct);
+                    Ok("ok".to_string())
+                }
                 Some(super::driver::js::TabCmd::Activate(id)) => {
                     self.activate_tab(*id);
                     Ok("ok".to_string())
