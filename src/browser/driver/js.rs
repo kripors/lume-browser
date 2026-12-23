@@ -348,7 +348,12 @@ impl JsPageDriver {
         let script = self.verb_script("evidence()".to_string());
         match self.dispatch_with_timeout(tab, script, Duration::from_secs(3)) {
             Ok(body) => match decode_envelope(&body) {
-                Ok(v) => v.get("evidence").and_then(|x| x.as_bool()).unwrap_or(false),
+                Ok(v) => {
+                    v.get("evidence").and_then(|x| x.as_bool()).unwrap_or(false)
+                        || v.get("position_changed")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false)
+                }
                 Err(_) => self.href_moved(tab, href_before),
             },
             Err(_) => self.href_moved(tab, href_before),

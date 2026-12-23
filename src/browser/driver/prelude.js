@@ -144,10 +144,57 @@
       setTimeout(() => { try { host.remove(); } catch (e) {} }, 600);
     } catch (e) {}
   }
-  // D-06 acceptance evidence: a MutationObserver plus focus/value
-  // baselines captured after the driver's own highlight/focus/value-set,
-  // so our own actions never count. Read once by evidence() below.
-  function armEvidence(el, trackValue) {
+  // Observable state of a form-ish target for D-06 value evidence:
+  // checkbox/radio track checked, text controls their value, anything
+  // else (contenteditable, click targets) their textContent.
+  function valueOf(el) {
+    try {
+      const tag = el.tagName;
+      const type = (el.type || '').toLowerCase();
+      if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) return String(!!el.checked);
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return String(el.value != null ? el.value : '');
+      return el.textContent || '';
+    } catch (e) { return ''; }
+  }
+  // Every root from the target up to the top document (shadow roots,
+  // documents): mutations do not cross shadow boundaries, so one
+  // observer must watch each root on the chain.
+  function evidenceRoots(el) {
+    const targets = [];
+    let node = el;
+    const seen = new Set();
+    while (node && !seen.has(node)) {
+      seen.add(node);
+      let root = null;
+      try { root = node.getRootNode ? node.getRootNode() : null; } catch (e) {}
+      if (root && root.nodeType === 11) {
+        targets.push(root);
+        node = root.host;
+      } else {
+        const d = (root && root.nodeType === 9) ? root : node.ownerDocument;
+        if (d && d.documentElement) targets.push(d.documentElement);
+        let fv = null;
+        try { fv = d && d.defaultView ? d.defaultView.frameElement : null; } catch (e) {}
+        if (fv) { node = fv; } else { break; }
+      }
+    }
+    return targets;
+  }
+  // Top-frame document position captured at arm time (before the verb's
+  // events), so synchronous hash/pushState changes count as evidence.
+  function topPosition(view) {
+    try {
+      const t = (view && view.top) || view || window;
+      return t.location.href + '\n' + JSON.stringify(t.history.state);
+    } catch (e) { return null; }
+  }
+  // D-06 acceptance evidence: a MutationObserver over every root on the
+  // target's chain plus focus/value/position baselines. Focus baseline
+  // is taken after the driver's own focus(); value baseline is supplied
+  // by the caller (before any value-set for fill, so a value that
+  // changed and still holds counts, and a reverted value does not).
+  // Our own highlight mutations are filtered by marker.
+  function armEvidence(el, trackValue, baselineValue) {
     try {
       const doc = el.ownerDocument;
       const view = doc.defaultView || window;
@@ -155,9 +202,9 @@
       const active = (root && root.activeElement) || doc.activeElement;
       let baseline = null;
       if (trackValue) {
-        try { baseline = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') ? String(el.value != null ? el.value : '') : (el.textContent || ''); } catch (e) {}
+        try { baseline = baselineValue !== undefined ? baselineValue : valueOf(el); } catch (e) {}
       }
-      const st = { flag: false, doc, root, el, baselineFocus: active, baseline, trackValue: !!trackValue, obs: null };
+      const st = { flag: false, doc, root, el, baselineFocus: active, baseline, trackValue: !!trackValue, obs: null, topPos: topPosition(view) };
       const inHighlight = (n) => {
         try { return !!(n && n.nodeType === 1 && n.closest && n.closest('[data-lume-highlight]')); } catch (e) { return false; }
       };
@@ -171,7 +218,10 @@
           if (!own) { st.flag = true; return; }
         }
       });
-      obs.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+      const opts = { childList: true, subtree: true, attributes: true, characterData: true };
+      for (const t of evidenceRoots(el)) {
+        try { obs.observe(t, opts); } catch (e) {}
+      }
       st.obs = obs;
       if (window.__lume_evidence && window.__lume_evidence.obs) { try { window.__lume_evidence.obs.disconnect(); } catch (e) {} }
       window.__lume_evidence = st;
@@ -182,7 +232,7 @@
       const st = window.__lume_evidence;
       // No armed state in this document: it navigated/reloaded since the
       // verb, which is itself acceptance evidence.
-      if (!st) return { ok: true, value: { evidence: true } };
+      if (!st) return { ok: true, value: { evidence: true, position_changed: true } };
       window.__lume_evidence = null;
       try { if (st.obs) st.obs.disconnect(); } catch (e) {}
       let ev = !!st.flag;
@@ -192,12 +242,16 @@
       } catch (e) {}
       if (st.trackValue) {
         try {
-          const el = st.el;
-          const cur = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') ? String(el.value != null ? el.value : '') : (el.textContent || '');
-          if (cur !== st.baseline) ev = true;
+          if (valueOf(st.el) !== st.baseline) ev = true;
         } catch (e) {}
       }
-      return { ok: true, value: { evidence: ev } };
+      let positionChanged = false;
+      if (st.topPos != null) {
+        const view = st.doc.defaultView || window;
+        const now = topPosition(view);
+        positionChanged = now != null && now !== st.topPos;
+      }
+      return { ok: true, value: { evidence: ev, position_changed: positionChanged } };
     } catch (e) { return fail(String(e && e.message ? e.message : e)); }
   }
   // Returns an error string, or null when the target is actionable. D-09.
@@ -303,27 +357,33 @@
         readback = String(!!el.checked);
       } else if (tag === 'SELECT') {
         try { el.focus(); } catch (e) {}
+        armEvidence(el, true);
         el.value = value;
         if ('selectedIndex' in el && el.selectedIndex < 0) { /* no such option: readback mismatch decides */ }
-        armEvidence(el, true);
         el.dispatchEvent(new Event('change', { bubbles: true }));
         el.dispatchEvent(new Event('input', { bubbles: true }));
         readback = el.value != null ? String(el.value) : '';
       } else if (el.isContentEditable) {
         try { el.focus(); } catch (e) {}
+        const baselineText = el.textContent || '';
         const sel = el.ownerDocument.defaultView.getSelection();
         const range = el.ownerDocument.createRange();
         range.selectNodeContents(el);
         sel.removeAllRanges(); sel.addRange(range);
         el.ownerDocument.execCommand('insertText', false, value);
-        // Armed after execCommand: our own insertion must not count.
-        armEvidence(el, true);
+        // Armed after execCommand (our insertion must not trip the
+        // observer) but with the PRE-insert text baseline: a value that
+        // changed and still holds is evidence; a revert is not.
+        armEvidence(el, true, baselineText);
         readback = el.textContent || '';
       } else if (tag === 'INPUT' || tag === 'TEXTAREA') {
         try { el.focus(); } catch (e) {}
+        // Baseline BEFORE setting: if the new value still holds after
+        // the evidence window it is evidence; a reverted value is a
+        // suspected rejection (no evidence).
+        armEvidence(el, true);
         const set = nativeSetter(el);
         if (set) set.call(el, value); else el.value = value;
-        armEvidence(el, true);
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         readback = el.value != null ? String(el.value) : '';
