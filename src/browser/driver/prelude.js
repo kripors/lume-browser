@@ -35,6 +35,9 @@
   let trustedHitRec = null;       // trusted-hit record
   const armedTrusted = new _WeakSet();
   const secretEls = new _WeakSet(); // every element ever seen as password
+  // Recently removed secret inputs ({id,name,scope}), for the
+  // framework-replaces-the-node-on-reveal case (bounded).
+  const recentRemovedSecrets = [];
 
   function capCP(s, n) {
     // Cap by code points, never splitting surrogate pairs.
@@ -63,9 +66,10 @@
     try { return clean(el.innerText || el.textContent || ''); } catch (e) { return ''; }
   }
   // Secret classification: current password type, ever-password (same
-  // element object toggled to text), or secret autocomplete tokens.
-  // The ever-set survives type toggles between snapshots; a REPLACED
-  // element is covered only via its autocomplete tokens.
+  // element object toggled to text, tracked from document start — see
+  // trackSecrets below), secret autocomplete tokens, a DOM marker set
+  // by whichever frame's prelude saw the element as secret, or a
+  // replacement matching a recently removed secret input.
   function secretAutocomplete(el) {
     try {
       const ac = el.getAttribute && el.getAttribute('autocomplete');
@@ -75,13 +79,149 @@
     } catch (e) {}
     return false;
   }
-  function isSecret(el) {
+  function markSecret(el) {
+    try { secretEls.add(el); } catch (e) {}
+    // DOM marker: visible to the top frame's prelude when this element
+    // lives in an iframe whose own prelude marked it (all frames get
+    // the user script). Safe direction only: hiding a value.
     try {
-      if (secretEls.has(el)) return true;
-      if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') { secretEls.add(el); return true; }
-      if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && secretAutocomplete(el)) { secretEls.add(el); return true; }
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        if (!el.hasAttribute('data-lume-secret')) el.setAttribute('data-lume-secret', '1');
+      }
+    } catch (e) {}
+  }
+  function secretScope(el) {
+    try { return el.form || el.parentNode || null; } catch (e) { return null; }
+  }
+  function matchRemovedSecret(el) {
+    try {
+      if (!recentRemovedSecrets.length) return false;
+      const scope = secretScope(el);
+      if (!scope) return false;
+      for (const r of recentRemovedSecrets) {
+        if (r.scope !== scope) continue;
+        if ((r.id && el.id === r.id) || (r.name && el.name === r.name)) return true;
+      }
     } catch (e) {}
     return false;
+  }
+  function isSecret(el) {
+    try {
+      const tag = el.tagName;
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
+      if (secretEls.has(el)) { markSecret(el); return true; }
+      if (el.getAttribute && el.getAttribute('data-lume-secret') != null) { secretEls.add(el); return true; }
+      if (tag === 'INPUT' && (el.type || '').toLowerCase() === 'password') { markSecret(el); return true; }
+      if (secretAutocomplete(el)) { markSecret(el); return true; }
+      if (matchRemovedSecret(el)) { markSecret(el); return true; }
+    } catch (e) {}
+    return false;
+  }
+  const observedRoots = new _WeakSet();
+  function observeRoot(rootNode) {
+    if (!rootNode || observedRoots.has(rootNode)) return;
+    observedRoots.add(rootNode);
+    try {
+      new NativeMutationObserver(secretMutationCb).observe(rootNode, { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'autocomplete', 'data-lume-shadow-host'] });
+    } catch (e) {}
+  }
+  function secretMutationCb(muts) {
+    for (const m of muts) {
+      try {
+        if (m.type === 'attributes') {
+          if (m.target && m.target.nodeType === 1) {
+            inspectForSecret(m.target);
+            // Recorder signalled a newly attached open shadow root.
+            try {
+              if (m.target.shadowRoot && m.target.hasAttribute('data-lume-shadow-host')) {
+                observeRoot(m.target.shadowRoot);
+                walkElements(m.target, inspectForSecret);
+              }
+            } catch (e) {}
+          }
+        } else if (m.type === 'childList') {
+          for (const n of m.removedNodes) walkElements(n, (el) => noteRemovedSecret(el, m.target));
+          for (const n of m.addedNodes) walkElements(n, inspectForSecret);
+        }
+      } catch (e) {}
+    }
+  }
+  // Bounded subtree walk (elements, open shadow roots, same-origin
+  // iframe documents) invoking fn on each element. Discovered shadow
+  // roots and iframe documents get their own attribute observer:
+  // a reveal click inside a shadow root toggles `type` while the
+  // field is unfocused, which neither the document observer nor
+  // focusin/beforeinput can see. Per-mutation work stays limited to
+  // added/removed subtrees and type/autocomplete targets.
+  function walkElements(root, fn) {
+    const budget = { n: 10000 };
+    const stack = [root];
+    while (stack.length && budget.n-- > 0) {
+      const node = stack.pop();
+      if (!node || node.nodeType !== 1) continue;
+      try { fn(node); } catch (e) {}
+      let sr = null;
+      try { sr = node.shadowRoot; } catch (e) {}
+      if (sr) { observeRoot(sr); for (const c of sr.children) stack.push(c); }
+      try { if (node.ownerDocument && node === node.ownerDocument.documentElement) observeRoot(node); } catch (e) {}
+      if (node.tagName === 'IFRAME') {
+        let d = null;
+        try { d = node.contentDocument; } catch (e) {}
+        if (d && d.documentElement) stack.push(d.documentElement);
+        continue;
+      }
+      const kids = node.children;
+      if (kids) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  }
+  function inspectForSecret(el) {
+    // Cheap: only form fields can be secret.
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return;
+    if (secretEls.has(el)) { markSecret(el); return; }
+    try {
+      if (el.getAttribute && el.getAttribute('data-lume-secret') != null) { secretEls.add(el); return; }
+    } catch (e) {}
+    if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') { markSecret(el); return; }
+    if (secretAutocomplete(el)) { markSecret(el); return; }
+    if (matchRemovedSecret(el)) markSecret(el);
+  }
+  function noteRemovedSecret(el, scopeRoot) {
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return;
+    let id = '', name = '';
+    try { id = el.id || ''; name = el.name || ''; } catch (e) {}
+    if (!id && !name) return;
+    let known = false;
+    try { known = secretEls.has(el); } catch (e) {}
+    if (!known) {
+      try { known = !!(el.getAttribute && el.getAttribute('data-lume-secret') != null); } catch (e) {}
+    }
+    if (!known && el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') known = true;
+    if (!known && secretAutocomplete(el)) known = true;
+    if (!known) return;
+    recentRemovedSecrets.push({ id, name, scope: secretScope(el) || scopeRoot });
+    if (recentRemovedSecrets.length > 50) recentRemovedSecrets.shift();
+  }
+  // Track secret fields from document start, so a password revealed
+  // (type toggle, focus+toggle in shadow, node replacement) BEFORE the
+  // first snapshot is still remembered. Per-mutation work is limited to
+  // added/removed subtrees and type/autocomplete attribute targets.
+  function trackSecrets() {
+    observeRoot(document.documentElement);
+    // Capture listeners reach fields inside open shadow roots via the
+    // composed path without observing every shadow root.
+    try {
+      const onEvent = (e) => {
+        try {
+          const path = e.composedPath ? e.composedPath() : null;
+          const t = path && path[0];
+          if (t && t.nodeType === 1) inspectForSecret(t);
+        } catch (err) {}
+      };
+      document.addEventListener('focusin', onEvent, true);
+      document.addEventListener('beforeinput', onEvent, true);
+    } catch (e) {}
+    // Elements that already exist (late re-ensure after parse).
+    try { if (document.documentElement) walkElements(document.documentElement, inspectForSecret); } catch (e) {}
   }
   function nameFor(el, role) {
     const aria = clean(el.getAttribute && el.getAttribute('aria-label'));
@@ -528,6 +668,7 @@
     if (TEXT_SKIP.has(tag)) return;
     // Secret-marked editable hosts never contribute text to extract.
     if (secretAutocomplete(node)) return;
+    try { if (node.getAttribute && node.getAttribute('data-lume-secret') != null) return; } catch (e) {}
     if (tag === 'IFRAME') {
       let d = null;
       try { d = node.contentDocument; } catch (e) {}
@@ -712,6 +853,7 @@
         let sr = null;
         try { sr = el.shadowRoot; } catch (e) {}
         if (sr) {
+          observeRoot(sr);
           for (const child of sr.children) visit(child, view);
         }
         for (const child of el.children) visit(child, view);
@@ -746,6 +888,7 @@
     }
   }
 
+  trackSecrets();
   const api = Object.freeze({ snapshot, click, fill, readValue, prepareTrusted, armTrusted, trustedHit, focusTrusted, scroll, evidence, probe, extract });
   try {
     Object.defineProperty(window, '__lume_page_driver', { value: api, writable: false, configurable: false, enumerable: true });
