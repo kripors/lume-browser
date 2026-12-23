@@ -313,7 +313,53 @@
       }
       curRoot = outer;
     }
+    // Top-level viewport centre after every frame translation above:
+    // the host converts THIS point for trusted CGEvent posting.
+    try { el.__lume_top_point = { x: cx, y: cy }; } catch (e) {}
     return null;
+  }
+  function prepareTrusted(ref) {
+    try {
+      const el = resolve(ref);
+      if (!el) return fail('stale_ref');
+      const err = prepare(el);
+      if (err) return fail(err);
+      highlight(el);
+      try { if (el.focus) el.focus(); } catch (e) {}
+      const p = el.__lume_top_point || { x: 0, y: 0 };
+      return { ok: true, value: { x: p.x, y: p.y } };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
+  }
+  function focusTrusted(ref) {
+    try {
+      const el = resolve(ref);
+      if (!el) return fail('stale_ref');
+      const err = prepare(el);
+      if (err) return fail(err);
+      highlight(el);
+      const tag = el.tagName;
+      const type = (el.type || '').toLowerCase();
+      const editable = !!el.isContentEditable;
+      const isText = (tag === 'INPUT' && type !== 'checkbox' && type !== 'radio' && type !== 'file') || tag === 'TEXTAREA';
+      if (!isText && !editable) return fail('not_actionable:trusted_fill_unsupported');
+      const preValue = valueOf(el);
+      try { el.focus(); } catch (e) {}
+      // Select existing content so trusted typing REPLACES it instead
+      // of appending.
+      try {
+        if (isText && typeof el.setSelectionRange === 'function') {
+          el.setSelectionRange(0, String(el.value == null ? '' : el.value).length);
+        } else if (editable) {
+          const sel = el.ownerDocument.defaultView.getSelection();
+          const range = el.ownerDocument.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges(); sel.addRange(range);
+        }
+      } catch (e) {}
+      armEvidence(el, true, preValue);
+      const p = el.__lume_top_point || { x: 0, y: 0 };
+      return { ok: true, value: { x: p.x, y: p.y, multiline: tag === 'TEXTAREA' || editable, preValue } };
+    } catch (e) { return fail(String(e && e.message ? e.message : e)); }
   }
   function click(ref) {
     try {
@@ -686,5 +732,5 @@
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
   }
-  window.__lume_page_driver = { snapshot, click, fill, readValue, scroll, evidence, probe, extract };
+  window.__lume_page_driver = { snapshot, click, fill, readValue, prepareTrusted, focusTrusted, scroll, evidence, probe, extract };
 })();

@@ -63,6 +63,30 @@ pub fn ensure_accessibility_trusted() -> Result<(), DriverError> {
     }
 }
 
+/// Physical height (px) of the primary display, for the Y-flip in
+/// `client_to_screen`. 0.0 when unavailable (non-macOS stub path never
+/// reaches conversion: the AX gate fails first).
+pub fn primary_height_physical(scale_factor: f64) -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSScreen;
+        let scale = if scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return 0.0;
+        };
+        NSScreen::mainScreen(mtm).map_or(0.0, |s| s.frame().size.height) * scale
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = scale_factor;
+        0.0
+    }
+}
+
 /// Post a left click (moved -> down -> up) at a CGEvent point to our
 /// own pid only.
 pub fn trusted_click(point: (f64, f64)) -> Result<(), DriverError> {

@@ -41,9 +41,21 @@ pub enum NavAction {
     Forward,
 }
 
+/// Host-side trusted post (Task 2): executed on the tao main thread by
+/// window.rs, which re-checks the active-tab and AX gates immediately
+/// before posting and converts client coords there.
+#[derive(Clone)]
+pub enum TrustedPost {
+    Click { client_x: f64, client_y: f64 },
+    Type { text: String, allow_newline: bool },
+}
+
 pub struct DriverCommand {
     pub tab: TabId,
     pub script: String,
+    /// When set, window.rs performs this trusted post instead of
+    /// evaluating `script` (which is then empty).
+    pub trusted: Option<TrustedPost>,
     /// When set, window.rs performs this navigation instead of evaluating
     /// `script` (which is then empty).
     pub nav: Option<NavAction>,
@@ -110,9 +122,19 @@ pub struct DriverShared {
     ref_sets: Mutex<HashMap<TabId, Vec<RefId>>>,
     in_flight: Mutex<HashMap<TabId, usize>>,
     nav: Mutex<HashMap<TabId, NavShared>>,
+    /// Window's active tab, synced by window.rs on the main thread at
+    /// every command drain; caller-side trusted gate reads it, and the
+    /// main thread re-checks the model itself before posting.
+    active: Mutex<Option<TabId>>,
 }
 
 impl DriverShared {
+    pub fn note_active(&self, tab: Option<TabId>) {
+        *self.active.lock().unwrap() = tab;
+    }
+    pub fn active(&self) -> Option<TabId> {
+        *self.active.lock().unwrap()
+    }
     pub fn is_driven(&self, tab: TabId) -> bool {
         self.in_flight
             .lock()
@@ -208,6 +230,25 @@ impl DriverShared {
     }
 }
 
+/// Pure trusted-gate decision (D-06..D-08), table-tested below.
+/// Synthetic verbs never consult AX or visibility.
+pub fn trusted_gate(
+    trusted: bool,
+    tab_visible_active: bool,
+    ax_granted: bool,
+) -> Result<(), DriverError> {
+    if !trusted {
+        return Ok(());
+    }
+    if !tab_visible_active {
+        return Err(DriverError::TabNotVisible);
+    }
+    if !ax_granted {
+        return Err(DriverError::TrustedInputUnavailable);
+    }
+    Ok(())
+}
+
 /// D-14 sleep predicate: a tab with driver work in flight is never
 /// sleep-eligible. Pure, table-tested below.
 pub fn blocks_sleep(in_flight: bool) -> bool {
@@ -220,11 +261,7 @@ pub fn blocks_sleep(in_flight: bool) -> bool {
 /// Only the exact pre-fill value counts as a revert — a page that
 /// reformats to something else (input masks) is not an error here —
 /// and refilling the value the field already held is never a revert.
-pub fn check_late_revert(
-    requested: &str,
-    pre_fill: &str,
-    late: &str,
-) -> Result<(), DriverError> {
+pub fn check_late_revert(requested: &str, pre_fill: &str, late: &str) -> Result<(), DriverError> {
     if late.trim() == pre_fill.trim() && late.trim() != requested.trim() {
         return Err(DriverError::FillNotAccepted);
     }
@@ -320,6 +357,7 @@ impl JsPageDriver {
             .send(DriverCommand {
                 tab,
                 script,
+                trusted: None,
                 nav: None,
                 reply,
                 deadline,
@@ -433,6 +471,7 @@ impl JsPageDriver {
             .send(DriverCommand {
                 tab,
                 script: String::new(),
+                trusted: None,
                 nav: Some(action),
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
@@ -441,6 +480,42 @@ impl JsPageDriver {
         self.window.request_redraw();
         rx.recv_timeout(DRIVER_TIMEOUT)
             .map_err(|_| DriverError::Timeout)?
+    }
+
+    /// Queue a trusted post for the main thread. The main thread
+    /// re-checks active-tab + AX gates right before posting (the user
+    /// can switch tabs between prepare and post), converts the client
+    /// point, and posts to Lume's own pid. Never wakes a sleeping tab.
+    fn dispatch_trusted_post(&self, tab: TabId, post: TrustedPost) -> Result<(), DriverError> {
+        self.shared.inc(tab);
+        let _guard = InFlightGuard {
+            shared: self.shared.clone(),
+            tab,
+        };
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(DriverCommand {
+                tab,
+                script: String::new(),
+                trusted: Some(post),
+                nav: None,
+                reply,
+                deadline: Instant::now() + DRIVER_TIMEOUT,
+            })
+            .map_err(|_| DriverError::TabNotFound)?;
+        self.window.request_redraw();
+        rx.recv_timeout(DRIVER_TIMEOUT)
+            .map_err(|_| DriverError::Timeout)??;
+        Ok(())
+    }
+
+    /// Caller-side trusted pre-gates in plan order: visibility (D-08)
+    /// first, then the lazy AX prompt (D-07). The main thread re-checks
+    /// both immediately before posting.
+    fn trusted_pre_gates(&self, tab: TabId) -> Result<(), DriverError> {
+        let visible = self.shared.active() == Some(tab);
+        trusted_gate(true, visible, true)?;
+        super::trusted::ensure_accessibility_trusted()
     }
 
     /// Committed navigation invalidates refs (D-01 generation bump):
@@ -601,6 +676,29 @@ mod tests {
     }
 
     #[test]
+    fn trusted_gate_table() {
+        // Trusted + hidden/inactive tab -> TabNotVisible (D-08).
+        assert!(matches!(
+            trusted_gate(true, false, true),
+            Err(DriverError::TabNotVisible)
+        ));
+        assert!(matches!(
+            trusted_gate(true, false, false),
+            Err(DriverError::TabNotVisible)
+        ));
+        // Trusted + visible + AX denied -> unavailable, no fallback.
+        assert!(matches!(
+            trusted_gate(true, true, false),
+            Err(DriverError::TrustedInputUnavailable)
+        ));
+        // Trusted + visible + granted -> proceed.
+        assert!(trusted_gate(true, true, true).is_ok());
+        // Synthetic never consults AX or visibility.
+        assert!(trusted_gate(false, false, false).is_ok());
+        assert!(trusted_gate(false, true, false).is_ok());
+    }
+
+    #[test]
     fn late_revert_only_exact_pre_fill_value() {
         // Page clears the field 50 ms after the fill: back to the
         // pre-fill "" while the requested value differs -> reject.
@@ -722,11 +820,31 @@ impl PageDriver for JsPageDriver {
     }
 
     fn click(&self, tab: TabId, r: &RefId, trusted: bool) -> Result<ClickOutcome, DriverError> {
-        // D-06: no path to CGEvent in this plan; Plan 04 wires it.
-        if trusted {
-            return Err(DriverError::TrustedInputUnavailable);
-        }
         self.check_ref(tab, r)?;
+        if trusted {
+            let _guard = InFlightGuard {
+                shared: self.shared.clone(),
+                tab,
+            };
+            // Gates in plan order; no event is posted on any failure.
+            self.trusted_pre_gates(tab)?;
+            let call = format!("prepareTrusted({})", serde_json::to_string(&r.0).unwrap());
+            let body = self.dispatch(tab, self.verb_script(call))?;
+            let v = decode_envelope(&body)?;
+            let cx = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let cy = v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            self.dispatch_trusted_post(
+                tab,
+                TrustedPost::Click {
+                    client_x: cx,
+                    client_y: cy,
+                },
+            )?;
+            return Ok(ClickOutcome {
+                clicked: true,
+                hint: None,
+            });
+        }
         // Hold the D-14 sleep exemption across the evidence window too.
         let _guard = InFlightGuard {
             shared: self.shared.clone(),
@@ -749,10 +867,57 @@ impl PageDriver for JsPageDriver {
         value: &str,
         trusted: bool,
     ) -> Result<FillOutcome, DriverError> {
-        if trusted {
-            return Err(DriverError::TrustedInputUnavailable);
-        }
         self.check_ref(tab, r)?;
+        if trusted {
+            let _guard = InFlightGuard {
+                shared: self.shared.clone(),
+                tab,
+            };
+            self.trusted_pre_gates(tab)?;
+            let href_before = self.top_href(tab, Duration::from_secs(3));
+            let call = format!("focusTrusted({})", serde_json::to_string(&r.0).unwrap());
+            let body = self.dispatch(tab, self.verb_script(call))?;
+            let v = decode_envelope(&body)?;
+            let multiline = v
+                .get("multiline")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let pre_fill = v
+                .get("preValue")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            // Single-line fields never see a newline from trusted
+            // typing (no accidental Return/submit); existing content
+            // was selected page-side so typing replaces it.
+            let effective: String = if multiline {
+                value.to_string()
+            } else {
+                value.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+            };
+            self.dispatch_trusted_post(
+                tab,
+                TrustedPost::Type {
+                    text: effective.clone(),
+                    allow_newline: multiline,
+                },
+            )?;
+            let readback = self
+                .read_value(tab, r)
+                .ok_or_else(|| DriverError::Js("trusted fill: missing readback".into()))?;
+            check_fill_readback(&effective, &readback, true)?;
+            let evidence = self.wait_for_evidence(tab, href_before);
+            if let (Some(pre), Some(late)) = (pre_fill, self.read_value(tab, r)) {
+                check_late_revert(&effective, &pre, &late)?;
+            }
+            return Ok(FillOutcome {
+                accepted: true,
+                hint: if evidence {
+                    None
+                } else {
+                    Some(RETRY_TRUSTED_HINT.into())
+                },
+            });
+        }
         let _guard = InFlightGuard {
             shared: self.shared.clone(),
             tab,

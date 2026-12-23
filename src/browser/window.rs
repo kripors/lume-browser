@@ -1243,13 +1243,72 @@ impl Shared {
         }
     }
 
-    /// Drain queued PageDriver commands on the tao main thread (the only
-    /// thread allowed to touch wry). Sleeping tabs are woken first
-    /// (D-14) and the command stays pending until the load settles;
-    /// the wry callback closure only sends on the reply channel.
+    /// Execute one trusted post on the main thread: re-check the
+    /// visible-active-tab and AX gates immediately before posting
+    /// (the user can switch tabs between prepare and post), convert
+    /// client coords, and post CGEvent input to Lume's own pid only.
+    /// Never wakes a sleeping tab.
+    fn execute_trusted_post(
+        &self,
+        tab: TabId,
+        post: &super::driver::js::TrustedPost,
+    ) -> Result<(), super::driver::DriverError> {
+        use super::driver::js::TrustedPost;
+        let (visible_active, zoom_percent, size, window) = {
+            let state = self.0.lock().unwrap();
+            let tab_state = state.model.get(tab);
+            let visible = state.model.active_id() == Some(tab)
+                && tab_state.is_some_and(|t| !t.sleeping)
+                && state.pages.get(&tab).is_some_and(|pg| pg.view.is_some());
+            (
+                visible,
+                tab_state.map(|t| t.zoom).unwrap_or(100.0),
+                state.size,
+                state.window.clone(),
+            )
+        };
+        super::driver::js::trusted_gate(
+            true,
+            visible_active,
+            super::driver::trusted::is_accessibility_trusted(),
+        )?;
+        match post {
+            TrustedPost::Click { client_x, client_y } => {
+                let Some(window) = window else {
+                    return Err(super::driver::DriverError::TabNotVisible);
+                };
+                let origin = window
+                    .outer_position()
+                    .unwrap_or(tao::dpi::PhysicalPosition::new(0, 0));
+                let scale = window.scale_factor();
+                let bounds = page_bounds(size).position.to_physical::<f64>(scale);
+                let point = super::driver::trusted::client_to_screen(
+                    *client_x,
+                    *client_y,
+                    (bounds.x, bounds.y),
+                    (f64::from(origin.x), f64::from(origin.y)),
+                    scale,
+                    zoom_factor(zoom_percent),
+                    super::driver::trusted::primary_height_physical(scale),
+                );
+                super::driver::trusted::trusted_click(point)
+            }
+            TrustedPost::Type {
+                text,
+                allow_newline,
+            } => super::driver::trusted::trusted_type(text, *allow_newline),
+        }
+    }
+
+    /// Drain queued PageDriver commands on the tao main thread (the
+    /// only thread allowed to touch wry). Sleeping tabs are woken
+    /// first (D-14) and the command stays pending until the load
+    /// settles; trusted posts bypass waking (D-08) and re-check their
+    /// gates in `execute_trusted_post`.
     fn run_driver_commands(&self) {
         {
             let mut state = self.0.lock().unwrap();
+            state.driver_shared.note_active(state.model.active_id());
             while let Ok(cmd) = state.driver_rx.try_recv() {
                 state
                     .driver_pending
@@ -1260,12 +1319,19 @@ impl Shared {
         let mut keep: Vec<PendingDriverCmd> = Vec::new();
         let mut wake_ids: Vec<TabId> = Vec::new();
         let mut ready: Vec<DriverCommand> = Vec::new();
+        let mut trusted_ready: Vec<DriverCommand> = Vec::new();
         for mut p in pending {
             // Expired while queued (sleeping/loading/channel wait): the
             // caller already got Timeout from dispatch, so this command
             // must never reach evaluate_script_with_callback.
             if super::driver::js::deadline_passed(p.cmd.deadline, Instant::now()) {
                 let _ = p.cmd.reply.send(Err(super::driver::DriverError::Timeout));
+                continue;
+            }
+            // Trusted posts never wake a sleeping tab (D-08): the
+            // main-thread handler re-checks visibility itself.
+            if p.cmd.trusted.is_some() {
+                trusted_ready.push(p.cmd);
                 continue;
             }
             let tab = p.cmd.tab;
@@ -1305,6 +1371,15 @@ impl Shared {
         }
         for id in wake_ids {
             self.wake_tab(id);
+        }
+        for cmd in trusted_ready {
+            let result = match &cmd.trusted {
+                Some(post) => self.execute_trusted_post(cmd.tab, post),
+                None => Err(super::driver::DriverError::TabNotFound),
+            };
+            let _ = cmd
+                .reply
+                .send(result.map(|()| "trusted:posted".to_string()));
         }
         for cmd in ready {
             if let Some(nav) = &cmd.nav {
