@@ -465,6 +465,7 @@ mod tests {
     }
 }
 
+#[allow(clippy::items_after_test_module)] // tests sit between inherent impl and trait impl (02-01 layout)
 impl PageDriver for JsPageDriver {
     fn snapshot(&self, tab: TabId) -> Result<Snapshot, DriverError> {
         // Ensure the prelude exists even if the init script missed this

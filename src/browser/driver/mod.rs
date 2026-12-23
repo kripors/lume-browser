@@ -33,11 +33,14 @@ pub const RETRY_HINT_WINDOW: std::time::Duration = std::time::Duration::from_mil
 /// navigate/back/forward return `completed:false` past this deadline
 /// instead of hanging or claiming an unobserved Finished.
 pub const NAV_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
+#[allow(dead_code)] // frozen 02-03 public API; clamp below is its consumer
 pub const NAV_TIMEOUT_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 /// Alias for the default (plan artifact name).
+#[allow(dead_code)] // frozen 02-03 public API for 02-04/MCP callers
 pub const NAV_TIMEOUT: std::time::Duration = NAV_TIMEOUT_DEFAULT;
 
 /// Clamp a caller-supplied navigation timeout to [default-on-zero, cap].
+#[allow(dead_code)] // frozen 02-03 public API; navigate() uses the default today
 pub fn clamp_nav_timeout(timeout: std::time::Duration) -> std::time::Duration {
     if timeout.is_zero() {
         NAV_TIMEOUT_DEFAULT
@@ -85,6 +88,7 @@ impl WaitCondition {
 /// TOOL-05 encoding truth, pure layer: case-sensitive Unicode-scalar
 /// substring on already whitespace-collapsed text — no folding, no
 /// normalization. An empty needle NEVER matches (expires as timeout).
+#[allow(dead_code)] // pure-layer encoding truth; probe enforces it page-side
 pub fn wait_text_matches(collapsed_haystack: &str, needle: &str) -> bool {
     !needle.is_empty() && collapsed_haystack.contains(needle)
 }
@@ -105,15 +109,9 @@ pub fn clamp_extract_limit(max_chars: usize) -> usize {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ExtractLimits {
     pub max_chars: usize,
-}
-
-impl Default for ExtractLimits {
-    fn default() -> Self {
-        Self { max_chars: 0 }
-    }
 }
 
 /// Structured data from extract (TOOL-07): ld+json blocks parsed as inert
@@ -582,9 +580,9 @@ mod tests {
     #[test]
     fn password_value_re_nullled_on_decode() {
         // Even if page JS supplies a secret, the decoder nulls it.
-        let body = envelope(&format!(
-            r#"{{"nodes":[{{"ref_id":"e1","role":"textbox","name":"Password","value":"hunter2","type":"password","disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false}}],"truncated":null,"unseen":[]}}"#
-        ));
+        let body = envelope(
+            r#"{"nodes":[{"ref_id":"e1","role":"textbox","name":"Password","value":"hunter2","type":"password","disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false}],"truncated":null,"unseen":[]}"#.to_string().as_str(),
+        );
         let snap = decode_snapshot(&body).expect("valid snapshot");
         assert_eq!(snap.nodes[0].value, None);
     }
@@ -704,7 +702,7 @@ mod tests {
         let err = |m: &str| {
             decode_envelope(&format!(
                 r#"{{"ok":false,"error":{m}}}"#,
-                m = serde_json::json!(m).to_string()
+                m = serde_json::json!(m)
             ))
             .unwrap_err()
         };
