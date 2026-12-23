@@ -1,0 +1,374 @@
+//! Engine-agnostic PageDriver surface (no wry/tao types).
+//! The WKWebView JS backend lives in `js.rs`; later plans swap backends
+//! behind this trait without changing ref semantics (D-01).
+
+#[cfg(debug_assertions)]
+pub mod harness;
+pub mod js;
+
+use serde::{Deserialize, Serialize};
+
+use super::tabs::TabId;
+
+pub use js::JsPageDriver;
+
+/// D-03: hard snapshot budget. The Rust decoder re-enforces it because
+/// page JS output is untrusted input.
+pub const SNAPSHOT_NODE_CAP: usize = 500;
+/// Accessible names are capped so a hostile page cannot blow up payloads.
+pub const NAME_CAP_CHARS: usize = 120;
+pub const TRUNCATED_HINT: &str = "scroll or scope";
+
+/// Per-snapshot element reference (`e1`, `e2`, ...), assigned in walk
+/// order and replaced wholesale on every snapshot (D-01). Serialized as
+/// its bare `eN` string.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RefId(pub String);
+
+impl RefId {
+    #[allow(dead_code)] // 02-02 verb surface
+    pub fn new(n: usize) -> Self {
+        Self(format!("e{n}"))
+    }
+}
+
+impl std::fmt::Display for RefId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub ref_id: RefId,
+    pub role: String,
+    pub name: String,
+    /// Null for password inputs at every layer (prelude AND decoder).
+    pub value: Option<String>,
+    pub disabled: bool,
+    pub checked: bool,
+    pub expanded: bool,
+    pub selected: bool,
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// What the walk could not see into (D-04). Reported, never disguised.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Unseen {
+    CrossOriginIframe { src: String, rect: Rect },
+    ClosedShadowRoot { host: String },
+    CspBlocked { url: String, error: String },
+    Canvas { rect: Rect },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Truncated {
+    pub omitted: usize,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub nodes: Vec<Node>,
+    pub truncated: Option<Truncated>,
+    pub unseen: Vec<Unseen>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[allow(dead_code)] // later-plan verbs construct the rest
+pub enum DriverError {
+    #[error("stale ref")]
+    StaleRef,
+    #[error("obscured by {0}")]
+    Obscured(String),
+    #[error("not actionable: {reason}")]
+    NotActionable { reason: &'static str },
+    #[error("trusted input unavailable")]
+    TrustedInputUnavailable,
+    #[error("tab not visible")]
+    TabNotVisible,
+    #[error("fill not accepted")]
+    FillNotAccepted,
+    #[error("wait timeout")]
+    WaitTimeout,
+    #[error("navigation failed")]
+    NavigationFailed,
+    #[error("prelude blocked: {0}")]
+    CspBlocked(String),
+    #[error("js error: {0}")]
+    Js(String),
+    #[error("timeout")]
+    Timeout,
+    #[error("tab not found")]
+    TabNotFound,
+}
+
+impl DriverError {
+    /// Stable snake_case code for the wire envelope (Plans 02-02+ verbs).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::StaleRef => "stale_ref",
+            Self::Obscured(_) => "obscured",
+            Self::NotActionable { .. } => "not_actionable",
+            Self::TrustedInputUnavailable => "trusted_input_unavailable",
+            Self::TabNotVisible => "tab_not_visible",
+            Self::FillNotAccepted => "fill_not_accepted",
+            Self::WaitTimeout => "wait_timeout",
+            Self::NavigationFailed => "navigation_failed",
+            Self::CspBlocked(_) => "csp_blocked",
+            Self::Js(_) => "js_error",
+            Self::Timeout => "timeout",
+            Self::TabNotFound => "tab_not_found",
+        }
+    }
+}
+
+/// Engine-agnostic driver contract. Later plans add verbs here unchanged
+/// (click/fill/navigate/back/forward/wait/scroll/extract).
+pub trait PageDriver: Send + Sync {
+    fn snapshot(&self, tab: TabId) -> Result<Snapshot, DriverError>;
+}
+
+fn cap_name(name: &mut String) {
+    if name.chars().count() > NAME_CAP_CHARS {
+        name.truncate(
+            name.char_indices()
+                .nth(NAME_CAP_CHARS)
+                .map(|(i, _)| i)
+                .unwrap_or(name.len()),
+        );
+    }
+}
+
+/// Decode a raw `evaluate_script_with_callback` body: a JSON text of the
+/// JS return value (the prelude's `{ok,value}|{ok:false,error}`
+/// envelope). Returns the cleaned `value` JSON: node cap re-enforced,
+/// password values re-nulled, names capped. Any malformed shape is a
+/// typed error, never a panic (release profile is `panic = "abort"`).
+///
+/// `undefined` results: wry serializes them as `null`, which is not an
+/// envelope and maps to `Js("empty result")` (Q1 spike verdict).
+pub fn decode_envelope(body: &str) -> Result<serde_json::Value, DriverError> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| DriverError::Js(e.to_string()))?;
+    // Tolerate a double-encoded JSON string body.
+    let parsed = match parsed {
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(&s)
+            .map_err(|e| DriverError::Js(e.to_string()))?,
+        other => other,
+    };
+    if parsed.is_null() {
+        return Err(DriverError::Js("empty result".into()));
+    }
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .ok_or(DriverError::Js("malformed envelope: missing ok".into()))?;
+    if !ok {
+        let msg = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown js error")
+            .to_string();
+        return Err(map_js_error(&msg));
+    }
+    let mut value = parsed
+        .get("value")
+        .cloned()
+        .ok_or(DriverError::Js("malformed envelope: missing value".into()))?;
+    clean_snapshot_value(&mut value);
+    Ok(value)
+}
+
+/// Q3 operational definition: host evaluation is CSP-immune, so
+/// `csp_blocked` means the prelude handshake/evaluation failed on this
+/// document (error page, PDF, `about:`), surfaced from the error text.
+fn map_js_error(msg: &str) -> DriverError {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("__lume_page_driver")
+        || lower.contains("is not defined")
+        || lower.contains("can't find variable")
+        || lower.contains("security")
+        || lower.contains("blocked")
+    {
+        DriverError::CspBlocked(msg.to_string())
+    } else {
+        DriverError::Js(msg.to_string())
+    }
+}
+
+/// Re-enforce cap/redaction/name-cap on an untrusted snapshot value.
+fn clean_snapshot_value(value: &mut serde_json::Value) {
+    let mut omitted = value
+        .get("truncated")
+        .and_then(|t| t.get("omitted"))
+        .and_then(|o| o.as_u64())
+        .unwrap_or(0) as usize;
+    let Some(nodes) = value.get_mut("nodes").and_then(|n| n.as_array_mut()) else {
+        return;
+    };
+    if nodes.len() > SNAPSHOT_NODE_CAP {
+        omitted += nodes.len() - SNAPSHOT_NODE_CAP;
+    }
+    nodes.truncate(SNAPSHOT_NODE_CAP);
+    for node in nodes.iter_mut() {
+        let is_password = ["type", "input_type"]
+            .iter()
+            .any(|k| node.get(k).and_then(|v| v.as_str()) == Some("password"));
+        if is_password && let Some(obj) = node.as_object_mut() {
+            obj.insert("value".into(), serde_json::Value::Null);
+        }
+        if let Some(name) = node.get_mut("name").and_then(|n| n.as_str()) {
+            let mut owned = name.to_string();
+            cap_name(&mut owned);
+            node["name"] = serde_json::Value::String(owned);
+        }
+        // Page-supplied per-node type hints never reach the typed Node.
+        if let Some(obj) = node.as_object_mut() {
+            obj.remove("type");
+            obj.remove("input_type");
+        }
+    }
+    if omitted > 0
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert(
+            "truncated".into(),
+            serde_json::json!({ "omitted": omitted, "hint": TRUNCATED_HINT }),
+        );
+    }
+}
+
+/// Decode a snapshot body end-to-end (envelope + cap/redaction + types).
+pub fn decode_snapshot(body: &str) -> Result<Snapshot, DriverError> {
+    let value = decode_envelope(body)?;
+    serde_json::from_value(value).map_err(|e| DriverError::Js(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node_json(role: &str, name: &str, extra: &str) -> String {
+        format!(
+            r#"{{"ref_id":"e1","role":"{role}","name":"{name}","value":null,"disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false{extra}}}"#
+        )
+    }
+
+    fn envelope(value: &str) -> String {
+        format!(r#"{{"ok":true,"value":{value}}}"#)
+    }
+
+    #[test]
+    fn decodes_div_role_button_snapshot() {
+        let body = envelope(&format!(
+            r#"{{"nodes":[{n}],"truncated":null,"unseen":[]}}"#,
+            n = node_json("button", "Save", "")
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.nodes.len(), 1);
+        assert_eq!(snap.nodes[0].role, "button");
+        assert_eq!(snap.nodes[0].name, "Save");
+        assert_eq!(snap.nodes[0].ref_id.0, "e1");
+        assert!(snap.truncated.is_none());
+    }
+
+    #[test]
+    fn password_value_re_nullled_on_decode() {
+        // Even if page JS supplies a secret, the decoder nulls it.
+        let body = envelope(&format!(
+            r#"{{"nodes":[{{"ref_id":"e1","role":"textbox","name":"Password","value":"hunter2","type":"password","disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false}}],"truncated":null,"unseen":[]}}"#
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.nodes[0].value, None);
+    }
+
+    #[test]
+    fn cap_truncates_over_500_with_hint() {
+        let nodes: Vec<String> = (1..=501)
+            .map(|i| {
+                let mut n = node_json("button", "B", "");
+                n = n.replace("\"e1\"", &format!("\"e{i}\""));
+                n
+            })
+            .collect();
+        let body = envelope(&format!(
+            r#"{{"nodes":[{}],"truncated":null,"unseen":[]}}"#,
+            nodes.join(",")
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.nodes.len(), SNAPSHOT_NODE_CAP);
+        let t = snap.truncated.expect("truncated reported");
+        assert_eq!(t.omitted, 1);
+        assert_eq!(t.hint, "scroll or scope");
+    }
+
+    #[test]
+    fn cap_accumulates_prelude_omitted() {
+        let nodes: Vec<String> = (1..=500).map(|_| node_json("link", "L", "")).collect();
+        let body = envelope(&format!(
+            r#"{{"nodes":[{}],"truncated":{{"omitted":7,"hint":"scroll or scope"}},"unseen":[]}}"#,
+            nodes.join(",")
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.truncated.unwrap().omitted, 7);
+    }
+
+    #[test]
+    fn malformed_shapes_are_typed_errors_not_panics() {
+        assert!(matches!(
+            decode_envelope("not json"),
+            Err(DriverError::Js(_))
+        ));
+        assert!(matches!(decode_envelope("null"), Err(DriverError::Js(_))));
+        assert!(matches!(decode_envelope("{}"), Err(DriverError::Js(_))));
+        assert!(matches!(
+            decode_envelope(r#"{"ok":false,"error":"boom"}"#),
+            Err(DriverError::Js(_))
+        ));
+    }
+
+    #[test]
+    fn names_capped_at_120_chars() {
+        let long = "x".repeat(200);
+        let body = envelope(&format!(
+            r#"{{"nodes":[{}],"truncated":null,"unseen":[]}}"#,
+            node_json("button", &long, "")
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.nodes[0].name.chars().count(), 120);
+    }
+
+    #[test]
+    fn unseen_kinds_round_trip() {
+        let body = envelope(
+            r#"{"nodes":[],"truncated":null,"unseen":[{"kind":"closed_shadow_root","host":"closed-host"},{"kind":"canvas","rect":{"x":0.0,"y":0.0,"width":10.0,"height":10.0}},{"kind":"cross_origin_iframe","src":"http://127.0.0.1:9/x.html","rect":{"x":0.0,"y":0.0,"width":1.0,"height":1.0}}]}"#,
+        );
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.unseen.len(), 3);
+        assert!(matches!(snap.unseen[0], Unseen::ClosedShadowRoot { .. }));
+        assert!(matches!(snap.unseen[1], Unseen::Canvas { .. }));
+        assert!(matches!(snap.unseen[2], Unseen::CrossOriginIframe { .. }));
+    }
+
+    #[test]
+    fn error_codes_are_stable_snake_case() {
+        assert_eq!(DriverError::StaleRef.code(), "stale_ref");
+        assert_eq!(DriverError::CspBlocked("x".into()).code(), "csp_blocked");
+        assert_eq!(DriverError::TabNotVisible.code(), "tab_not_visible");
+        assert_eq!(
+            DriverError::NotActionable { reason: "r" }.code(),
+            "not_actionable"
+        );
+    }
+}

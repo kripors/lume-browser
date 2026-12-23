@@ -1,0 +1,131 @@
+//! Debug-only JSON-lines harness (D-10 layer 2). Present only in debug
+//! builds (`#[cfg(debug_assertions)]` on the module) and only active
+//! when `LUME_DRIVER_HARNESS=1`. One JSON command line in, one envelope
+//! line out, flushed per line. Verbs: `snapshot`, `eval`.
+//!
+//! Also serves `tests/fixtures/` on two loopback ports so cross-origin
+//! (port A parent -> port B embed) scenarios are deterministic in
+//! WKWebView. Ports are reported on stderr; stdout stays pure protocol.
+
+use std::io::{BufRead, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::js::JsPageDriver;
+use super::{DriverError, PageDriver};
+
+pub fn harness_enabled() -> bool {
+    cfg!(debug_assertions) && std::env::var("LUME_DRIVER_HARNESS").ok().as_deref() == Some("1")
+}
+
+fn error_line(e: &DriverError) -> String {
+    json!({"ok": false, "error": {"code": e.code(), "message": e.to_string()}}).to_string()
+}
+
+pub fn run_harness(driver: JsPageDriver) {
+    serve_fixtures();
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let req: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({"ok":false,"error":{"code":"js_error","message":e.to_string()}})
+                );
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+        let verb = req.get("verb").and_then(|v| v.as_str()).unwrap_or("");
+        let tab = req
+            .get("tab")
+            .and_then(|v| v.as_u64())
+            .map(super::super::tabs::TabId);
+        let out = match (verb, tab) {
+            ("snapshot", Some(tab)) => match driver.snapshot(tab) {
+                Ok(snap) => json!({"ok": true, "value": snap}).to_string(),
+                Err(e) => error_line(&e),
+            },
+            ("eval", Some(tab)) => {
+                let script = req.get("script").and_then(|v| v.as_str()).unwrap_or("");
+                match driver.evaluate(tab, script) {
+                    Ok(body) => json!({"ok": true, "value": body}).to_string(),
+                    Err(e) => error_line(&e),
+                }
+            }
+            _ => json!({"ok":false,"error":{"code":"js_error","message":"unknown verb or missing tab"}}).to_string(),
+        };
+        if writeln!(stdout, "{out}").is_err() || stdout.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn fixtures_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("LUME_FIXTURES_DIR") {
+        return PathBuf::from(d);
+    }
+    PathBuf::from("tests/fixtures")
+}
+
+fn serve_fixtures() {
+    for label in ["A", "B"] {
+        let dir = fixtures_dir();
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("lume harness fixtures[{label}]: {e}");
+                continue;
+            }
+        };
+        eprintln!(
+            "LUME_FIXTURE_PORT_{label}={}",
+            listener.local_addr().map(|a| a.port()).unwrap_or(0)
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let dir = dir.clone();
+                std::thread::spawn(move || serve_one(&mut s, &dir));
+            }
+        });
+    }
+}
+
+fn serve_one(s: &mut std::net::TcpStream, dir: &std::path::Path) {
+    use std::io::Read;
+    let mut buf = [0u8; 4096];
+    let n = s.read(&mut buf).unwrap_or(0);
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let path = req
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .trim_start_matches('/');
+    // Basename-only .html fixtures: no traversal, no other content.
+    let name = path.rsplit('/').next().unwrap_or("");
+    let _ = path;
+    let mut respond = |status: &str, body: &[u8]| {
+        let _ = write!(
+            s,
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = s.write_all(body);
+        let _ = s.flush();
+    };
+    if !name.ends_with(".html") || name.contains("..") {
+        respond("404 Not Found", b"not found");
+        return;
+    }
+    match std::fs::read(dir.join(name)) {
+        Ok(bytes) => respond("200 OK", &bytes),
+        Err(_) => respond("404 Not Found", b"not found"),
+    }
+}

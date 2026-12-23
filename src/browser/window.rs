@@ -29,6 +29,7 @@ use wry::WebViewBuilderExtUnix;
 
 use super::address::{display_url, is_secure, resolve_input};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
+use super::driver::js::{DRIVER_TIMEOUT, DriverCommand, PRELUDE_JS};
 use super::session::{
     Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from,
     mark_dirty as session_mark_dirty, spawn_session_writer,
@@ -1208,9 +1209,94 @@ impl Shared {
         }
     }
 
-    /// Per-tick hook: commit-timeout failure detection + active-tab progress.
+    /// Drain queued PageDriver commands on the tao main thread (the only
+    /// thread allowed to touch wry). Sleeping tabs are woken first
+    /// (D-14) and the command stays pending until the load settles;
+    /// the wry callback closure only sends on the reply channel.
+    fn run_driver_commands(&self) {
+        {
+            let mut state = self.0.lock().unwrap();
+            while let Ok(cmd) = state.driver_rx.try_recv() {
+                state.driver_pending.push(PendingDriverCmd {
+                    cmd,
+                    started: Instant::now(),
+                    woke: false,
+                });
+            }
+        }
+        let pending = std::mem::take(&mut self.0.lock().unwrap().driver_pending);
+        let mut keep: Vec<PendingDriverCmd> = Vec::new();
+        let mut wake_ids: Vec<TabId> = Vec::new();
+        let mut ready: Vec<DriverCommand> = Vec::new();
+        for mut p in pending {
+            let tab = p.cmd.tab;
+            let (exists, sleeping, loading, has_view) = {
+                let state = self.0.lock().unwrap();
+                match state.model.get(tab) {
+                    None => (false, false, false, false),
+                    Some(t) => (
+                        true,
+                        t.sleeping,
+                        t.loading,
+                        state.pages.get(&tab).is_some_and(|pg| pg.view.is_some()),
+                    ),
+                }
+            };
+            if !exists || !has_view && !sleeping {
+                let _ = p
+                    .cmd
+                    .reply
+                    .send(Err(super::driver::DriverError::TabNotFound));
+                continue;
+            }
+            if sleeping && !p.woke {
+                p.woke = true;
+                wake_ids.push(tab);
+                keep.push(p);
+                continue;
+            }
+            if (sleeping || loading) && p.started.elapsed() < DRIVER_TIMEOUT {
+                keep.push(p);
+                continue;
+            }
+            if (sleeping || loading) && !has_view {
+                let _ = p.cmd.reply.send(Err(super::driver::DriverError::Timeout));
+                continue;
+            }
+            ready.push(p.cmd);
+        }
+        for id in wake_ids {
+            self.wake_tab(id);
+        }
+        for cmd in ready {
+            let err_tx = cmd.reply.clone();
+            let reply = cmd.reply;
+            self.with_page(cmd.tab, |view| {
+                if let Err(e) = view.evaluate_script_with_callback(&cmd.script, move |json| {
+                    let _ = reply.send(Ok(json));
+                }) {
+                    let _ = err_tx.send(Err(super::driver::DriverError::Js(e.to_string())));
+                }
+            });
+        }
+        self.0.lock().unwrap().driver_pending = keep;
+    }
+
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
+        self.run_driver_commands();
+        #[cfg(debug_assertions)]
+        if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {
+            self.0.lock().unwrap().harness_started = true;
+            let (tx, window) = {
+                let state = self.0.lock().unwrap();
+                (state.driver_tx.clone(), state.window.clone())
+            };
+            if let Some(window) = window {
+                let driver = super::driver::JsPageDriver::new(tx, window);
+                std::thread::spawn(move || super::driver::harness::run_harness(driver));
+            }
+        }
         self.dispatch_due();
         self.sweep_sleep_eligible();
         let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
