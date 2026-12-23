@@ -1267,7 +1267,23 @@ impl Shared {
             let mut is_page = false;
             self.with_page(tab, |view| {
                 let wv = view.webview();
-                is_page = objc2::rc::Retained::as_ptr(&wv) as *const c_void == first_ptr;
+                let page_ptr = objc2::rc::Retained::as_ptr(&wv) as *const c_void;
+                if first_ptr == page_ptr {
+                    is_page = true;
+                    return;
+                }
+                // WKWebView may report an internal focus view: accept
+                // the first responder when its superview chain reaches
+                // the page webview.
+                let mut cur = first.downcast::<objc2_app_kit::NSView>().ok();
+                while let Some(v) = cur {
+                    if objc2::rc::Retained::as_ptr(&v) as *const c_void == page_ptr {
+                        is_page = true;
+                        break;
+                    }
+                    // SAFETY: superview() only reads the view hierarchy.
+                    cur = unsafe { v.superview() };
+                }
             });
             is_page
         }
