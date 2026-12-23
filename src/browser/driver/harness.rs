@@ -182,6 +182,16 @@ pub fn run_harness(driver: JsPageDriver) {
                     Err(e) => error_line(&e),
                 }
             }
+            // Page-world evaluation (debug repros only): `eval` above
+            // runs in the isolated driver world and cannot observe
+            // page globals; this one can.
+            ("eval_page", Some(tab)) => {
+                let script = req.get("script").and_then(|v| v.as_str()).unwrap_or("");
+                match driver.evaluate_page(tab, script) {
+                    Ok(body) => json!({"ok": true, "value": body}).to_string(),
+                    Err(e) => error_line(&e),
+                }
+            }
             _ => json!({"ok":false,"error":{"code":"js_error","message":"unknown verb or missing tab"}}).to_string(),
         };
         if writeln!(stdout, "{out}").is_err() || stdout.flush().is_err() {

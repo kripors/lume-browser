@@ -147,10 +147,11 @@ fn install_driver_world(view: &WebView) {
 /// `decode_envelope("")` is `Js("empty result")`). Serialization
 /// failure is a typed error, never a panic.
 #[cfg(target_os = "macos")]
-fn eval_in_driver_world(
+fn eval_in_world(
     wv: &objc2_web_kit::WKWebView,
     script: &str,
     reply: std::sync::mpsc::Sender<Result<String, super::driver::DriverError>>,
+    isolated: bool,
 ) {
     use block2::RcBlock;
     use objc2::AnyThread as _;
@@ -201,12 +202,17 @@ fn eval_in_driver_world(
         }
     });
     unsafe {
-        wv.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
-            &NSString::from_str(script),
-            None,
-            &world,
-            Some(&handler),
-        );
+        if isolated {
+            wv.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                &NSString::from_str(script),
+                None,
+                &world,
+                Some(&handler),
+            );
+        } else {
+            // Debug harness `eval_page`: page's own JS world.
+            wv.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&handler));
+        }
     }
 }
 
@@ -1643,7 +1649,7 @@ impl Shared {
                         {
                             let (tx, _rx) = std::sync::mpsc::channel();
                             self.with_cloned_wkwebview(cmd.tab, |wv| {
-                                eval_in_driver_world(wv, &script, tx.clone());
+                                eval_in_world(wv, &script, tx.clone(), true);
                             });
                         }
                         #[cfg(not(target_os = "macos"))]
@@ -1687,7 +1693,7 @@ impl Shared {
             // call, so synchronous WebKit re-entry cannot deadlock).
             #[cfg(target_os = "macos")]
             if !self.with_cloned_wkwebview(cmd.tab, |wv| {
-                eval_in_driver_world(wv, &cmd.script, reply);
+                eval_in_world(wv, &cmd.script, reply, !cmd.page_world);
             }) {
                 let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
             }

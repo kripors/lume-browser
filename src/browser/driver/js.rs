@@ -35,8 +35,11 @@ pub const CONTENT_WORLD_NAME: &str = "lume-page-driver";
 /// Minimal page-world recorder (macOS): the isolated world cannot
 /// observe the page world's `attachShadow` calls, so closed-root hosts
 /// are flagged in the shared DOM with one attribute. This is an
-/// untrusted hint: it can only add bounded `unseen` entries.
-pub const RECORDER_JS: &str = r#"(()=>{try{const o=Element.prototype.attachShadow;if(o&&!o.__lume_rec){const w=function(init){const r=o.call(this,init);try{if(init&&init.mode==='closed')this.setAttribute('data-lume-closed-shadow','');}catch(e){}return r;};w.__lume_rec=true;Element.prototype.attachShadow=w;}}catch(e){}})()"#;
+/// untrusted hint: it can only add bounded `unseen` entries. Open-root
+/// hosts get `data-lume-shadow-host` so the isolated prelude can
+/// attach its secret-field observer to the new root in time (a reveal
+/// toggle inside a not-yet-observed shadow root would otherwise leak).
+pub const RECORDER_JS: &str = r#"(()=>{try{const o=Element.prototype.attachShadow;if(o&&!o.__lume_rec){const w=function(init){const r=o.call(this,init);try{if(init&&init.mode==='closed'){this.setAttribute('data-lume-closed-shadow','');}else{this.setAttribute('data-lume-shadow-host','');}}catch(e){}return r;};w.__lume_rec=true;Element.prototype.attachShadow=w;}}catch(e){}})()"#;
 
 /// Per-call deadline for the main-thread reply (T-02-03).
 pub const DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -122,6 +125,10 @@ pub struct DriverCommand {
     /// When set, window.rs performs this navigation instead of evaluating
     /// `script` (which is then empty).
     pub nav: Option<NavAction>,
+    /// Debug harness only: evaluate in the PAGE world instead of the
+    /// isolated driver world (page-side repro scripts). Always false
+    /// for driver verbs; in release no sender sets it.
+    pub page_world: bool,
     pub reply: mpsc::Sender<Result<String, DriverError>>,
     /// Caller deadline (enqueue time + DRIVER_TIMEOUT). A command drained
     /// after this instant must never be evaluated: the caller has already
@@ -446,6 +453,26 @@ impl JsPageDriver {
         script: String,
         timeout: Duration,
     ) -> Result<String, DriverError> {
+        self.dispatch_inner(tab, script, timeout, false)
+    }
+
+    #[cfg(debug_assertions)]
+    fn dispatch_page_inner(
+        &self,
+        tab: TabId,
+        script: String,
+        timeout: Duration,
+    ) -> Result<String, DriverError> {
+        self.dispatch_inner(tab, script, timeout, true)
+    }
+
+    fn dispatch_inner(
+        &self,
+        tab: TabId,
+        script: String,
+        timeout: Duration,
+        page_world: bool,
+    ) -> Result<String, DriverError> {
         let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
         let deadline = Instant::now() + timeout;
@@ -456,6 +483,7 @@ impl JsPageDriver {
                 trusted: None,
                 tab_cmd: None,
                 nav: None,
+                page_world,
                 reply,
                 deadline,
             })
@@ -580,6 +608,7 @@ impl JsPageDriver {
                 trusted: None,
                 tab_cmd: None,
                 nav: Some(action),
+                page_world: false,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })
@@ -603,6 +632,7 @@ impl JsPageDriver {
                 trusted: Some(post),
                 tab_cmd: None,
                 nav: None,
+                page_world: false,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })
@@ -646,6 +676,7 @@ impl JsPageDriver {
                 trusted: None,
                 tab_cmd: Some(cmd),
                 nav: None,
+                page_world: false,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })
@@ -766,6 +797,15 @@ impl JsPageDriver {
     #[cfg(debug_assertions)]
     pub fn evaluate(&self, tab: TabId, script: &str) -> Result<String, DriverError> {
         self.dispatch(tab, script.to_string())
+    }
+
+    /// Page-world variant of `evaluate` (harness `eval_page` verb):
+    /// runs the script in the page's own JS world, for page-side
+    /// repros (the isolated-world `evaluate` cannot observe page
+    /// globals and must not be mistaken for page execution).
+    #[cfg(debug_assertions)]
+    pub fn evaluate_page(&self, tab: TabId, script: &str) -> Result<String, DriverError> {
+        self.dispatch_page_inner(tab, script.to_string(), DRIVER_TIMEOUT)
     }
 
     fn bump_generation(&self, tab: TabId, snap: &Snapshot) {
