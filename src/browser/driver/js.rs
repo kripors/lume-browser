@@ -478,8 +478,7 @@ impl JsPageDriver {
             {
                 next_pos_poll = Instant::now() + Duration::from_millis(150);
                 if let Some(now_pos) = self.doc_position(tab, Duration::from_millis(300))
-                    && let Some(href) =
-                        same_doc_href(before_pos, &now_pos, requested)
+                    && let Some(href) = same_doc_href(before_pos, &now_pos, requested)
                 {
                     // Re-check shared state: a cross-document load that
                     // finished meanwhile wins (and invalidates refs).
@@ -497,7 +496,11 @@ impl JsPageDriver {
                     if snap2.finished && snap2.finished_seq != before_finished_seq {
                         self.invalidate_refs(tab);
                         return NavOutcome {
-                            url: if snap2.url.is_empty() { href } else { snap2.url },
+                            url: if snap2.url.is_empty() {
+                                href
+                            } else {
+                                snap2.url
+                            },
                             completed: true,
                         };
                     }
@@ -607,25 +610,36 @@ mod tests {
         );
         // Fragment move for navigate: observed href returned.
         assert_eq!(
-            same_doc_href(before, "http://a.test/spa#x\nnull", Some("http://a.test/spa#x"))
-                .as_deref(),
+            same_doc_href(
+                before,
+                "http://a.test/spa#x\nnull",
+                Some("http://a.test/spa#x")
+            )
+            .as_deref(),
             Some("http://a.test/spa#x")
         );
         // Fragment move to a different document does not count for navigate.
         assert_eq!(
-            same_doc_href(before, "http://a.test/other#x\nnull", Some("http://a.test/spa#x")),
+            same_doc_href(
+                before,
+                "http://a.test/other#x\nnull",
+                Some("http://a.test/spa#x")
+            ),
             None
         );
         // History move (pushState back): any observed change counts.
         assert_eq!(
-            same_doc_href("http://a.test/spa\n{\"k\":1}", "http://a.test/\nnull", None)
-                .as_deref(),
+            same_doc_href("http://a.test/spa\n{\"k\":1}", "http://a.test/\nnull", None).as_deref(),
             Some("http://a.test/")
         );
         // State-only history move counts for history, not for navigate.
         assert!(same_doc_href(before, "http://a.test/spa\n{\"k\":2}", None).is_some());
         assert_eq!(
-            same_doc_href(before, "http://a.test/spa\n{\"k\":2}", Some("http://a.test/spa")),
+            same_doc_href(
+                before,
+                "http://a.test/spa\n{\"k\":2}",
+                Some("http://a.test/spa")
+            ),
             None
         );
     }
@@ -751,13 +765,7 @@ impl PageDriver for JsPageDriver {
             NavAction::Load(url.to_string())
         };
         self.dispatch_nav(tab, action)?;
-        Ok(self.wait_nav(
-            tab,
-            before.finished_seq,
-            url,
-            before_pos,
-            Some(url),
-        ))
+        Ok(self.wait_nav(tab, before.finished_seq, url, before_pos, Some(url)))
     }
 
     fn back(&self, tab: TabId) -> Result<NavOutcome, DriverError> {
@@ -777,13 +785,7 @@ impl PageDriver for JsPageDriver {
         let requested = before.url.clone();
         let before_pos = self.doc_position(tab, Duration::from_secs(3));
         self.dispatch_nav(tab, NavAction::Back)?;
-        Ok(self.wait_nav(
-            tab,
-            before.finished_seq,
-            &requested,
-            before_pos,
-            None,
-        ))
+        Ok(self.wait_nav(tab, before.finished_seq, &requested, before_pos, None))
     }
 
     fn forward(&self, tab: TabId) -> Result<NavOutcome, DriverError> {
@@ -802,13 +804,7 @@ impl PageDriver for JsPageDriver {
         let requested = before.url.clone();
         let before_pos = self.doc_position(tab, Duration::from_secs(3));
         self.dispatch_nav(tab, NavAction::Forward)?;
-        Ok(self.wait_nav(
-            tab,
-            before.finished_seq,
-            &requested,
-            before_pos,
-            None,
-        ))
+        Ok(self.wait_nav(tab, before.finished_seq, &requested, before_pos, None))
     }
 
     fn wait(&self, tab: TabId, cond: WaitCondition, timeout: Duration) -> Result<(), DriverError> {
