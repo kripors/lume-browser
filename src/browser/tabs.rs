@@ -56,12 +56,9 @@ impl TabModel {
         Self::default()
     }
 
+    #[allow(dead_code)] // session-restore seam (Plan 03)
     pub fn len(&self) -> usize {
         self.tabs.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.tabs.is_empty()
     }
 
     pub fn tabs(&self) -> &[TabState] {
@@ -78,11 +75,6 @@ impl TabModel {
 
     pub fn active_tab(&self) -> Option<&TabState> {
         self.active.and_then(|id| self.get(id))
-    }
-
-    pub fn active_tab_mut(&mut self) -> Option<&mut TabState> {
-        let id = self.active?;
-        self.get_mut(id)
     }
 
     pub fn get(&self, id: TabId) -> Option<&TabState> {
