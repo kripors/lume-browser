@@ -1208,10 +1208,14 @@ impl Shared {
         }
         // Progress only while loading: estimatedProgress keeps changing after didFinish and would re-arm stop.
         #[cfg(target_os = "macos")]
-        if let Some(id) = self
-            .active_id()
-            .filter(|id| self.0.lock().unwrap().model.get(*id).is_some_and(|t| t.loading))
-        {
+        if let Some(id) = self.active_id().filter(|id| {
+            self.0
+                .lock()
+                .unwrap()
+                .model
+                .get(*id)
+                .is_some_and(|t| t.loading)
+        }) {
             use wry::WebViewExtMacOS;
             let last = self
                 .0
