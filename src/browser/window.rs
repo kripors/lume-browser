@@ -29,7 +29,7 @@ use wry::WebViewBuilderExtUnix;
 
 use super::address::{display_url, is_secure, resolve_input};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
-use super::driver::js::{DriverCommand, PRELUDE_JS};
+use super::driver::js::{CONTENT_WORLD_NAME, DriverCommand, PRELUDE_JS, RECORDER_JS};
 use super::session::{
     Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from,
     mark_dirty as session_mark_dirty, spawn_session_writer,
@@ -111,6 +111,102 @@ fn page_builder(kind: WindowKind) -> WebViewBuilder<'static> {
     match store_kind_for(kind) {
         StoreKind::NonPersistent => builder.with_incognito(true),
         StoreKind::DefaultPersistent => builder,
+    }
+}
+
+/// macOS: install the driver prelude as a document-start WKUserScript
+/// in the dedicated named content world. Page scripts (page world)
+/// cannot read or overwrite anything installed here.
+#[cfg(target_os = "macos")]
+fn install_driver_world(view: &WebView) {
+    use objc2::MainThreadOnly as _;
+    use objc2_foundation::NSString;
+    use objc2_web_kit::{WKContentWorld, WKUserScript, WKUserScriptInjectionTime};
+    use wry::WebViewExtMacOS;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let world =
+        unsafe { WKContentWorld::worldWithName(&NSString::from_str(CONTENT_WORLD_NAME), mtm) };
+    let userscript = WKUserScript::alloc(mtm);
+    let script = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            userscript,
+            &NSString::from_str(PRELUDE_JS),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+            &world,
+        )
+    };
+    unsafe { view.manager().addUserScript(&script) };
+}
+
+/// macOS: evaluate in the isolated driver content world (main frame)
+/// and deliver the wry-shaped body: JSON text of the result, or the
+/// empty body for null/undefined/throwing scripts (Q1 semantics:
+/// `decode_envelope("")` is `Js("empty result")`). Serialization
+/// failure is a typed error, never a panic.
+#[cfg(target_os = "macos")]
+fn eval_in_driver_world(
+    wv: &objc2_web_kit::WKWebView,
+    script: &str,
+    reply: std::sync::mpsc::Sender<Result<String, super::driver::DriverError>>,
+) {
+    use block2::RcBlock;
+    use objc2::AnyThread as _;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{
+        NSError, NSJSONSerialization, NSJSONWritingOptions, NSString, NSUTF8StringEncoding,
+    };
+    use objc2_web_kit::WKContentWorld;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        let _ = reply.send(Err(super::driver::DriverError::Js(
+            "isolated eval: off main thread".into(),
+        )));
+        return;
+    };
+    let world =
+        unsafe { WKContentWorld::worldWithName(&NSString::from_str(CONTENT_WORLD_NAME), mtm) };
+    let handler = RcBlock::new(move |val: *mut AnyObject, _err: *mut NSError| {
+        if val.is_null() {
+            let _ = reply.send(Ok(String::new()));
+            return;
+        }
+        let result = unsafe {
+            NSJSONSerialization::dataWithJSONObject_options_error(
+                &*val,
+                NSJSONWritingOptions::FragmentsAllowed,
+            )
+        };
+        match result {
+            Ok(data) => {
+                let converted =
+                    NSString::initWithData_encoding(NSString::alloc(), &data, NSUTF8StringEncoding);
+                match converted {
+                    Some(s) => {
+                        let _ = reply.send(Ok(s.to_string()));
+                    }
+                    None => {
+                        let _ = reply.send(Err(super::driver::DriverError::Js(
+                            "isolated eval: result not utf8".into(),
+                        )));
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = reply.send(Err(super::driver::DriverError::Js(
+                    "isolated eval: result serialization failed".into(),
+                )));
+            }
+        }
+    });
+    unsafe {
+        wv.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(script),
+            None,
+            &world,
+            Some(&handler),
+        );
     }
 }
 
@@ -442,9 +538,17 @@ impl Shared {
             }
             None => builder,
         };
+        // macOS: page world gets ONLY the minimal closed-shadow
+        // recorder; the driver prelude runs in the isolated content
+        // world installed below. Elsewhere the frozen prelude is the
+        // init script (page world; closure state still applies).
+        #[cfg(target_os = "macos")]
+        let init_js = RECORDER_JS;
+        #[cfg(not(target_os = "macos"))]
+        let init_js = PRELUDE_JS;
         let view = build_child(
             builder
-                .with_initialization_script(PRELUDE_JS)
+                .with_initialization_script(init_js)
                 .with_html(NEW_TAB_HTML)
                 .with_background_color((255, 255, 255, 255))
                 .with_navigation_handler(|url| {
@@ -465,6 +569,12 @@ impl Shared {
             window,
             page_bounds(size),
         )?;
+        // macOS: install the driver prelude in the dedicated named
+        // content world for every future document in this webview.
+        // The on-demand verb ensure (js.rs) also covers documents that
+        // loaded before this ran.
+        #[cfg(target_os = "macos")]
+        install_driver_world(&view);
         Ok(view)
     }
 
@@ -546,6 +656,31 @@ impl Shared {
             && let Some(view) = &page.view
         {
             f(view);
+        }
+    }
+
+    /// macOS: clone the Retained WKWebView out of State, RELEASE the
+    /// lock, then run `f`. WebKit delivery (trusted NSEvents,
+    /// isolated-world evaluate) can synchronously re-enter wry
+    /// handlers that lock State (alert, ipc, navigation): holding the
+    /// lock across the call deadlocks. Returns whether a view existed.
+    #[cfg(target_os = "macos")]
+    fn with_cloned_wkwebview(&self, id: TabId, f: impl FnOnce(&objc2_web_kit::WKWebView)) -> bool {
+        use wry::WebViewExtMacOS;
+        let wv = {
+            let state = self.0.lock().unwrap();
+            state
+                .pages
+                .get(&id)
+                .and_then(|p| p.view.as_ref())
+                .map(|v| v.webview())
+        };
+        match wv {
+            Some(wv) => {
+                f(&wv);
+                true
+            }
+            None => false,
         }
     }
 
@@ -1287,7 +1422,6 @@ impl Shared {
         use objc2_app_kit::NSResponder;
         use objc2_foundation::NSPoint;
         use tao::platform::macos::WindowExtMacOS;
-        use wry::WebViewExtMacOS;
 
         use super::driver::DriverError;
         use super::driver::js::TrustedPost;
@@ -1307,44 +1441,50 @@ impl Shared {
         }
         let window_number = ns_window.windowNumber();
         let zoom = zoom_factor(zoom_percent);
-        let mut ran = false;
         let mut result = Err(DriverError::TabNotFound);
-        self.with_page(tab, |view| {
-            ran = true;
-            let wv = view.webview();
+        // Clone the Retained webview and RELEASE the State lock before
+        // delivering: WebKit handling of the events can synchronously
+        // re-enter wry handlers (alert, ipc, navigation) that lock
+        // State — holding it here would deadlock.
+        let ran = self.with_cloned_wkwebview(tab, |wv| {
             result = match post {
                 TrustedPost::Click { client_x, client_y } => {
                     let (x, y) = super::driver::trusted::webview_point(*client_x, *client_y, zoom);
                     let location = wv.convertPoint_toView(NSPoint::new(x, y), None);
-                    super::driver::trusted::deliver_click(&wv, window_number, location)
+                    super::driver::trusted::deliver_click(wv, window_number, location)
                 }
-                TrustedPost::Type {
-                    text,
-                    allow_newline,
-                } => {
-                    let filtered: String = if *allow_newline {
-                        text.chars().filter(|c| *c != '\r').collect()
-                    } else {
-                        text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
-                    };
+                TrustedPost::Type { .. } | TrustedPost::Backspace => {
                     // Make the page webview first responder WITHOUT
                     // activating the app or raising the window, deliver
                     // keys directly to it, then restore the previous
                     // first responder (e.g. the address bar) so focus
                     // is not stolen when it was elsewhere.
                     let prev = ns_window.firstResponder();
-                    let responder: &NSResponder = &wv;
+                    let responder: &NSResponder = wv;
                     let _ = ns_window.makeFirstResponder(Some(responder));
                     let location = wv.convertPoint_toView(NSPoint::new(0.0, 0.0), None);
-                    let delivered = super::driver::trusted::deliver_type(
-                        &wv,
-                        window_number,
-                        location,
-                        &filtered,
-                    );
+                    let delivered = match post {
+                        TrustedPost::Type {
+                            text,
+                            allow_newline,
+                        } => {
+                            let filtered: String = if *allow_newline {
+                                text.chars().filter(|c| *c != '\r').collect()
+                            } else {
+                                text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+                            };
+                            super::driver::trusted::deliver_type(
+                                wv,
+                                window_number,
+                                location,
+                                &filtered,
+                            )
+                        }
+                        _ => super::driver::trusted::deliver_backspace(wv, window_number, location),
+                    };
                     if let Some(prev) = &prev {
                         let prev_ptr = objc2::rc::Retained::as_ptr(prev) as *const c_void;
-                        let page_ptr = objc2::rc::Retained::as_ptr(&wv) as *const c_void;
+                        let page_ptr = wv as *const objc2_web_kit::WKWebView as *const c_void;
                         if prev_ptr != page_ptr {
                             let _ = ns_window.makeFirstResponder(Some(prev));
                         }
@@ -1353,6 +1493,8 @@ impl Shared {
                 }
             };
         });
+        // `wv` here is the cloned Retained; dropping it after delivery
+        // is safe (the State-held webview is untouched).
         if !ran {
             return Err(DriverError::TabNotVisible);
         }
@@ -1484,6 +1626,14 @@ impl Shared {
                             .note_nav_started(cmd.tab, url);
                         let script =
                             format!("location.href = {}", serde_json::to_string(url).unwrap());
+                        #[cfg(target_os = "macos")]
+                        {
+                            let (tx, _rx) = std::sync::mpsc::channel();
+                            self.with_cloned_wkwebview(cmd.tab, |wv| {
+                                eval_in_driver_world(wv, &script, tx.clone());
+                            });
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         self.with_page(cmd.tab, |v| {
                             let _ = v.evaluate_script(&script);
                         });
@@ -1519,6 +1669,16 @@ impl Shared {
             }
             let err_tx = cmd.reply.clone();
             let reply = cmd.reply;
+            // macOS: evaluate in the isolated driver world on the
+            // cloned Retained webview (State lock released during the
+            // call, so synchronous WebKit re-entry cannot deadlock).
+            #[cfg(target_os = "macos")]
+            if !self.with_cloned_wkwebview(cmd.tab, |wv| {
+                eval_in_driver_world(wv, &cmd.script, reply);
+            }) {
+                let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
+            }
+            #[cfg(not(target_os = "macos"))]
             self.with_page(cmd.tab, |view| {
                 if let Err(e) = view.evaluate_script_with_callback(&cmd.script, move |json| {
                     let _ = reply.send(Ok(json));

@@ -21,8 +21,22 @@ use super::{
     strip_fragment,
 };
 
-/// Document-start prelude (init script + attachShadow recorder).
+/// Document-start prelude. On macOS this runs ONLY in the dedicated
+/// named WKContentWorld (`lume-page-driver`, installed in window.rs);
+/// elsewhere it is the wry page-world init script, frozen and
+/// closure-state (see prelude.js header).
 pub const PRELUDE_JS: &str = include_str!("prelude.js");
+
+/// Name of the isolated content world the driver prelude runs in on
+/// macOS. Page scripts live in the page world and cannot read or
+/// overwrite anything in this world.
+pub const CONTENT_WORLD_NAME: &str = "lume-page-driver";
+
+/// Minimal page-world recorder (macOS): the isolated world cannot
+/// observe the page world's `attachShadow` calls, so closed-root hosts
+/// are flagged in the shared DOM with one attribute. This is an
+/// untrusted hint: it can only add bounded `unseen` entries.
+pub const RECORDER_JS: &str = r#"(()=>{try{const o=Element.prototype.attachShadow;if(o&&!o.__lume_rec){const w=function(init){const r=o.call(this,init);try{if(init&&init.mode==='closed')this.setAttribute('data-lume-closed-shadow','');}catch(e){}return r;};w.__lume_rec=true;Element.prototype.attachShadow=w;}}catch(e){}})()"#;
 
 /// Per-call deadline for the main-thread reply (T-02-03).
 pub const DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,12 +60,44 @@ pub enum NavAction {
 /// before delivering NSEvents to the page webview.
 #[derive(Clone)]
 pub enum TrustedPost {
-    Click { client_x: f64, client_y: f64 },
-    Type { text: String, allow_newline: bool },
+    Click {
+        client_x: f64,
+        client_y: f64,
+    },
+    Type {
+        text: String,
+        allow_newline: bool,
+    },
+    /// Backspace key event: clears the selection made by focusTrusted
+    /// when the requested trusted fill value is empty (typing "" would
+    /// be a no-op and read back the old text).
+    Backspace,
+}
+
+/// Pure trusted-fill post decision: empty effective text posts a
+/// Backspace (after select-all), anything else posts typed text.
+pub fn trusted_fill_post(effective: &str, allow_newline: bool) -> TrustedPost {
+    if effective.is_empty() {
+        TrustedPost::Backspace
+    } else {
+        TrustedPost::Type {
+            text: effective.to_string(),
+            allow_newline,
+        }
+    }
+}
+
+/// Pure trusted-click select refusal: refuse when the hit element is a
+/// `<select>` OR is inside one (native popup tracking risk).
+pub fn trusted_click_select_refused(tag: &str, in_select: bool) -> bool {
+    tag == "select" || in_select
 }
 
 /// Debug-harness tab operations (02-04): executed on the main
-/// thread by window.rs so D-08 can be tested live.
+/// thread by window.rs so D-08 can be tested live. Gated to debug
+/// builds: release has no tab-command path at all (empty enum, the
+/// command field is always `None` there).
+#[cfg(debug_assertions)]
 #[derive(Clone)]
 pub enum TabCmd {
     Open,

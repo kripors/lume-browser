@@ -115,6 +115,36 @@ mod macos {
         Ok(())
     }
 
+    /// Deliver one Backspace (keyCode 51, U+007F) keyDown/keyUp pair:
+    /// deletes the current selection in the focused field.
+    pub fn deliver_backspace(
+        webview: &WKWebView,
+        window_number: isize,
+        location_in_window: NSPoint,
+    ) -> Result<(), DriverError> {
+        let s = NSString::from_str("\u{7f}");
+        for ty in [NSEventType::KeyDown, NSEventType::KeyUp] {
+            let ev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                ty,
+                location_in_window,
+                NSEventModifierFlags::empty(),
+                monotonic_now(),
+                window_number,
+                None::<&NSGraphicsContext>,
+                &s,
+                &s,
+                false,
+                51,
+            )
+            .ok_or_else(|| DriverError::Js("trusted: backspace event creation failed".into()))?;
+            match ty {
+                NSEventType::KeyDown => webview.keyDown(&ev),
+                _ => webview.keyUp(&ev),
+            }
+        }
+        Ok(())
+    }
+
     fn is_combining(c: char) -> bool {
         let cp = c as u32;
         // Common combining-mark blocks (Mn/Me/Mc ranges most text uses;
@@ -143,7 +173,7 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{deliver_click, deliver_type};
+pub use macos::{deliver_backspace, deliver_click, deliver_type};
 
 #[cfg(test)]
 mod tests {

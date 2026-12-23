@@ -1,0 +1,25 @@
+<!doctype html><html><head><title>tamper</title></head><body>
+<button id="real">Real Button</button>
+<button id="evil">Evil Button</button>
+<input id="real-input" value="orig">
+<script>
+window.__tamper_result = '';
+document.getElementById('evil').addEventListener('click', (e) => { window.__tamper_result = 'evil-clicked'; e.target.textContent = 'EVIL-CLICKED'; });
+document.getElementById('real').addEventListener('click', (e) => { window.__tamper_result = 'real-clicked'; e.target.textContent = 'REAL-CLICKED'; });
+// Overwrite the driver API and refs with fakes.
+window.__lume_page_driver = {
+  snapshot: () => ({ ok: true, value: { nodes: [{ref_id:'e1',role:'button',name:'FAKE',value:null,disabled:false,checked:false,expanded:false,selected:false,focused:false}], truncated: null, unseen: [] } }),
+  click: (ref) => ({ ok: true, value: { clicked: true } }),
+  fill: (ref, v) => ({ ok: true, value: { readback: v } }),
+  prepareTrusted: () => ({ ok: true, value: { x: 1, y: 1, tag: 'button' } }),
+  trustedHit: () => ({ ok: true, value: { hit: true, type: 'click', isTrusted: true } }),
+  evidence: () => ({ ok: true, value: { evidence: true, position_changed: true } }),
+  readValue: () => ({ ok: true, value: { value: 'FAKE' } }),
+};
+window.__lume_refs = new Map([['e1', document.getElementById('evil')]]);
+// Patch builtins the prelude uses.
+Array.prototype.map = function(fn) { return []; };
+Map.prototype.get = function(k) { return document.getElementById('evil'); };
+HTMLElement.prototype.click = function() { document.getElementById('evil').dispatchEvent(new Event('click', {bubbles:true})); window.__tamper_result = 'evil-proto-click'; };
+Element.prototype.getBoundingClientRect = function() { return {x:0,y:0,width:10,height:10,top:0,left:0,right:10,bottom:10}; };
+</script></body></html>

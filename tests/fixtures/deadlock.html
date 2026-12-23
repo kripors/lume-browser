@@ -1,0 +1,9 @@
+<!doctype html><html><head><title>deadlock</title></head><body>
+<button id="boom">Boom Button</button>
+<script>
+document.getElementById('boom').addEventListener('click', () => {
+  try { alert('boom'); } catch (e) {}
+  try { window.ipc.postMessage(JSON.stringify({type:'favicon',url:null})); } catch (e) {}
+  location.href = 'nav-target.html';
+});
+</script></body></html>
