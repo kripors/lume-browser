@@ -152,6 +152,25 @@ fn shortcut_key(code: KeyCode, shift: bool) -> Option<char> {
     })
 }
 
+/// Dock icon for unbundled runs (`cargo run`); a packaged `.app` gets it from its `.icns`.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::AnyThread;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let data = objc2_foundation::NSData::with_bytes(include_bytes!("../assets/icon.png"));
+    if let Some(img) = objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data)
+    {
+        unsafe {
+            objc2_app_kit::NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&img))
+        };
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_dock_icon() {}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
 
