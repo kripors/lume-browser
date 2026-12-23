@@ -191,6 +191,12 @@ function renderTabs() {
   if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
+// Window resizes don't re-render the strip; keep the active tab in view (UAT item 1).
+window.addEventListener("resize", () => {
+  const el = tabsEl.querySelector(".tab.active");
+  if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+});
+
 function r_left(el) { return el.getBoundingClientRect().left; }
 
 function renderNav() {

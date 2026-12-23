@@ -81,11 +81,10 @@ pub use super::session::WindowKind;
 /// webview (wkwebview/mod.rs match on `attributes.incognito`), and
 /// `with_data_store_identifier` is ignored when incognito is on. So private
 /// page webviews are built with `with_incognito(true)` (structural guarantee:
-/// never the default persistent store), and this shared store is additionally
-/// applied via the WebViewExtMacOS configuration seam before any real
-/// navigation, so tabs in one private window share one store when WebKit
-/// honours the post-init configuration mutation (UAT verifies cross-tab
-/// cookie sharing; isolation/discard hold either way via incognito).
+/// never the default persistent store). On macOS this shared store is handed
+/// to every page webview of the window through a fresh WKWebViewConfiguration
+/// (`with_webview_configuration`) at creation; WebKit ignores a store swapped
+/// in after init (UAT 2026-12-22).
 #[cfg(target_os = "macos")]
 type PrivateStore = objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>;
 
@@ -401,8 +400,23 @@ impl Shared {
         let title = self.clone();
         let ipc = self.clone();
         let kind = self.0.lock().unwrap().kind;
+        let builder = page_builder(kind);
+        // D-15: all tabs of one private window share its non-persistent store. WebKit
+        // only honours the store at creation time, so it rides in a fresh configuration.
+        #[cfg(target_os = "macos")]
+        let builder = match self.0.lock().unwrap().private_store.clone() {
+            Some(store) => {
+                use wry::WebViewBuilderExtMacos;
+                let mtm = objc2::MainThreadMarker::new()
+                    .ok_or_else(|| anyhow::anyhow!("page webview created off the main thread"))?;
+                let config = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
+                unsafe { config.setWebsiteDataStore(&store) };
+                builder.with_webview_configuration(config)
+            }
+            None => builder,
+        };
         let view = build_child(
-            page_builder(kind)
+            builder
                 .with_html(NEW_TAB_HTML)
                 .with_background_color((255, 255, 255, 255))
                 .with_navigation_handler(|url| {
@@ -423,21 +437,6 @@ impl Shared {
             window,
             page_bounds(size),
         )?;
-        // Shared-per-private-window store (D-15 spike fallback seam): apply
-        // the one non-persistent store to this webview's configuration.
-        // The builder already used incognito, so this can never widen access
-        // to the persistent store — it only ever narrows sharing to the
-        // window's own ephemeral store.
-        #[cfg(target_os = "macos")]
-        if kind == WindowKind::Private
-            && let Some(store) = self.0.lock().unwrap().private_store.clone()
-        {
-            use wry::WebViewExtMacOS;
-            let wk = view.webview();
-            unsafe {
-                wk.configuration().setWebsiteDataStore(&store);
-            }
-        }
         Ok(view)
     }
 
@@ -874,7 +873,25 @@ impl Shared {
             Err(e) => self.log_create_error("failed to recreate sleeping tab webview", e),
         }
         if !url.is_empty() {
+            // Waking reloads the same page: keep its known title/favicon instead of
+            // navigate_to's host placeholder, which stuck if the tab slept again first.
+            let saved = self
+                .0
+                .lock()
+                .unwrap()
+                .model
+                .get(id)
+                .map(|t| (t.title.clone(), t.favicon.clone()));
             self.navigate_to(id, url);
+            if let Some((title, favicon)) = saved
+                && let Some(tab) = self.0.lock().unwrap().model.get_mut(id)
+            {
+                tab.title = title;
+                tab.favicon = favicon;
+            }
+            if self.active_id() == Some(id) {
+                self.emit_active();
+            }
         }
         self.sync_visibility();
         self.emit_tabs();
