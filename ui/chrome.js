@@ -368,3 +368,4 @@ document.addEventListener("keydown", (e) => {
 });
 
 renderAddress(); renderProgress();
+send({ type: "ready" });

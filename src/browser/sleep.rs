@@ -57,10 +57,16 @@ pub fn is_sleep_eligible(
     }
 }
 
-/// Injected probe (try/catch-enveloped): reports playing media, dirty form
-/// fields and scroll Y back over page IPC as
+/// Document-start recorder of fields the user (or agent) edited. Comparing
+/// `value` with `defaultValue` instead misreads select/checkbox/range as
+/// always dirty, misses contenteditable, and React syncs the default.
+/// shortcut: main frame only, so iframe drafts are missed; record in subframes if that loses data.
+pub const EDITED_JS: &str = r#"(()=>{const edited=new Set();Object.defineProperty(window,'__lume_edited',{value:edited});addEventListener('input',e=>{const el=e.composedPath()[0];if(el instanceof Element)edited.add(el);},true);addEventListener('reset',e=>{for(const el of edited)if(el.form===e.target)edited.delete(el);},true);})()"#;
+
+/// Injected probe (try/catch-enveloped): reports playing media, edited
+/// fields that still hold content and scroll Y back over page IPC as
 /// `{type:"sleep_probe", ok:true, value:{...}} | {type:"sleep_probe", ok:false, error}`.
-pub const PROBE_JS: &str = r#"(()=>{try{const media=[...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.muted&&m.readyState>2);const dirty=[...document.querySelectorAll('input,textarea,select')].some(el=>{try{return el.value!==(el.defaultValue??'')||el.matches(':user-invalid');}catch(_){return false;}});window.ipc.postMessage(JSON.stringify({type:'sleep_probe',ok:true,value:{playing_media:media,dirty_form:dirty,scroll_y:window.scrollY||0}}));}catch(e){try{window.ipc.postMessage(JSON.stringify({type:'sleep_probe',ok:false,error:String(e)}));}catch(_){}}})()"#;
+pub const PROBE_JS: &str = r#"(()=>{try{const media=[...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.muted&&m.readyState>2);const edited=window.__lume_edited;for(const el of edited)if(!el.isConnected)edited.delete(el);const dirty=[...edited].some(el=>el.isContentEditable?!!el.textContent.trim():!!(el.value||el.defaultValue));window.ipc.postMessage(JSON.stringify({type:'sleep_probe',ok:true,value:{playing_media:media,dirty_form:dirty,scroll_y:window.scrollY||0}}));}catch(e){try{window.ipc.postMessage(JSON.stringify({type:'sleep_probe',ok:false,error:String(e)}));}catch(_){}}})()"#;
 
 /// Scroll capture on focus loss (D-14): same IPC envelope, value is scrollY.
 pub const SCROLL_JS: &str = r#"(()=>{try{window.ipc.postMessage(JSON.stringify({type:'scroll_y',ok:true,value:window.scrollY||0}));}catch(_){}} )()"#;

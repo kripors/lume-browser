@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChromeCommand {
+    /// chrome.js finished loading and can receive events.
+    Ready,
     Navigate {
         input: String,
     },
@@ -121,6 +123,10 @@ mod tests {
 
     #[test]
     fn known_variants_parse() {
+        assert_eq!(
+            parse_command(r#"{"type":"ready"}"#),
+            Some(ChromeCommand::Ready)
+        );
         assert_eq!(
             parse_command(r#"{"type":"navigate","input":"example.com"}"#),
             Some(ChromeCommand::Navigate {

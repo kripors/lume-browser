@@ -36,7 +36,7 @@ use super::session::{
 };
 use super::shortcuts::{ShortcutAction, cheat_sheet_rows};
 use super::sleep::{
-    PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible, sleep_threshold,
+    EDITED_JS, PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible, sleep_threshold,
 };
 use super::tabs::{TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
@@ -557,6 +557,7 @@ impl Shared {
         let view = build_child(
             builder
                 .with_initialization_script(init_js)
+                .with_initialization_script(EDITED_JS)
                 .with_html(NEW_TAB_HTML)
                 .with_background_color((255, 255, 255, 255))
                 .with_navigation_handler(|url| {
@@ -1295,6 +1296,11 @@ impl Shared {
 
     fn handle_command(&self, cmd: ChromeCommand) {
         match cmd {
+            // Events emitted before chrome.js ran were dropped: resend all state.
+            ChromeCommand::Ready => {
+                self.emit_tabs();
+                self.emit_active();
+            }
             ChromeCommand::Navigate { input } => self.navigate(&input),
             ChromeCommand::Reload | ChromeCommand::Retry => {
                 if let Some(id) = self.active_id() {
