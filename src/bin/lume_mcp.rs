@@ -466,6 +466,10 @@ fn spawn_reader(
                         .to_string(),
                 );
             }
+            // Host closed the connection (toggle-off, quit): exit so
+            // the MCP client sees the transport die, not a zombie
+            // stdin-blocked process.
+            std::process::exit(1);
         })
         .ok();
 }
