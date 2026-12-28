@@ -1795,14 +1795,8 @@ impl Shared {
                 let Some(page) = s.pages.get_mut(&id) else {
                     continue;
                 };
-                let hit = loading
-                    && page
-                        .load_started
-                        .is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT);
-                if hit && page.committed {
-                    page.load_started = Some(Instant::now());
-                }
-                let committed_now = page.committed;
+                let failed =
+                    loading && !page.committed && page.load_started.is_some() && load_ended(page);
                 // TOOL-04: keep driver history bounds fresh across
                 // same-document moves (no Finished event fires there).
                 let bounds = page.view.as_ref().map(|view| {
