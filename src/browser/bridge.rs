@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -459,6 +461,20 @@ pub struct BridgeServer {
     /// False on a second instance when a live host already owns the
     /// socket: never bind/unlink/write external.json (T-03-08).
     owns_socket: bool,
+    external_on: Arc<AtomicBool>,
+    external_token: Arc<Mutex<Option<String>>>,
+    /// Live External connections (session -> shutdown handle) so
+    /// toggle-off can close them immediately (D-09).
+    external_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
+    /// Discovery file path (sibling of the socket: runtime dir in prod).
+    external_path: PathBuf,
+}
+
+fn external_path_for(socket_path: &std::path::Path) -> PathBuf {
+    socket_path
+        .parent()
+        .map(|d| d.join("external.json"))
+        .unwrap_or_else(|| PathBuf::from("external.json"))
 }
 
 /// Register a launched-agent token (Phase 4 launching entry point).
@@ -492,6 +508,7 @@ impl BridgeServer {
         // second instance — do not bind, unlink, or touch its files.
         if socket_path.exists() && UnixStream::connect(&socket_path).is_ok() {
             return Ok(Self {
+                external_path: external_path_for(&socket_path),
                 socket_path,
                 tokens: Arc::new(Mutex::new(HashMap::new())),
                 windows,
@@ -501,9 +518,15 @@ impl BridgeServer {
                 limiter: Arc::new(CreateLimiter::default()),
                 live_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 owns_socket: false,
+                external_on: Arc::new(AtomicBool::new(false)),
+                external_token: Arc::new(Mutex::new(None)),
+                external_conns: Arc::new(Mutex::new(HashMap::new())),
             });
         }
         let _ = std::fs::remove_file(&socket_path);
+        // Access starts off every launch (D-09): a stale discovery
+        // file from a crashed owner must not survive into this launch.
+        let _ = std::fs::remove_file(external_path_for(&socket_path));
         let listener = UnixListener::bind(&socket_path)?;
         #[cfg(unix)]
         {
@@ -520,11 +543,16 @@ impl BridgeServer {
             limiter: Arc::new(CreateLimiter::default()),
             live_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
             owns_socket: true,
+            external_on: Arc::new(AtomicBool::new(false)),
+            external_token: Arc::new(Mutex::new(None)),
+            external_conns: Arc::new(Mutex::new(HashMap::new())),
+            external_path: external_path_for(&socket_path),
         };
         let tokens = server.tokens.clone();
         let windows = server.windows.clone();
         let limiter = server.limiter.clone();
         let live_sessions = server.live_sessions.clone();
+        let external_conns = server.external_conns.clone();
         let shutdown = server.shutdown.clone();
         let next_session = Arc::new(AtomicU64::new(1));
         let conns = Arc::new(AtomicUsize::new(0));
@@ -537,6 +565,7 @@ impl BridgeServer {
                     windows,
                     limiter,
                     live_sessions,
+                    external_conns,
                     next_session,
                     conns,
                     shutdown,
@@ -580,12 +609,88 @@ impl BridgeServer {
     }
 
     /// Plan 03's external-access toggle registers its token here.
-    #[allow(dead_code)] // Plan 03 seam (tested in bridge::tests)
+    #[allow(dead_code)] // release: debug harness is the only caller
     pub fn register_external_token(&self, token: impl Into<String>) {
         self.tokens
             .lock()
             .unwrap()
             .insert(token.into(), TokenKind::External);
+    }
+
+    #[allow(dead_code)] // test/UAT seam
+    pub fn external_access_on(&self) -> bool {
+        self.external_on.load(Ordering::Relaxed)
+    }
+
+    /// Discovery file path (owner-written only; `external.json`).
+    #[allow(dead_code)] // test/UAT seam
+    pub fn external_path(&self) -> &std::path::Path {
+        &self.external_path
+    }
+
+    /// D-09/D-10 toggle. Owner only: a non-owner is a no-op returning
+    /// false. Enable mints a fresh token and writes external.json
+    /// 0600 from creation. Disable revokes every External token,
+    /// bumps live External sessions' generations (queued actions
+    /// never execute), closes live External connections, and deletes
+    /// the file. Created agent tabs stay open (D-08).
+    pub fn set_external_access(&self, on: bool) -> bool {
+        if !self.owns_socket {
+            return false;
+        }
+        if on {
+            if self.external_on.load(Ordering::Relaxed) {
+                return true;
+            }
+            let token = uuid::Uuid::new_v4().to_string();
+            // 0600 from the start: create_new with mode, never a
+            // wider-permission window holding the token.
+            let _ = std::fs::remove_file(&self.external_path);
+            let body = json!({
+                "socket": self.socket_path.to_string_lossy(),
+                "token": token,
+            })
+            .to_string();
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&self.external_path)
+                .and_then(|mut f| f.write_all(body.as_bytes()));
+            match written {
+                Ok(()) => {
+                    self.tokens
+                        .lock()
+                        .unwrap()
+                        .insert(token.clone(), TokenKind::External);
+                    *self.external_token.lock().unwrap() = Some(token);
+                    self.external_on.store(true, Ordering::Relaxed);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!("external.json write failed: {e}");
+                    let _ = std::fs::remove_file(&self.external_path);
+                    false
+                }
+            }
+        } else {
+            self.external_on.store(false, Ordering::Relaxed);
+            *self.external_token.lock().unwrap() = None;
+            self.tokens
+                .lock()
+                .unwrap()
+                .retain(|_, k| *k != TokenKind::External);
+            // Revoke first (generation bump stops queued page
+            // actions), then close the connections.
+            let conns: Vec<(u64, UnixStream)> =
+                self.external_conns.lock().unwrap().drain().collect();
+            for (session, stream) in conns {
+                self.revoke_session(session);
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            let _ = std::fs::remove_file(&self.external_path);
+            false
+        }
     }
 
     pub fn register_window(
@@ -612,9 +717,11 @@ impl Drop for BridgeServer {
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
-        // Only the owner ever unlinks the socket (T-03-08).
+        // Only the owner ever unlinks the socket (T-03-08) or
+        // deletes the discovery file.
         if self.owns_socket {
             let _ = std::fs::remove_file(&self.socket_path);
+            let _ = std::fs::remove_file(&self.external_path);
         }
     }
 }
@@ -626,6 +733,7 @@ fn accept_loop(
     windows: Arc<dyn BridgeWindows>,
     limiter: Arc<CreateLimiter>,
     live_sessions: LiveSessions,
+    external_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
     next_session: Arc<AtomicU64>,
     conns: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -645,6 +753,7 @@ fn accept_loop(
         let windows = windows.clone();
         let limiter = limiter.clone();
         let live_sessions = live_sessions.clone();
+        let external_conns = external_conns.clone();
         let next_session = next_session.clone();
         let conns = conns.clone();
         let _ = std::thread::Builder::new()
@@ -656,6 +765,7 @@ fn accept_loop(
                     windows,
                     limiter,
                     live_sessions,
+                    external_conns,
                     next_session,
                     hello_timeout,
                 );
@@ -694,12 +804,14 @@ fn read_capped(reader: &mut impl BufRead) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+#[allow(clippy::too_many_arguments)] // one Arc per shared bridge state
 fn handle_connection(
     stream: UnixStream,
     tokens: TokenRegistry,
     windows: Arc<dyn BridgeWindows>,
     limiter: Arc<CreateLimiter>,
     live_sessions: LiveSessions,
+    external_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
     next_session: Arc<AtomicU64>,
     hello_timeout: Duration,
 ) {
@@ -748,6 +860,14 @@ fn handle_connection(
         let _ = w.flush();
     }
     live_sessions.lock().unwrap().insert(session_id);
+    if kind.is_external()
+        && let Ok(shutdown_stream) = reader.get_ref().try_clone()
+    {
+        external_conns
+            .lock()
+            .unwrap()
+            .insert(session_id, shutdown_stream);
+    }
     let mut conn = ConnectionState {
         kind,
         current: None,
@@ -828,6 +948,7 @@ fn handle_connection(
     // with its generation are refused at drain time, never executed.
     windows.revoke_session(session_id);
     live_sessions.lock().unwrap().remove(&session_id);
+    external_conns.lock().unwrap().remove(&session_id);
     let _ = &mut conn;
 }
 
@@ -1834,6 +1955,105 @@ mod tests {
         let v = call(&mut s, &mut r, json!({"id":2,"tool":"list_tabs","args":{}}));
         let tabs = v["result"]["value"]["tabs"].as_array().unwrap();
         assert!(tabs.iter().any(|t| t["id"] == 88 && t["sleeping"] == true));
+    }
+
+    #[test]
+    fn external_toggle_file_token_and_connection_lifecycle() {
+        use std::os::unix::fs::PermissionsExt;
+        let (server, state, sock) = fake_server(0);
+        let path = server.external_path().to_path_buf();
+        assert!(!path.exists(), "off by default: no discovery file");
+        assert!(!server.external_access_on());
+
+        assert!(server.set_external_access(true));
+        assert!(server.external_access_on());
+        assert!(path.exists(), "on: discovery file written");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "external.json must be 0600"
+        );
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let token1 = doc["token"].as_str().unwrap().to_string();
+        assert_eq!(doc["socket"].as_str().unwrap(), sock.to_string_lossy());
+        let (mut s, mut r) = connect(&sock, &token1);
+        let v = call(&mut s, &mut r, json!({"id":1,"tool":"list_tabs","args":{}}));
+        assert!(v.get("result").is_some(), "{v}");
+
+        // Toggle off: file gone, live connection closed, session revoked.
+        assert!(!server.set_external_access(false));
+        assert!(!path.exists(), "off: discovery file deleted");
+        let mut line = String::new();
+        assert_eq!(
+            r.read_line(&mut line).unwrap(),
+            0,
+            "live external conn closed"
+        );
+        assert!(
+            state.gens.lock().unwrap().values().all(|g| *g > 1),
+            "toggle-off must revoke live external sessions: {:?}",
+            state.gens.lock().unwrap()
+        );
+        // Old token refused.
+        {
+            let mut raw = UnixStream::connect(&sock).unwrap();
+            raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            writeln!(raw, "{}", json!({"hello":{"token":token1}})).unwrap();
+            let mut rr = BufReader::new(raw);
+            let mut l = String::new();
+            let _ = rr.read_line(&mut l);
+            assert!(l.is_empty(), "old token must be refused: {l}");
+        }
+        // Re-enable mints a fresh token.
+        assert!(server.set_external_access(true));
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let token2 = doc["token"].as_str().unwrap().to_string();
+        assert_ne!(token1, token2, "re-enable must mint a new token");
+        let (mut s2, mut r2) = connect(&sock, &token2);
+        let v = call(
+            &mut s2,
+            &mut r2,
+            json!({"id":1,"tool":"list_tabs","args":{}}),
+        );
+        assert!(v.get("result").is_some(), "{v}");
+    }
+
+    #[test]
+    fn non_owner_toggle_is_noop_and_quit_leaves_files_intact() {
+        let (server, _state, sock) = fake_server(0);
+        assert!(server.set_external_access(true));
+        let path = server.external_path().to_path_buf();
+        let before = std::fs::read(&path).unwrap();
+        let token = serde_json::from_slice::<Value>(&before).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let second = BridgeServer::start_with(
+            Arc::new(FakeWindows {
+                state: Arc::new(FakeState::default()),
+            }),
+            sock.clone(),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        assert!(!second.owns_socket());
+        assert!(!second.set_external_access(false), "non-owner toggle no-op");
+        assert!(!second.set_external_access(true), "non-owner toggle no-op");
+        drop(second);
+        assert!(sock.exists(), "non-owner quit leaves socket");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "non-owner quit leaves external.json byte-identical"
+        );
+        // Owner's token still works.
+        let (mut s, mut r) = connect(&sock, &token);
+        let v = call(&mut s, &mut r, json!({"id":1,"tool":"list_tabs","args":{}}));
+        assert!(v.get("result").is_some(), "{v}");
+        // Owner quit deletes the discovery file.
+        drop(server);
+        assert!(!path.exists(), "owner quit deletes external.json");
     }
 
     #[test]

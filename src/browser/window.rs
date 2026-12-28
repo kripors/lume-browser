@@ -2625,13 +2625,56 @@ impl BrowserWindow {
         self.window.request_redraw();
     }
 
+    /// Clone of the tao window handle (debug toggle wake seam).
+    #[allow(dead_code)] // release builds have no debug-toggle caller
+    pub fn redraw_handle(&self) -> std::sync::Arc<Window> {
+        self.window.clone()
+    }
+
     /// Set the external-access pill (normal windows only; no-op private).
     pub fn set_external_access(&self, on: bool) {
         self.shared.set_external_access(on);
     }
 
-    pub fn is_external_access(&self) -> bool {
-        self.shared.0.lock().unwrap().external_access
+    /// D-10 first-enable confirmation as an NSAlert sheet (never
+    /// runModal: a nested loop would stall the driver drain). The
+    /// answer arrives on `tx`; the caller applies it on the main loop.
+    pub fn confirm_external_access(&self, tx: std::sync::mpsc::Sender<bool>) {
+        #[cfg(target_os = "macos")]
+        {
+            use block2::RcBlock;
+            use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
+            use objc2_foundation::NSString;
+            use tao::platform::macos::WindowExtMacOS;
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                let _ = tx.send(false);
+                return;
+            };
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str(
+                "Allow external agents to control tabs?",
+            ));
+            alert.setInformativeText(&NSString::from_str(
+                "An external agent (for example Claude Code in a terminal) will act \
+                 with your own logins across the tabs it creates. Approvals do not \
+                 exist yet: the agent can open pages and follow page instructions \
+                 without asking you first. Turning this off stops access immediately.",
+            ));
+            alert.addButtonWithTitle(&NSString::from_str("Allow"));
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+            let ns_window: &NSWindow = unsafe { &*(self.window.ns_window() as *const NSWindow) };
+            let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+                let _ = tx.send(response == NSAlertFirstButtonReturn);
+            });
+            alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
+            // The sheet retains the alert while presented; forgetting
+            // our handle keeps it unambiguously alive (once per launch).
+            std::mem::forget(alert);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = tx.send(true);
+        }
     }
 }
 

@@ -9,6 +9,8 @@ use tao::keyboard::{KeyCode, ModifiersState};
 
 // muda menu item id for Help > Keyboard Shortcuts (⌘/).
 const MENU_CHEAT_SHEET: &str = "lume-cheat-sheet";
+// muda checkable item id for the D-09 external-access toggle.
+const MENU_EXTERNAL_ACCESS: &str = "lume-external-access";
 // Prefix for Tabs-menu items; the suffix is the index into SHORTCUTS.
 const MENU_SHORTCUT_PREFIX: &str = "lume-sc-";
 
@@ -49,14 +51,24 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
 /// Native menu (D-04). The shortcuts table is the single source for key
 /// handling and the cheat-sheet; the Help item carries ⌘/ as its accelerator
 /// and its activation routes through the same toggle path.
-fn build_menu() -> muda::Menu {
+fn build_menu() -> (muda::Menu, muda::CheckMenuItem) {
     let menu = muda::Menu::new();
 
+    // D-09: checkable, process-local, starts unchecked every launch.
+    let external = muda::CheckMenuItem::with_id(
+        MENU_EXTERNAL_ACCESS,
+        "Allow external agents to control tabs",
+        true,
+        false,
+        None,
+    );
     let app = muda::Submenu::with_items(
         "Lume",
         true,
         &[
             &muda::PredefinedMenuItem::about(Some("About Lume"), None),
+            &muda::PredefinedMenuItem::separator(),
+            &external,
             &muda::PredefinedMenuItem::separator(),
             &muda::PredefinedMenuItem::quit(Some("Quit Lume")),
         ],
@@ -109,7 +121,7 @@ fn build_menu() -> muda::Menu {
 
     #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
-    menu
+    (menu, external)
 }
 
 /// Map a tao physical key to the unmodified character `shortcuts::lookup`
@@ -174,7 +186,34 @@ fn set_dock_icon() {}
 fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
 
-    let _menu = build_menu();
+    let (_menu, external_item) = build_menu();
+    // Sheet answers land here and are applied on the main loop.
+    let (confirm_tx, confirm_rx) = std::sync::mpsc::channel::<bool>();
+    // Debug-only headless flip: a thread mirrors
+    // $runtime/external-toggle ("on"/"off") onto this channel so live
+    // UAT without a display can toggle exactly like the menu does.
+    #[cfg(debug_assertions)]
+    let (debug_toggle_tx, debug_toggle_rx) = std::sync::mpsc::channel::<bool>();
+    let mut external_on = false;
+    let mut external_confirmed = false;
+    let mut confirm_pending = false;
+    // Apply a toggle to bridge + normal-window pills; returns real state.
+    let apply_external = |on: bool,
+                          windows: &[BrowserWindow],
+                          server: &Option<browser::bridge::BridgeServer>|
+     -> bool {
+        let result = server
+            .as_ref()
+            .map(|s| s.set_external_access(on))
+            .unwrap_or(false);
+        for w in windows {
+            if !w.is_private() {
+                w.set_external_access(result);
+                w.request_redraw();
+            }
+        }
+        result
+    };
     let event_loop = EventLoop::new();
     // Multi-window registry (01-04): every tao event routes by window id;
     // the app quits when the last window of any kind closes.
@@ -228,17 +267,58 @@ fn main() -> Result<()> {
                             server.register_external_token(external.clone());
                             eprintln!("LUME_BRIDGE_EXTERNAL token={external}");
                         }
+                        if !server.owns_socket() {
+                            // D-09: non-owner second instance cannot toggle.
+                            external_item.set_enabled(false);
+                        }
                         bridge_server = Some(server);
                     }
                     Err(e) => {
                         tracing::warn!("bridge disabled: {e}");
+                        external_item.set_enabled(false);
                     }
+                }
+                #[cfg(debug_assertions)]
+                {
+                    let tx = debug_toggle_tx.clone();
+                    let wake = w.redraw_handle();
+                    std::thread::spawn(move || {
+                        let path = browser::bridge::bridge_runtime_dir().join("external-toggle");
+                        let mut last: Option<String> = None;
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            if let Ok(c) = std::fs::read_to_string(&path) {
+                                let c = c.trim().to_string();
+                                if last.as_deref() != Some(c.as_str()) {
+                                    last = Some(c.clone());
+                                    if tx.send(c == "on").is_ok() {
+                                        wake.request_redraw();
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
             }
         }
         if windows.is_empty() {
             *control_flow = ControlFlow::Exit;
             return;
+        }
+        // Apply a sheet answer (D-10) on the main loop, whatever
+        // event woke us.
+        while let Ok(approved) = confirm_rx.try_recv() {
+            confirm_pending = false;
+            if approved {
+                external_confirmed = true;
+                external_on = apply_external(true, &windows, &bridge_server);
+            }
+            external_item.set_checked(external_on);
+        }
+        #[cfg(debug_assertions)]
+        while let Ok(on) = debug_toggle_rx.try_recv() {
+            external_on = apply_external(on, &windows, &bridge_server);
+            external_item.set_checked(external_on);
         }
         let by_id = |windows: &[BrowserWindow], id: tao::window::WindowId| {
             windows.iter().position(|w| w.window_id() == id)
@@ -322,6 +402,41 @@ fn main() -> Result<()> {
             }
             Event::MainEventsCleared => {
                 while let Ok(ev) = muda::MenuEvent::receiver().try_recv() {
+                    if ev.id.0 == MENU_EXTERNAL_ACCESS {
+                        let owner = bridge_server
+                            .as_ref()
+                            .map(|s| s.owns_socket())
+                            .unwrap_or(false);
+                        if !owner {
+                            external_item.set_checked(external_on);
+                            continue;
+                        }
+                        if external_on {
+                            external_on = apply_external(false, &windows, &bridge_server);
+                            external_item.set_checked(external_on);
+                        } else if external_confirmed {
+                            external_on = apply_external(true, &windows, &bridge_server);
+                            external_item.set_checked(external_on);
+                        } else if !confirm_pending {
+                            // Real state is still off while the sheet is up.
+                            external_item.set_checked(false);
+                            confirm_pending = true;
+                            match windows
+                                .iter()
+                                .find(|w| !w.is_private() && w.is_focused())
+                                .or_else(|| windows.iter().find(|w| !w.is_private()))
+                                .or_else(|| windows.last())
+                            {
+                                Some(win) => win.confirm_external_access(confirm_tx.clone()),
+                                None => {
+                                    confirm_pending = false;
+                                    external_on = apply_external(true, &windows, &bridge_server);
+                                    external_item.set_checked(external_on);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let action = if ev.id.0 == MENU_CHEAT_SHEET {
                         Some(ShortcutAction::ToggleCheatSheet)
                     } else {
