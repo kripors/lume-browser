@@ -58,6 +58,20 @@ fn set_occlusion_detection(wv: &objc2_web_kit::WKWebView, enabled: bool) {
     }
 }
 
+/// Private WebKit switch: when on, `element.focus()` in the page (page
+/// scripts or driver verbs) no longer makes this webview the window's
+/// first responder. Refusing in acceptsFirstResponder is not enough:
+/// AppKit then hands the keyboard to the window, away from the user.
+#[cfg(target_os = "macos")]
+fn suppress_page_focus(wv: &objc2_web_kit::WKWebView, suppress: bool) {
+    use objc2_foundation::NSObjectProtocol;
+    let sel = objc2::sel!(_setShouldSuppressFirstResponderChanges:);
+    if wv.respondsToSelector(sel) {
+        let _: () =
+            unsafe { objc2::msg_send![wv, _setShouldSuppressFirstResponderChanges: suppress] };
+    }
+}
+
 const CHROME_HTML: &str = include_str!("../../ui/chrome.html");
 const CHROME_CSS: &str = include_str!("../../ui/chrome.css");
 const CHROME_JS: &str = include_str!("../../ui/chrome.js");
@@ -616,12 +630,40 @@ impl Shared {
                 })
                 .collect()
         };
+        #[cfg(target_os = "macos")]
+        self.guard_keyboard_focus(decisions.iter().map(|(id, _)| *id));
         for (id, visible) in decisions {
             self.with_page(id, |view| {
                 let _ = view.set_visible(visible);
             });
         }
         self.restack_agent_tabs();
+    }
+
+    /// The keyboard belongs to the tab the user is viewing: background
+    /// pages may not take it, and one that still holds it (a stacked
+    /// agent tab the user just left stays un-hidden) hands it over.
+    #[cfg(target_os = "macos")]
+    fn guard_keyboard_focus(&self, ids: impl Iterator<Item = TabId>) {
+        let active = self.active_id();
+        let mut held_in_background = false;
+        for id in ids {
+            self.with_cloned_wkwebview(id, |wv| {
+                suppress_page_focus(wv, Some(id) != active);
+                if Some(id) != active
+                    && let Some(responder) = wv.window().and_then(|w| w.firstResponder())
+                {
+                    held_in_background |= std::ptr::addr_eq(&*responder, wv);
+                }
+            });
+        }
+        if held_in_background && let Some(active) = active {
+            self.with_cloned_wkwebview(active, |wv| {
+                if let Some(window) = wv.window() {
+                    window.makeFirstResponder(Some(wv));
+                }
+            });
+        }
     }
 
     /// In-work agent webviews: same bounds as the active page, ordered
@@ -877,7 +919,11 @@ impl Shared {
         // The on-demand verb ensure (js.rs) also covers documents that
         // loaded before this ran.
         #[cfg(target_os = "macos")]
-        install_driver_world(&view);
+        {
+            use wry::WebViewExtMacOS;
+            install_driver_world(&view);
+            suppress_page_focus(&view.webview(), self.active_id() != Some(id));
+        }
         Ok(view)
     }
 
@@ -2752,6 +2798,22 @@ mod tests {
         // All start sleeping; only the active is woken by the caller.
         assert!(tabs.iter().all(|t| t.sleeping && !t.live));
         assert_eq!(tabs[0].scroll_y, 10.0);
+    }
+
+    /// Both switches are private WebKit API behind respondsToSelector: if
+    /// a macOS update drops one, agent tabs would silently take the
+    /// user's keyboard or freeze while covered. Fail here instead.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_webkit_switches_still_exist() {
+        use objc2::ClassType;
+        let class = objc2_web_kit::WKWebView::class();
+        for sel in [
+            objc2::sel!(_setShouldSuppressFirstResponderChanges:),
+            objc2::sel!(_setWindowOcclusionDetectionEnabled:),
+        ] {
+            assert!(class.instance_method(sel).is_some(), "WKWebView lost {sel}");
+        }
     }
 
     #[test]
