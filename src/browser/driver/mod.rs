@@ -286,6 +286,10 @@ pub enum DriverError {
     Timeout,
     #[error("tab not found")]
     TabNotFound,
+    #[error("session revoked")]
+    Revoked,
+    #[error("user tab is asleep")]
+    TabAsleep,
 }
 
 impl DriverError {
@@ -304,6 +308,8 @@ impl DriverError {
             Self::Js(_) => "js_error",
             Self::Timeout => "timeout",
             Self::TabNotFound => "tab_not_found",
+            Self::Revoked => "revoked",
+            Self::TabAsleep => "tab_asleep",
         }
     }
 }

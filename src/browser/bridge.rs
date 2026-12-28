@@ -97,6 +97,22 @@ impl BridgeError {
         // One message for every hidden/foreign tab: no existence oracle.
         Self::new("tab_not_found", "tab not found")
     }
+    fn not_owner() -> Self {
+        Self::new("not_owner", "tab is not owned by this session")
+    }
+    fn tab_asleep() -> Self {
+        Self::new(
+            "tab_asleep",
+            "user tab is asleep; ask the user to open it",
+        )
+    }
+}
+
+/// What a call intends to do with the tab (Close is stricter, D-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    PageOps,
+    Close,
 }
 
 impl std::fmt::Display for BridgeError {
@@ -106,19 +122,34 @@ impl std::fmt::Display for BridgeError {
 }
 impl std::error::Error for BridgeError {}
 
-/// The ONE enforcement point (D-10): External sessions see only their
-/// own agent tabs; anything else is indistinguishable from absent.
+/// The ONE enforcement point (D-01/D-02/D-10). Check order matters:
+/// (a) lookup only in normal-window tabs (private/missing -> identical
+/// `tab_not_found`); (b) kind/ownership — External sees only its own
+/// agent tabs, every other id is byte-identical `tab_not_found`;
+/// Launched may operate any visible tab but Close requires ownership
+/// (`not_owner`); (c) sleeping USER tabs are `tab_asleep` for both
+/// kinds (never woken here), sleeping agent tabs pass to the driver
+/// wake path (D-08).
 pub fn resolve_tab(
     kind: SessionKind,
     tabs: &[BridgeTabInfo],
     tab: TabId,
+    access: Access,
 ) -> Result<BridgeTabInfo, BridgeError> {
     let info = tabs
         .iter()
         .find(|t| t.id == tab)
         .ok_or_else(BridgeError::not_found)?;
-    if kind.is_external() && info.owner != TabOwner::Agent(kind.session()) {
-        return Err(BridgeError::not_found());
+    let mine = TabOwner::Agent(kind.session());
+    if kind.is_external() {
+        if info.owner != mine {
+            return Err(BridgeError::not_found());
+        }
+    } else if access == Access::Close && info.owner != mine {
+        return Err(BridgeError::not_owner());
+    }
+    if info.owner.is_user() && info.sleeping {
+        return Err(BridgeError::tab_asleep());
     }
     Ok(info.clone())
 }
@@ -157,6 +188,82 @@ pub trait BridgeWindows: Send + Sync {
         ctx: BridgeCtx,
     ) -> Result<TabId, BridgeError>;
     fn close_tab(&self, tab: TabId, ctx: BridgeCtx) -> Result<(), BridgeError>;
+    /// Current revocation generation for a session (stamped on every
+    /// bridge command; the drain re-validates it). Default 1.
+    fn bridge_generation(&self, _session: u64) -> u64 {
+        1
+    }
+    /// Revoke a session everywhere (generation bump + cancel token).
+    fn revoke_session(&self, _session: u64) {}
+}
+
+/// Atomic slot counter for the 5-agent-tab limit (D-04): the count is
+/// model agent tabs PLUS outstanding reservations. A reservation is
+/// taken under this lock BEFORE dispatching create (the lock is
+/// dropped before the create call), converts when the tab exists in
+/// the model, and is released on any failure before insertion.
+#[derive(Default)]
+struct CreateLimiter {
+    outstanding: Mutex<usize>,
+}
+
+type LiveSessions = Arc<Mutex<std::collections::HashSet<u64>>>;
+
+fn agent_tab_count(tabs: &[BridgeTabInfo]) -> usize {
+    tabs.iter()
+        .filter(|t| matches!(t.owner, TabOwner::Agent(_)))
+        .count()
+}
+
+fn limit_error(
+    kind: SessionKind,
+    tabs: &[BridgeTabInfo],
+    live: &LiveSessions,
+) -> BridgeError {
+    if kind.is_external() {
+        // No counts for External: one generic text (no oracle).
+        BridgeError::new(
+            "agent_tab_limit",
+            "agent tab limit reached; close an agent tab first",
+        )
+    } else {
+        let live = live.lock().unwrap();
+        let ended = tabs
+            .iter()
+            .filter(|t| match t.owner {
+                TabOwner::Agent(s) => !live.contains(&s),
+                TabOwner::User => false,
+            })
+            .count();
+        BridgeError::new(
+            "agent_tab_limit",
+            format!(
+                "agent tab limit reached: 5 agent tabs open ({ended} from ended sessions); ask the user to close an agent tab"
+            ),
+        )
+    }
+}
+
+impl CreateLimiter {
+    fn reserve(
+        &self,
+        windows: &Arc<dyn BridgeWindows>,
+        kind: SessionKind,
+        live: &LiveSessions,
+    ) -> Result<(), BridgeError> {
+        let mut outstanding = self.outstanding.lock().unwrap();
+        let tabs = windows.tabs();
+        if agent_tab_count(&tabs) + *outstanding >= 5 {
+            return Err(limit_error(kind, &tabs, live));
+        }
+        *outstanding += 1;
+        Ok(())
+    }
+
+    fn release(&self) {
+        let mut outstanding = self.outstanding.lock().unwrap();
+        *outstanding = outstanding.saturating_sub(1);
+    }
 }
 
 struct WindowEntry {
@@ -303,6 +410,21 @@ impl BridgeWindows for WindowRegistry {
             .close_tab(tab)
             .map_err(|e| BridgeError::from_driver(&e))
     }
+
+    fn bridge_generation(&self, session: u64) -> u64 {
+        let entries = self.entries.lock().unwrap();
+        entries
+            .first()
+            .map(|e| e.driver.bridge_generation(session))
+            .unwrap_or(1)
+    }
+
+    fn revoke_session(&self, session: u64) {
+        let entries = self.entries.lock().unwrap();
+        for e in entries.iter() {
+            e.driver.revoke_bridge_session(session);
+        }
+    }
 }
 
 /// `$TMPDIR/lume-bridge-<uid>` — fixed per user so external clients
@@ -336,6 +458,11 @@ pub struct BridgeServer {
     registry: Option<Arc<WindowRegistry>>,
     shutdown: Arc<AtomicBool>,
     accept_handle: Option<std::thread::JoinHandle<()>>,
+    limiter: Arc<CreateLimiter>,
+    live_sessions: LiveSessions,
+    /// False on a second instance when a live host already owns the
+    /// socket: never bind/unlink/write external.json (T-03-08).
+    owns_socket: bool,
 }
 
 /// Register a launched-agent token (Phase 4 launching entry point).
@@ -365,20 +492,22 @@ impl BridgeServer {
                 .recursive(true)
                 .create(dir)?;
         }
-        // Stale-socket probe: only unlink when nobody answers.
-        if socket_path.exists() {
-            match UnixStream::connect(&socket_path) {
-                Ok(_) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        "another Lume instance owns the bridge socket",
-                    ));
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&socket_path);
-                }
-            }
+        // Stale-socket probe: a live host answering means this is a
+        // second instance — do not bind, unlink, or touch its files.
+        if socket_path.exists() && UnixStream::connect(&socket_path).is_ok() {
+            return Ok(Self {
+                socket_path,
+                tokens: Arc::new(Mutex::new(HashMap::new())),
+                windows,
+                registry: None,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                accept_handle: None,
+                limiter: Arc::new(CreateLimiter::default()),
+                live_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                owns_socket: false,
+            });
         }
+        let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
         #[cfg(unix)]
         {
@@ -392,9 +521,14 @@ impl BridgeServer {
             registry: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             accept_handle: None,
+            limiter: Arc::new(CreateLimiter::default()),
+            live_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            owns_socket: true,
         };
         let tokens = server.tokens.clone();
         let windows = server.windows.clone();
+        let limiter = server.limiter.clone();
+        let live_sessions = server.live_sessions.clone();
         let shutdown = server.shutdown.clone();
         let next_session = Arc::new(AtomicU64::new(1));
         let conns = Arc::new(AtomicUsize::new(0));
@@ -405,6 +539,8 @@ impl BridgeServer {
                     listener,
                     tokens,
                     windows,
+                    limiter,
+                    live_sessions,
                     next_session,
                     conns,
                     shutdown,
@@ -420,6 +556,21 @@ impl BridgeServer {
     #[allow(dead_code)] // debug harness print (cfg(debug)) + Plan 03 seam
     pub fn socket_path(&self) -> &std::path::Path {
         &self.socket_path
+    }
+
+    /// True only for the instance that bound the socket (Plan 03
+    /// external-toggle seam reads this flag).
+    pub fn owns_socket(&self) -> bool {
+        self.owns_socket
+    }
+
+    /// Revoke a session: bump its generation + flip its cancellation
+    /// token in every window driver, and forget it as live. Queued
+    /// commands stamped with the old generation never execute.
+    #[allow(dead_code)] // Plan 03 toggle-off / token-expiry seam
+    pub fn revoke_session(&self, session: u64) {
+        self.windows.revoke_session(session);
+        self.live_sessions.lock().unwrap().remove(&session);
     }
 
     pub fn mint_launched_token(&self) -> String {
@@ -458,11 +609,16 @@ impl BridgeServer {
 impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        let _ = UnixStream::connect(&self.socket_path);
+        if self.owns_socket {
+            let _ = UnixStream::connect(&self.socket_path);
+        }
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        // Only the owner ever unlinks the socket (T-03-08).
+        if self.owns_socket {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -470,6 +626,8 @@ fn accept_loop(
     listener: UnixListener,
     tokens: TokenRegistry,
     windows: Arc<dyn BridgeWindows>,
+    limiter: Arc<CreateLimiter>,
+    live_sessions: LiveSessions,
     next_session: Arc<AtomicU64>,
     conns: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -487,12 +645,22 @@ fn accept_loop(
         conns.fetch_add(1, Ordering::Relaxed);
         let tokens = tokens.clone();
         let windows = windows.clone();
+        let limiter = limiter.clone();
+        let live_sessions = live_sessions.clone();
         let next_session = next_session.clone();
         let conns = conns.clone();
         let _ = std::thread::Builder::new()
             .name("lume-bridge-conn".into())
             .spawn(move || {
-                handle_connection(stream, tokens, windows, next_session, hello_timeout);
+                handle_connection(
+                    stream,
+                    tokens,
+                    windows,
+                    limiter,
+                    live_sessions,
+                    next_session,
+                    hello_timeout,
+                );
                 conns.fetch_sub(1, Ordering::Relaxed);
             });
     }
@@ -532,6 +700,8 @@ fn handle_connection(
     stream: UnixStream,
     tokens: TokenRegistry,
     windows: Arc<dyn BridgeWindows>,
+    limiter: Arc<CreateLimiter>,
+    live_sessions: LiveSessions,
     next_session: Arc<AtomicU64>,
     hello_timeout: Duration,
 ) {
@@ -579,10 +749,11 @@ fn handle_connection(
         );
         let _ = w.flush();
     }
+    live_sessions.lock().unwrap().insert(session_id);
     let mut conn = ConnectionState {
         kind,
         current: None,
-        generation: 0,
+        generation: windows.bridge_generation(session_id),
     };
     let shared_current = Arc::new(Mutex::new(conn.current));
     let inflight = Arc::new(AtomicUsize::new(0));
@@ -610,6 +781,8 @@ fn handle_connection(
         }
         inflight.fetch_add(1, Ordering::Relaxed);
         let windows = windows.clone();
+        let limiter = limiter.clone();
+        let live_sessions = live_sessions.clone();
         let writer2 = writer.clone();
         let inflight2 = inflight.clone();
         let current = *shared_current.lock().unwrap();
@@ -618,7 +791,15 @@ fn handle_connection(
         let spawned = std::thread::Builder::new()
             .name("lume-bridge-call".into())
             .spawn(move || {
-                let (reply, update) = dispatch(&windows, conn.kind, &req, current, generation);
+                let (reply, update) = dispatch(
+                    &windows,
+                    &limiter,
+                    &live_sessions,
+                    conn.kind,
+                    &req,
+                    current,
+                    generation,
+                );
                 // Selection changes (create/select/close) land BEFORE
                 // the reply goes out, so a sequential client's next
                 // default-tab call sees them.
@@ -645,6 +826,10 @@ fn handle_connection(
             continue;
         }
     }
+    // Disconnect cleanup revokes the session: queued commands stamped
+    // with its generation are refused at drain time, never executed.
+    windows.revoke_session(session_id);
+    live_sessions.lock().unwrap().remove(&session_id);
     let _ = &mut conn;
 }
 
@@ -660,10 +845,15 @@ struct ConnectionState {
     generation: u64,
 }
 
-fn ctx_for(kind: SessionKind, generation: u64, access: BridgeAccess) -> BridgeCtx {
+fn ctx_for(
+    kind: SessionKind,
+    generation: u64,
+    access: BridgeAccess,
+    no_wake: bool,
+) -> BridgeCtx {
     BridgeCtx {
         generation,
-        no_wake: false,
+        no_wake,
         session: kind.session(),
         access,
     }
@@ -712,10 +902,10 @@ fn resolve_page(
     kind: SessionKind,
     req: &Value,
     current: Option<TabId>,
-) -> Result<TabId, BridgeError> {
+) -> Result<(TabId, BridgeTabInfo), BridgeError> {
     let tab = pick_tab(req, current)?;
-    resolve_tab(kind, &windows.tabs(), tab)?;
-    Ok(tab)
+    let info = resolve_tab(kind, &windows.tabs(), tab, Access::PageOps)?;
+    Ok((tab, info))
 }
 
 fn check_url(kind: SessionKind, url: &str) -> Result<(), BridgeError> {
@@ -769,13 +959,23 @@ fn parse_condition(req: &Value) -> Result<WaitCondition, BridgeError> {
 
 fn dispatch(
     windows: &Arc<dyn BridgeWindows>,
+    limiter: &Arc<CreateLimiter>,
+    live_sessions: &LiveSessions,
     kind: SessionKind,
     req: &Value,
     current: Option<TabId>,
     generation: u64,
 ) -> (Value, CurrentUpdate) {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
-    match dispatch_inner(windows, kind, req, current, generation) {
+    match dispatch_inner(
+        windows,
+        limiter,
+        live_sessions,
+        kind,
+        req,
+        current,
+        generation,
+    ) {
         Ok((v, update)) => {
             let reply = ok_reply(id.clone(), v);
             // Serialized replies are capped at 256 KiB.
@@ -792,6 +992,8 @@ fn dispatch(
 
 fn dispatch_inner(
     windows: &Arc<dyn BridgeWindows>,
+    limiter: &Arc<CreateLimiter>,
+    live_sessions: &LiveSessions,
     kind: SessionKind,
     req: &Value,
     current: Option<TabId>,
@@ -825,18 +1027,31 @@ fn dispatch_inner(
             if let Some(u) = &url {
                 check_url(kind, u)?;
             }
-            let ctx = ctx_for(kind, generation, BridgeAccess::PageOps);
-            let id = windows.create_background(kind.session(), url, ctx)?;
+            // Reserve BEFORE dispatch (guard dropped inside reserve);
+            // the reservation converts once the tab exists in the
+            // model and is released on pre-insert failure. A timeout
+            // AFTER insertion leaves the model count carrying the tab,
+            // so releasing the reservation neither leaks nor doubles.
+            limiter.reserve(windows, kind, live_sessions)?;
+            let ctx = ctx_for(kind, generation, BridgeAccess::PageOps, false);
+            let result = windows.create_background(kind.session(), url, ctx);
+            limiter.release();
+            let id = result?;
             Ok((json!({"tab": id.0}), CurrentUpdate::Set(id)))
         }
         "select_tab" => {
             let tab = pick_tab(req, current)?;
-            resolve_tab(kind, &windows.tabs(), tab)?;
+            resolve_tab(kind, &windows.tabs(), tab, Access::PageOps)?;
             Ok((json!({"selected": tab.0}), CurrentUpdate::Set(tab)))
         }
         "snapshot" => {
-            let tab = resolve_page(windows, kind, req, current)?;
-            let ctx = ctx_for(kind, generation, BridgeAccess::PageOps);
+            let (tab, info) = resolve_page(windows, kind, req, current)?;
+            let ctx = ctx_for(
+                kind,
+                generation,
+                BridgeAccess::PageOps,
+                info.owner.is_user(),
+            );
             let snap = windows.snapshot(tab, ctx)?;
             Ok((
                 serde_json::to_value(&snap).unwrap_or(Value::Null),
@@ -844,7 +1059,7 @@ fn dispatch_inner(
             ))
         }
         "click" | "type" | "navigate" | "back" | "forward" | "wait" | "scroll" | "extract" => {
-            let tab = resolve_page(windows, kind, req, current)?;
+            let (tab, info) = resolve_page(windows, kind, req, current)?;
             let args = req.get("args").cloned().unwrap_or(Value::Null);
             let trusted = args.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false);
             let reference = |req: &Value| -> Result<RefId, BridgeError> {
@@ -902,21 +1117,20 @@ fn dispatch_inner(
                     max_chars: args.get("max_chars").and_then(|m| m.as_u64()).map(|m| m as usize),
                 },
             };
-            let ctx = ctx_for(kind, generation, BridgeAccess::PageOps);
+            let ctx = ctx_for(
+                kind,
+                generation,
+                BridgeAccess::PageOps,
+                info.owner.is_user(),
+            );
             let value = windows.page_op(tab, ctx, op)?;
             Ok((value, CurrentUpdate::Keep))
         }
         "close_tab" => {
             let tab = pick_tab(req, current)?;
             let tabs = windows.tabs();
-            let info = resolve_tab(kind, &tabs, tab)?;
-            // Close requires ownership of the tab by this session.
-            // (External already got tab_not_found above; the distinct
-            // Launched not_owner lands with the resolve matrix.)
-            if info.owner != TabOwner::Agent(kind.session()) {
-                return Err(BridgeError::not_found());
-            }
-            let ctx = ctx_for(kind, generation, BridgeAccess::Close);
+            resolve_tab(kind, &tabs, tab, Access::Close)?;
+            let ctx = ctx_for(kind, generation, BridgeAccess::Close, false);
             windows.close_tab(tab, ctx)?;
             Ok((json!({"closed": tab.0}), CurrentUpdate::Clear(tab)))
         }
@@ -935,10 +1149,13 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         tabs: Mutex<Vec<BridgeTabInfo>>,
-        slow_ms: u64,
+        slow_ms: AtomicU64,
         evals: Mutex<Vec<String>>,
         big_extract: AtomicBool,
         fail_create: AtomicBool,
+        insert_then_fail_create: AtomicBool,
+        slow_create: AtomicBool,
+        gens: Mutex<HashMap<u64, u64>>,
     }
 
     struct FakeWindows {
@@ -950,8 +1167,10 @@ mod tests {
             self.state.tabs.lock().unwrap().clone()
         }
         fn snapshot(&self, tab: TabId, _ctx: BridgeCtx) -> Result<Snapshot, BridgeError> {
-            if self.state.slow_ms > 0 && tab.0 == 42 {
-                std::thread::sleep(Duration::from_millis(self.state.slow_ms));
+            if self.state.slow_ms.load(Ordering::Relaxed) > 0 && tab.0 == 42 {
+                std::thread::sleep(Duration::from_millis(
+                    self.state.slow_ms.load(Ordering::Relaxed),
+                ));
             }
             if self.tabs().iter().any(|t| t.id == tab) {
                 Ok(Snapshot {
@@ -963,9 +1182,25 @@ mod tests {
                 Err(BridgeError::not_found())
             }
         }
-        fn page_op(&self, tab: TabId, _ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError> {
+        fn bridge_generation(&self, session: u64) -> u64 {
+            *self.state.gens.lock().unwrap().entry(session).or_insert(1)
+        }
+        fn revoke_session(&self, session: u64) {
+            *self.state.gens.lock().unwrap().entry(session).or_insert(1) += 1;
+        }
+        fn page_op(&self, tab: TabId, ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError> {
             if !self.tabs().iter().any(|t| t.id == tab) {
                 return Err(BridgeError::not_found());
+            }
+            // Slow ops model time queued before the drain evaluates:
+            // revocation landing meanwhile refuses before any eval.
+            if self.state.slow_ms.load(Ordering::Relaxed) > 0 {
+                std::thread::sleep(Duration::from_millis(
+                    self.state.slow_ms.load(Ordering::Relaxed),
+                ));
+            }
+            if ctx.generation != self.bridge_generation(ctx.session) {
+                return Err(BridgeError::new("revoked", "session revoked"));
             }
             self.state.evals.lock().unwrap().push(format!("{op:?}"));
             if let PageOp::Click { reference, .. } = &op
@@ -1000,6 +1235,9 @@ mod tests {
             if self.state.fail_create.load(Ordering::Relaxed) {
                 return Err(BridgeError::new("timeout", "timed out"));
             }
+            if self.state.slow_create.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(150));
+            }
             let id = TabId(100 + self.state.tabs.lock().unwrap().len() as u64);
             self.state.tabs.lock().unwrap().push(BridgeTabInfo {
                 id,
@@ -1008,6 +1246,9 @@ mod tests {
                 title: "New Tab".into(),
                 url: String::new(),
             });
+            if self.state.insert_then_fail_create.load(Ordering::Relaxed) {
+                return Err(BridgeError::new("timeout", "timed out"));
+            }
             Ok(id)
         }
         fn close_tab(&self, tab: TabId, _ctx: BridgeCtx) -> Result<(), BridgeError> {
@@ -1034,7 +1275,7 @@ mod tests {
                     url: String::new(),
                 },
             ]),
-            slow_ms,
+            slow_ms: AtomicU64::new(slow_ms),
             ..FakeState::default()
         });
         // Short path: Unix socket paths cap at ~104 bytes.
@@ -1071,36 +1312,94 @@ mod tests {
         serde_json::from_str(line.trim()).unwrap()
     }
 
+    fn bt(id: u64, owner: TabOwner, sleeping: bool) -> BridgeTabInfo {
+        BridgeTabInfo {
+            id: TabId(id),
+            owner,
+            sleeping,
+            title: String::new(),
+            url: String::new(),
+        }
+    }
+
     #[test]
-    fn resolve_tab_external_hides_user_and_foreign_tabs() {
+    fn resolve_matrix_launched_and_external() {
+        // ids: 1 user, 2 agent(5)=ext-own/launched-foreign, 3 agent(1),
+        // 4 sleeping user, 5 sleeping agent(5), 9 missing (private ids
+        // are simply absent from the normal-window registry).
         let tabs = vec![
-            BridgeTabInfo {
-                id: TabId(1),
-                owner: TabOwner::User,
-                sleeping: false,
-                title: String::new(),
-                url: String::new(),
-            },
-            BridgeTabInfo {
-                id: TabId(2),
-                owner: TabOwner::Agent(5),
-                sleeping: false,
-                title: String::new(),
-                url: String::new(),
-            },
+            bt(1, TabOwner::User, false),
+            bt(2, TabOwner::Agent(5), false),
+            bt(3, TabOwner::Agent(1), false),
+            bt(4, TabOwner::User, true),
+            bt(5, TabOwner::Agent(5), true),
         ];
         let ext = SessionKind::External { session: 5 };
-        assert!(resolve_tab(ext, &tabs, TabId(2)).is_ok());
-        assert_eq!(
-            resolve_tab(ext, &tabs, TabId(1)).unwrap_err().code,
-            "tab_not_found"
-        );
-        assert_eq!(
-            resolve_tab(ext, &tabs, TabId(9)).unwrap_err().code,
-            "tab_not_found"
-        );
         let launched = SessionKind::Launched { session: 1 };
-        assert!(resolve_tab(launched, &tabs, TabId(1)).is_ok());
+        // External: own tabs only (incl. sleeping own agent tab).
+        for access in [Access::PageOps, Access::Close] {
+            assert!(resolve_tab(ext, &tabs, TabId(2), access).is_ok());
+            assert!(resolve_tab(ext, &tabs, TabId(5), access).is_ok());
+        }
+        // External non-owned: byte-identical code AND message.
+        let mut messages = Vec::new();
+        for id in [1u64, 3, 4, 9] {
+            for access in [Access::PageOps, Access::Close] {
+                let e = resolve_tab(ext, &tabs, TabId(id), access).unwrap_err();
+                assert_eq!(e.code, "tab_not_found", "ext id={id} {access:?}");
+                messages.push(e.message.clone());
+            }
+        }
+        assert!(
+            messages.iter().all(|m| *m == messages[0]),
+            "external messages differ: {messages:?}"
+        );
+        // External probing one-past-a-real-id changes nothing.
+        let a = resolve_tab(ext, &tabs, TabId(2), Access::PageOps).unwrap();
+        assert_eq!(a.id, TabId(2));
+        // Launched: page-ops on any visible tab except sleeping user.
+        for id in [1u64, 2, 3, 5] {
+            assert!(
+                resolve_tab(launched, &tabs, TabId(id), Access::PageOps).is_ok(),
+                "launched page-op id={id}"
+            );
+        }
+        assert_eq!(
+            resolve_tab(launched, &tabs, TabId(4), Access::PageOps)
+                .unwrap_err()
+                .code,
+            "tab_asleep"
+        );
+        assert_eq!(
+            resolve_tab(ext, &tabs, TabId(4), Access::PageOps)
+                .unwrap_err()
+                .code,
+            "tab_not_found",
+            "external must not learn a user tab is asleep"
+        );
+        assert_eq!(
+            resolve_tab(launched, &tabs, TabId(9), Access::PageOps)
+                .unwrap_err()
+                .code,
+            "tab_not_found"
+        );
+        // Launched Close: only own agent tabs; distinct not_owner.
+        assert!(resolve_tab(launched, &tabs, TabId(3), Access::Close).is_ok());
+        for id in [1u64, 2, 4] {
+            assert_eq!(
+                resolve_tab(launched, &tabs, TabId(id), Access::Close)
+                    .unwrap_err()
+                    .code,
+                "not_owner",
+                "launched close id={id}"
+            );
+        }
+        assert_eq!(
+            resolve_tab(launched, &tabs, TabId(9), Access::Close)
+                .unwrap_err()
+                .code,
+            "tab_not_found"
+        );
     }
 
     #[test]
@@ -1281,6 +1580,251 @@ mod tests {
         state.big_extract.store(true, Ordering::Relaxed);
         let v = call_tool(&mut s, &mut r, "extract", json!({"tab":77}));
         assert_eq!(v["error"]["code"], "result_too_large", "{v}");
+    }
+
+    fn direct_fake(tabs: Vec<BridgeTabInfo>) -> (Arc<FakeWindows>, Arc<FakeState>) {
+        let state = Arc::new(FakeState {
+            tabs: Mutex::new(tabs),
+            ..FakeState::default()
+        });
+        (
+            Arc::new(FakeWindows {
+                state: state.clone(),
+            }),
+            state,
+        )
+    }
+
+    fn dispatch_req(
+        windows: &Arc<dyn BridgeWindows>,
+        limiter: &Arc<CreateLimiter>,
+        live: &LiveSessions,
+        kind: SessionKind,
+        req: Value,
+        current: Option<TabId>,
+        generation: u64,
+    ) -> Value {
+        dispatch(windows, limiter, live, kind, &req, current, generation).0
+    }
+
+    #[test]
+    fn concurrent_creates_exactly_five_succeed() {
+        let (fake, state) = direct_fake(vec![bt(1, TabOwner::User, false)]);
+        state.slow_create.store(true, Ordering::Relaxed);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let windows = windows.clone();
+            let limiter = limiter.clone();
+            let live = live.clone();
+            handles.push(std::thread::spawn(move || {
+                dispatch_req(
+                    &windows,
+                    &limiter,
+                    &live,
+                    SessionKind::Launched { session: 1 },
+                    json!({"id": i, "tool": "create_tab", "args": {}}),
+                    None,
+                    1,
+                )
+            }));
+        }
+        let mut ok = 0;
+        let mut limited = 0;
+        for h in handles {
+            let v = h.join().unwrap();
+            if v.get("result").is_some() {
+                ok += 1;
+            } else {
+                assert_eq!(v["error"]["code"], "agent_tab_limit", "{v}");
+                limited += 1;
+            }
+        }
+        assert_eq!((ok, limited), (5, 3));
+        assert_eq!(agent_tab_count(&state.tabs.lock().unwrap()), 5);
+    }
+
+    #[test]
+    fn limit_lifecycle_close_frees_and_failures_release() {
+        let (fake, state) = direct_fake(vec![bt(1, TabOwner::User, false)]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
+        let launched = SessionKind::Launched { session: 1 };
+        let create = |windows: &Arc<dyn BridgeWindows>,
+                      limiter: &Arc<CreateLimiter>,
+                      live: &LiveSessions,
+                      kind: SessionKind|
+         -> Value {
+            dispatch_req(
+                windows,
+                limiter,
+                live,
+                kind,
+                json!({"id": 1, "tool": "create_tab", "args": {}}),
+                None,
+                1,
+            )
+        };
+        // Failed create (before insert) frees its reservation.
+        state.fail_create.store(true, Ordering::Relaxed);
+        let v = create(&windows, &limiter, &live, launched);
+        assert_eq!(v["error"]["code"], "timeout", "{v}");
+        state.fail_create.store(false, Ordering::Relaxed);
+        // Timeout AFTER insert: reservation converts, no leak/double.
+        state.insert_then_fail_create.store(true, Ordering::Relaxed);
+        let v = create(&windows, &limiter, &live, launched);
+        assert_eq!(v["error"]["code"], "timeout", "{v}");
+        assert_eq!(agent_tab_count(&state.tabs.lock().unwrap()), 1);
+        state.insert_then_fail_create.store(false, Ordering::Relaxed);
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let v = create(&windows, &limiter, &live, launched);
+            assert!(v.get("result").is_some(), "{v}");
+            ids.push(v["result"]["value"]["tab"].as_u64().unwrap());
+        }
+        // 6th simultaneous: refused; Launched text names ended count
+        // (session 1 still live here, so 0 ended).
+        let v = create(&windows, &limiter, &live, launched);
+        assert_eq!(v["error"]["code"], "agent_tab_limit", "{v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("0 from ended"),
+            "{v}"
+        );
+        // Once session 1 ends, its 5 tabs are the ended ones.
+        live.lock().unwrap().remove(&1);
+        let v = create(&windows, &limiter, &live, SessionKind::Launched { session: 2 });
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("5 from ended"),
+            "{v}"
+        );
+        // External limit text is generic (no counts at all).
+        let v = create(
+            &windows,
+            &limiter,
+            &live,
+            SessionKind::External { session: 9 },
+        );
+        assert_eq!(
+            v["error"]["message"],
+            "agent tab limit reached; close an agent tab first",
+            "{v}"
+        );
+        // Closing one agent tab frees the slot again.
+        let first = TabId(ids[0]);
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            launched,
+            json!({"id": 2, "tool": "close_tab", "args": {"tab": first.0}}),
+            None,
+            1,
+        );
+        assert!(v.get("result").is_some(), "{v}");
+        let v = create(&windows, &limiter, &live, launched);
+        assert!(v.get("result").is_some(), "create after close: {v}");
+        // No tab was auto-closed along the way beyond our explicit one:
+        // 5 created by insert-fail+4, minus 1 closed, plus 1 new = 5.
+        assert_eq!(agent_tab_count(&state.tabs.lock().unwrap()), 5);
+    }
+
+    #[test]
+    fn revoke_after_enqueue_zero_evaluations() {
+        let (fake, state) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
+        state
+            .slow_ms
+            .store(300, Ordering::Relaxed);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
+        let generation = fake.bridge_generation(1);
+        let handle = {
+            let windows = windows.clone();
+            let limiter = limiter.clone();
+            let live = live.clone();
+            std::thread::spawn(move || {
+                dispatch_req(
+                    &windows,
+                    &limiter,
+                    &live,
+                    SessionKind::Launched { session: 1 },
+                    json!({"id": 1, "tool": "click", "args": {"tab": 77, "ref": "e1"}}),
+                    None,
+                    generation,
+                )
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        fake.revoke_session(1);
+        let v = handle.join().unwrap();
+        assert_eq!(v["error"]["code"], "revoked", "{v}");
+        assert!(
+            state.evals.lock().unwrap().is_empty(),
+            "revoked click must never evaluate: {:?}",
+            state.evals.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn second_instance_neither_binds_nor_unlinks() {
+        let (server, _state, sock) = fake_server(0);
+        assert!(server.owns_socket());
+        let other_state = Arc::new(FakeState::default());
+        let second = BridgeServer::start_with(
+            Arc::new(FakeWindows {
+                state: other_state,
+            }),
+            sock.clone(),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        assert!(!second.owns_socket());
+        drop(second);
+        assert!(sock.exists(), "non-owner drop must leave the socket");
+        // First instance still answers.
+        let token = server.mint_launched_token();
+        let (mut s, mut r) = connect(&sock, &token);
+        let v = call(&mut s, &mut r, json!({"id":1,"tool":"list_tabs","args":{}}));
+        assert!(v.get("result").is_some(), "{v}");
+        // Stale socket (nobody answers) is unlinked and rebound.
+        let stale_dir = sock.parent().unwrap().join("stale.sock");
+        {
+            let _l = UnixListener::bind(&stale_dir).unwrap();
+        }
+        assert!(stale_dir.exists());
+        let rebound = BridgeServer::start_with(
+            Arc::new(FakeWindows {
+                state: Arc::new(FakeState::default()),
+            }),
+            stale_dir.clone(),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        assert!(rebound.owns_socket());
+    }
+
+    #[test]
+    fn sleeping_user_tab_asleep_over_socket() {
+        let (server, state, sock) = fake_server(0);
+        state.tabs.lock().unwrap().push(bt(88, TabOwner::User, true));
+        let token = server.mint_launched_token();
+        let (mut s, mut r) = connect(&sock, &token);
+        let v = call(
+            &mut s,
+            &mut r,
+            json!({"id":1,"tool":"snapshot","args":{"tab":88}}),
+        );
+        assert_eq!(v["error"]["code"], "tab_asleep", "{v}");
+        // Still listed (sleeping flag), never hidden.
+        let v = call(&mut s, &mut r, json!({"id":2,"tool":"list_tabs","args":{}}));
+        let tabs = v["result"]["value"]["tabs"].as_array().unwrap();
+        assert!(tabs.iter().any(|t| t["id"] == 88 && t["sleeping"] == true));
     }
 
     #[test]

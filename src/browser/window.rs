@@ -392,8 +392,13 @@ impl Shared {
         })))
     }
 
+    /// Rows persisted to session restore: user tabs only — agent tabs
+    /// are never persisted or restored (D-01, Pitfall 6).
+    fn persisted_tabs(tabs: &[super::tabs::TabState]) -> Vec<&super::tabs::TabState> {
+        tabs.iter().filter(|t| t.owner.is_user()).collect()
+    }
+
     fn build_snapshot(state: &State) -> SessionSnapshot {
-        // Agent tabs are never persisted/restored (D-01, Pitfall 6).
         let active = state
             .model
             .active_tab()
@@ -402,11 +407,8 @@ impl Shared {
         SessionSnapshot {
             window_id: state.window_id.clone(),
             active_tab_id: active.map(|i| i.0),
-            tabs: state
-                .model
-                .tabs()
+            tabs: Self::persisted_tabs(state.model.tabs())
                 .iter()
-                .filter(|t| t.owner.is_user())
                 .enumerate()
                 .map(|(i, t)| TabRow {
                     tab_id: t.id.0,
@@ -1836,6 +1838,50 @@ impl Shared {
                 let _ = p.cmd.reply.send(Err(super::driver::DriverError::Timeout));
                 continue;
             }
+            // Execution-time re-validation for bridge commands (Plan
+            // 02): generation still current (not revoked), tab still
+            // exists here, Close still targets this session's tab, and
+            // a sleeping USER tab is refused asleep WITHOUT waking it
+            // (no_wake runs before the wake path below). Refused
+            // commands are never evaluated. Harness commands carry
+            // bridge_ctx=None and behave exactly as before.
+            if let Some(ctx) = p.cmd.bridge_ctx {
+                let refusal = {
+                    let state = self.0.lock().unwrap();
+                    if let Some(e) = state.driver_shared.bridge_refusal(&ctx) {
+                        Some(e)
+                    } else if matches!(
+                        p.cmd.tab_cmd,
+                        Some(super::driver::js::TabCmd::OpenBackground { .. })
+                    ) {
+                        None // new tab: no target to re-validate yet
+                    } else {
+                        match state.model.get(p.cmd.tab) {
+                            None => Some(super::driver::DriverError::TabNotFound),
+                            Some(t)
+                                if ctx.no_wake
+                                    && t.owner.is_user()
+                                    && t.sleeping =>
+                            {
+                                Some(super::driver::DriverError::TabAsleep)
+                            }
+                            Some(t)
+                                if ctx.access
+                                    == super::driver::js::BridgeAccess::Close
+                                    && t.owner
+                                        != super::tabs::TabOwner::Agent(ctx.session) =>
+                            {
+                                Some(super::driver::DriverError::TabNotFound)
+                            }
+                            Some(_) => None,
+                        }
+                    }
+                };
+                if let Some(e) = refusal {
+                    let _ = p.cmd.reply.send(Err(e));
+                    continue;
+                }
+            }
             if p.cmd.tab_cmd.is_some() {
                 tab_ready.push(p.cmd);
                 continue;
@@ -2634,6 +2680,23 @@ mod tests {
         // All start sleeping; only the active is woken by the caller.
         assert!(tabs.iter().all(|t| t.sleeping && !t.live));
         assert_eq!(tabs[0].scroll_y, 10.0);
+    }
+
+    #[test]
+    fn persisted_tabs_exclude_agent_owned_rows() {
+        use super::super::tabs::{TabOwner, TabState};
+        let mut user = TabState::new(TabId(1));
+        user.owner = TabOwner::User;
+        let mut agent = TabState::new(TabId(2));
+        agent.owner = TabOwner::Agent(9);
+        let mut user2 = TabState::new(TabId(3));
+        user2.owner = TabOwner::User;
+        let tabs = vec![user, agent, user2];
+        let kept: Vec<u64> = Shared::persisted_tabs(&tabs)
+            .iter()
+            .map(|t| t.id.0)
+            .collect();
+        assert_eq!(kept, vec![1, 3]);
     }
 
     #[test]

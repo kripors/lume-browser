@@ -213,7 +213,9 @@ fn main() -> Result<()> {
                         let driver = w.page_driver();
                         bridge_entry = server.register_window(driver, w.bridge_snapshot_fn());
                         #[cfg(debug_assertions)]
-                        if std::env::var_os("LUME_DRIVER_HARNESS").is_some_and(|v| v == "1") {
+                        if server.owns_socket()
+                            && std::env::var_os("LUME_DRIVER_HARNESS").is_some_and(|v| v == "1")
+                        {
                             let token = server.mint_launched_token();
                             eprintln!(
                                 "LUME_BRIDGE_HARNESS socket={} token={token}",

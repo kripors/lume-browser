@@ -223,9 +223,62 @@ pub struct DriverShared {
     /// every command drain; caller-side trusted gate reads it, and the
     /// main thread re-checks the model itself before posting.
     active: Mutex<Option<TabId>>,
+    /// Per-session bridge generation cells (Plan 02 revocation): the
+    /// map lock is taken only to fetch the cell; reads are lock-free
+    /// atomic loads, so the drain never takes the bridge registry lock.
+    bridge_gens: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>,
+    bridge_cancelled: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl DriverShared {
+    /// Generation cell for a bridge session (created at 1 on first use).
+    pub fn bridge_gen_cell(&self, session: u64) -> Arc<std::sync::atomic::AtomicU64> {
+        self.bridge_gens
+            .lock()
+            .unwrap()
+            .entry(session)
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(1)))
+            .clone()
+    }
+
+    pub fn bridge_generation(&self, session: u64) -> u64 {
+        self.bridge_gen_cell(session).load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn bridge_cancelled_cell(&self, session: u64) -> Arc<std::sync::atomic::AtomicBool> {
+        self.bridge_cancelled
+            .lock()
+            .unwrap()
+            .entry(session)
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .clone()
+    }
+
+    /// Revoke a bridge session: bump its generation and flip its
+    /// cancellation token. Queued commands stamped with the old
+    /// generation are refused at drain time and poll loops stop.
+    pub fn revoke_bridge_session(&self, session: u64) {
+        self.bridge_gen_cell(session)
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.bridge_cancelled_cell(session)
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn bridge_revoked(&self, session: u64, generation: u64) -> bool {
+        self.bridge_cancelled_cell(session)
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || self.bridge_generation(session) != generation
+    }
+
+    /// Drain-time refusal for a stamped bridge command, if any.
+    pub fn bridge_refusal(&self, ctx: &BridgeCtx) -> Option<DriverError> {
+        if self.bridge_revoked(ctx.session, ctx.generation) {
+            Some(DriverError::Revoked)
+        } else {
+            None
+        }
+    }
+
     pub fn note_active(&self, tab: Option<TabId>) {
         *self.active.lock().unwrap() = tab;
     }
@@ -469,6 +522,29 @@ impl JsPageDriver {
         self.bridge_ctx
     }
 
+    pub fn bridge_generation(&self, session: u64) -> u64 {
+        self.shared.bridge_generation(session)
+    }
+
+    pub fn revoke_bridge_session(&self, session: u64) {
+        self.shared.revoke_bridge_session(session);
+    }
+
+    pub fn shared(&self) -> Arc<DriverShared> {
+        self.shared.clone()
+    }
+
+    /// Refuse to dispatch new page actions once this handle's bridge
+    /// session has been revoked (generation bumped / token flipped).
+    fn check_bridge_revoked(&self) -> Result<(), DriverError> {
+        match self.bridge_ctx {
+            Some(ctx) if self.shared.bridge_revoked(ctx.session, ctx.generation) => {
+                Err(DriverError::Revoked)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Current snapshot generation for a tab (0 before any snapshot).
     pub fn generation(&self, tab: TabId) -> u64 {
         self.shared
@@ -513,6 +589,7 @@ impl JsPageDriver {
         timeout: Duration,
         page_world: bool,
     ) -> Result<String, DriverError> {
+        self.check_bridge_revoked()?;
         let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
         let deadline = Instant::now() + timeout;
@@ -640,6 +717,7 @@ impl JsPageDriver {
     /// load has been dispatched (not finished — see wait_nav). The queue
     /// wakes sleeping tabs first (ensure-live), exactly like evaluate.
     fn dispatch_nav(&self, tab: TabId, action: NavAction) -> Result<String, DriverError> {
+        self.check_bridge_revoked()?;
         let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
         self.tx
@@ -665,6 +743,7 @@ impl JsPageDriver {
     /// can switch tabs between prepare and post), converts the client
     /// point, and posts to Lume's own pid. Never wakes a sleeping tab.
     fn dispatch_trusted_post(&self, tab: TabId, post: TrustedPost) -> Result<(), DriverError> {
+        self.check_bridge_revoked()?;
         let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
         self.tx
@@ -731,6 +810,7 @@ impl JsPageDriver {
     }
 
     fn send_tab_cmd(&self, tab: TabId, cmd: TabCmd) -> Result<String, DriverError> {
+        self.check_bridge_revoked()?;
         let (reply, rx) = mpsc::channel();
         self.tx
             .send(DriverCommand {
@@ -794,6 +874,13 @@ impl JsPageDriver {
             } else {
                 snap.url.clone()
             };
+            // Revoked mid-navigation: dispatch no new page actions.
+            if self.check_bridge_revoked().is_err() {
+                return NavOutcome {
+                    url: outcome_url,
+                    completed: false,
+                };
+            }
             if snap.failed {
                 return NavOutcome {
                     url: outcome_url,
@@ -1120,6 +1207,31 @@ mod tests {
             }
             _ => panic!("expected Type"),
         }
+    }
+
+    #[test]
+    fn bridge_revoke_bumps_generation_and_refuses_stale_ctx() {
+        let shared = DriverShared::default();
+        let g0 = shared.bridge_generation(7);
+        let ctx = BridgeCtx {
+            generation: g0,
+            no_wake: true,
+            session: 7,
+            access: BridgeAccess::PageOps,
+        };
+        assert!(shared.bridge_refusal(&ctx).is_none());
+        shared.revoke_bridge_session(7);
+        assert_eq!(shared.bridge_generation(7), g0 + 1);
+        assert!(matches!(
+            shared.bridge_refusal(&ctx),
+            Some(DriverError::Revoked)
+        ));
+        // Other sessions are unaffected.
+        let other = BridgeCtx {
+            session: 8,
+            ..ctx
+        };
+        assert!(shared.bridge_refusal(&other).is_none());
     }
 
     #[test]
@@ -1483,6 +1595,8 @@ impl PageDriver for JsPageDriver {
         };
         let script = self.verb_script(format!("probe({cond_json})"));
         loop {
+            // Revoked mid-wait: start no new poll dispatch.
+            self.check_bridge_revoked()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             let probe_timeout = remaining
                 .max(Duration::from_millis(100))
