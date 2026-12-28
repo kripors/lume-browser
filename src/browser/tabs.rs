@@ -189,6 +189,19 @@ impl TabModel {
         id
     }
 
+    /// Tab opened by a page (`target=_blank`, `window.open`): right of its
+    /// opener, with the opener's owner, so each group stays together. Not
+    /// activated.
+    pub fn open_linked(&mut self, opener: TabId) -> Option<TabId> {
+        let at = self.index_of(opener)?;
+        let id = alloc_tab_id();
+        let mut state = TabState::new(id);
+        state.owner = self.tabs[at].owner;
+        state.external = self.tabs[at].external;
+        self.tabs.insert(at + 1, state);
+        Some(id)
+    }
+
     /// D-11: an external agent's tab the user acts in becomes a user tab,
     /// at the end of the user group. False for every other tab.
     pub fn take_over(&mut self, id: TabId) -> bool {
@@ -471,6 +484,27 @@ mod tests {
         assert_eq!(m.order().last(), Some(&a3));
         assert_eq!(m.get(a3).unwrap().owner, TabOwner::Agent(9));
         let _ = (users, agents);
+    }
+
+    #[test]
+    fn open_linked_sits_beside_its_opener_and_keeps_the_owner() {
+        let (mut m, users, agents) = model_with_agents();
+        m.get_mut(agents[0]).unwrap().external = true;
+        let before = m.active_id();
+        let mine = m.open_linked(users[0]).unwrap();
+        let theirs = m.open_linked(agents[0]).unwrap();
+        assert_eq!(
+            m.order(),
+            vec![users[0], mine, users[1], agents[0], theirs, agents[1]]
+        );
+        assert_eq!(m.get(mine).unwrap().owner, TabOwner::User);
+        assert_eq!(
+            m.get(theirs).unwrap().owner,
+            m.get(agents[0]).unwrap().owner
+        );
+        assert!(m.get(theirs).unwrap().external);
+        assert_eq!(m.active_id(), before);
+        assert_eq!(m.open_linked(TabId(u64::MAX)), None);
     }
 
     #[test]

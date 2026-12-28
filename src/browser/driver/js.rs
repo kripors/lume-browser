@@ -15,8 +15,8 @@ use tao::window::Window;
 use super::super::tabs::TabId;
 use super::{
     ClickOutcome, DriverError, ExtractLimits, Extracted, FillOutcome, NAV_TIMEOUT_DEFAULT,
-    NavOutcome, PageDriver, RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT, RefId, ScrollOutcome,
-    ScrollTarget, Snapshot, WAIT_POLL_INTERVAL, WaitCondition, clamp_extract_limit,
+    NavOutcome, OPENED_TAB_HINT, PageDriver, RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT, RefId,
+    ScrollOutcome, ScrollTarget, Snapshot, WAIT_POLL_INTERVAL, WaitCondition, clamp_extract_limit,
     clamp_wait_timeout, decode_envelope, decode_extract, decode_snapshot, navigation_url_allowed,
     strip_fragment,
 };
@@ -225,6 +225,8 @@ pub struct DriverShared {
     /// every command drain; caller-side trusted gate reads it, and the
     /// main thread re-checks the model itself before posting.
     active: Mutex<Option<TabId>>,
+    /// When each tab's page last opened another tab.
+    opened_tab: Mutex<HashMap<TabId, Instant>>,
     /// Per-session bridge generation cells (Plan 02 revocation): the
     /// map lock is taken only to fetch the cell; reads are lock-free
     /// atomic loads, so the drain never takes the bridge registry lock.
@@ -287,6 +289,16 @@ impl DriverShared {
     }
     pub fn active(&self) -> Option<TabId> {
         *self.active.lock().unwrap()
+    }
+    pub fn note_opened_tab(&self, opener: TabId) {
+        self.opened_tab
+            .lock()
+            .unwrap()
+            .insert(opener, Instant::now());
+    }
+    fn opened_tab_since(&self, opener: TabId, since: Instant) -> bool {
+        let opened = self.opened_tab.lock().unwrap();
+        opened.get(&opener).is_some_and(|t| *t >= since)
     }
     pub fn is_driven(&self, tab: TabId) -> bool {
         self.in_flight
@@ -1392,9 +1404,13 @@ impl PageDriver for JsPageDriver {
         let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let href_before = self.top_href(tab, Duration::from_secs(3));
         let call = format!("click({})", serde_json::to_string(&r.0).unwrap());
+        let started = Instant::now();
         let body = self.dispatch(tab, self.verb_script(call))?;
         let mut outcome: ClickOutcome = self.decode_verb(&body)?;
-        if !self.wait_for_evidence(tab, href_before) && outcome.hint.is_none() {
+        let evidence = self.wait_for_evidence(tab, href_before);
+        if self.shared.opened_tab_since(tab, started) {
+            outcome.hint = Some(OPENED_TAB_HINT.into());
+        } else if !evidence && outcome.hint.is_none() {
             outcome.hint = Some(RETRY_TRUSTED_HINT.into());
         }
         Ok(outcome)

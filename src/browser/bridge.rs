@@ -29,6 +29,8 @@ use super::tabs::{TabId, TabOwner};
 
 pub const MAX_CONNECTIONS: usize = 8;
 pub const MAX_INFLIGHT: usize = 4;
+/// Agent tabs open at once, across sessions (D-04).
+pub const MAX_AGENT_TABS: usize = 5;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_LINE: usize = 256 * 1024;
 /// A client that stops reading for this long loses its connection.
@@ -259,7 +261,7 @@ impl CreateLimiter {
     ) -> Result<(), BridgeError> {
         let mut outstanding = self.outstanding.lock().unwrap();
         let tabs = windows.tabs();
-        if agent_tab_count(&tabs) + *outstanding >= 5 {
+        if agent_tab_count(&tabs) + *outstanding >= MAX_AGENT_TABS {
             return Err(limit_error(kind, &tabs, live));
         }
         *outstanding += 1;

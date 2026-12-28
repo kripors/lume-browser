@@ -46,6 +46,8 @@ pub const TRUNCATED_HINT: &str = "scroll or scope";
 /// evidence shortly after dispatch. Advisory only — the driver never
 /// escalates to trusted input on its own (trusted = in-process NSEvents, 02-04).
 pub const RETRY_TRUSTED_HINT: &str = "retry_trusted";
+/// The click opened a tab; the page itself may show no change.
+pub const OPENED_TAB_HINT: &str = "opened_new_tab";
 /// No-effect heuristic window (RESEARCH Assumption A3): after a synthetic
 /// click/fill the host waits this long on the caller thread, then reads
 /// the prelude's evidence observer (mutation/focus/value/navigation).

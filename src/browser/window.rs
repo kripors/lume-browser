@@ -72,6 +72,64 @@ fn suppress_page_focus(wv: &objc2_web_kit::WKWebView, suppress: bool) {
     }
 }
 
+/// Configuration WebKit hands over for a page-opened window; the new
+/// webview must be built from it to keep `window.opener`.
+#[cfg(target_os = "macos")]
+type PopupConfig = objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>;
+#[cfg(not(target_os = "macos"))]
+type PopupConfig = std::convert::Infallible;
+
+/// Schemes a page may load at top level.
+fn page_may_load(url: &str) -> bool {
+    ["http://", "https://", "file://", "about:", "data:", "blob:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Webviews whose page called `window.close()`, drained by `poll`.
+    static CLOSED_BY_PAGE: std::cell::RefCell<Vec<objc2::rc::Retained<objc2_web_kit::WKWebView>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// wry's UI delegate ignores `window.close()`, which would leave sign-in
+/// popups open for good. Adds the missing method to its class.
+#[cfg(target_os = "macos")]
+fn watch_page_close(wv: &objc2_web_kit::WKWebView) {
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    unsafe extern "C-unwind" fn did_close(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        wv: *mut objc2_web_kit::WKWebView,
+    ) {
+        if let Some(wv) = unsafe { objc2::rc::Retained::retain(wv) } {
+            CLOSED_BY_PAGE.with_borrow_mut(|closed| closed.push(wv));
+        }
+    }
+    let Some(delegate) = (unsafe { wv.UIDelegate() }) else {
+        return;
+    };
+    let object: &AnyObject = (*delegate).as_ref();
+    let class: *const AnyClass = object.class();
+    unsafe {
+        let imp: Imp = std::mem::transmute::<
+            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut objc2_web_kit::WKWebView),
+            Imp,
+        >(did_close);
+        // No-op once added. WebKit caches which methods a delegate has
+        // when it is set, so set it again.
+        objc2::ffi::class_addMethod(
+            class.cast_mut(),
+            objc2::sel!(webViewDidClose:),
+            imp,
+            c"v@:@".as_ptr(),
+        );
+        wv.setUIDelegate(None);
+        wv.setUIDelegate(Some(&delegate));
+    }
+}
+
 const CHROME_HTML: &str = include_str!("../../ui/chrome.html");
 const CHROME_CSS: &str = include_str!("../../ui/chrome.css");
 const CHROME_JS: &str = include_str!("../../ui/chrome.js");
@@ -333,6 +391,10 @@ struct PageRuntime {
     restore_scroll: Option<f64>,
     /// Last bridge call touching this tab (agent stacking/park clock).
     bridge_last: Option<Instant>,
+    /// Last real click or key press in the page.
+    user_last: Option<Instant>,
+    /// The tab whose page opened this one.
+    opener: Option<TabId>,
     /// Currently stacked un-hidden below the active page (agent tabs).
     stacked: bool,
 }
@@ -802,7 +864,7 @@ impl Shared {
             (state.window.clone(), state.size, id)
         };
         let window = window?;
-        match self.create_page(&window, size, id) {
+        match self.create_page(&window, size, id, None) {
             Ok(view) => {
                 let _ = view.set_visible(true);
                 if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
@@ -847,7 +909,7 @@ impl Shared {
             (state.window.clone(), state.size, id)
         };
         let window = window?;
-        match self.create_page(&window, size, id) {
+        match self.create_page(&window, size, id, None) {
             Ok(view) => {
                 let _ = view.set_visible(false);
                 if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
@@ -872,7 +934,134 @@ impl Shared {
         Some(id)
     }
 
-    fn create_page(&self, window: &Window, size: PhysicalSize<u32>, id: TabId) -> Result<WebView> {
+    /// A page asked for a new window (`target=_blank`, `window.open`): it
+    /// becomes a tab beside `opener`, with the same owner. WebKit loads
+    /// the URL itself. In front only when the user, not an agent, acted
+    /// last in the tab they are viewing (D-06).
+    /// shortcut: a sleeping opener loses its link to the popup; exempt it
+    /// from sleep if long sign-ins break.
+    fn open_linked_tab(
+        &self,
+        opener: TabId,
+        url: &str,
+        features: wry::NewWindowFeatures,
+    ) -> wry::NewWindowResponse {
+        use wry::NewWindowResponse::Deny;
+        if !url.is_empty() && !page_may_load(url) {
+            return Deny;
+        }
+        let (window, size, id, in_front) = {
+            let mut state = self.0.lock().unwrap();
+            let Some(window) = state.window.clone() else {
+                return Deny;
+            };
+            let Some(for_agent) = state.model.get(opener).map(|t| !t.owner.is_user()) else {
+                return Deny;
+            };
+            let agent_tabs = state.model.tabs().iter().filter(|t| !t.owner.is_user());
+            if for_agent && agent_tabs.count() >= super::bridge::MAX_AGENT_TABS {
+                return Deny;
+            }
+            let agent_acted_last = state.pages.get(&opener).is_some_and(|p| {
+                p.bridge_last > p.user_last
+                    && p.bridge_last
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            });
+            let in_front = state.model.active_id() == Some(opener) && !agent_acted_last;
+            let Some(id) = state.model.open_linked(opener) else {
+                return Deny;
+            };
+            state.pages.insert(
+                id,
+                PageRuntime {
+                    opener: Some(opener),
+                    bridge_last: for_agent.then(Instant::now),
+                    ..PageRuntime::default()
+                },
+            );
+            (window, state.size, id, in_front)
+        };
+        #[cfg(target_os = "macos")]
+        let config = Some(features.opener.target_configuration);
+        #[cfg(not(target_os = "macos"))]
+        let config = {
+            let _ = features;
+            None
+        };
+        let view = match self.create_page(&window, size, id, config) {
+            Ok(view) => view,
+            Err(e) => {
+                self.log_create_error("failed to create linked tab webview", e);
+                let mut state = self.0.lock().unwrap();
+                state.pages.remove(&id);
+                state.model.close(id);
+                return Deny;
+            }
+        };
+        let _ = view.set_visible(false);
+        #[cfg(target_os = "macos")]
+        let response = {
+            use wry::WebViewExtMacOS;
+            let webview = view.webview();
+            watch_page_close(&webview);
+            wry::NewWindowResponse::Create {
+                webview: objc2::rc::Retained::into_super(webview),
+            }
+        };
+        // shortcut: no window.opener here; return the platform webview when Windows/Linux ship.
+        #[cfg(not(target_os = "macos"))]
+        let response = {
+            let _ = view.load_url(url);
+            Deny
+        };
+        if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+            page.view = Some(view);
+        }
+        self.0.lock().unwrap().driver_shared.note_opened_tab(opener);
+        if url.starts_with("http") {
+            self.mark_loading(id, url);
+        }
+        if in_front {
+            self.activate_tab(id);
+        } else {
+            self.restack_agent_tabs();
+            self.emit_tabs();
+            self.mark_dirty();
+        }
+        response
+    }
+
+    /// `window.close()` in a tab a page opened: back to the opener if the
+    /// user was viewing it. Tabs the user opened never close themselves.
+    #[cfg(target_os = "macos")]
+    fn close_page_closed_tabs(&self) {
+        // A view without a window belongs to an already closed tab.
+        let closed = CLOSED_BY_PAGE.take();
+        for wv in closed.into_iter().filter(|wv| wv.window().is_some()) {
+            let Some(id) = self.tab_of_view(objc2::rc::Retained::into_super(wv.clone())) else {
+                // Another window's tab.
+                CLOSED_BY_PAGE.with_borrow_mut(|closed| closed.push(wv));
+                continue;
+            };
+            let opener = self.0.lock().unwrap().pages.get(&id).and_then(|p| p.opener);
+            let Some(opener) = opener else { continue };
+            if self.active_id() == Some(id) && self.tab(opener) {
+                self.activate_tab(opener);
+            }
+            self.close_tab(id);
+        }
+    }
+
+    /// `popup`: set when a page opened this tab; WebKit then loads it.
+    fn create_page(
+        &self,
+        window: &Window,
+        size: PhysicalSize<u32>,
+        id: TabId,
+        popup: Option<PopupConfig>,
+    ) -> Result<WebView> {
+        let blank = popup.is_none();
+        let linked = self.clone();
         let started = self.clone();
         let finished = self.clone();
         let title = self.clone();
@@ -882,16 +1071,33 @@ impl Shared {
         // D-15: all tabs of one private window share its non-persistent store. WebKit
         // only honours the store at creation time, so it rides in a fresh configuration.
         #[cfg(target_os = "macos")]
-        let builder = match self.0.lock().unwrap().private_store.clone() {
-            Some(store) => {
-                use wry::WebViewBuilderExtMacos;
-                let mtm = objc2::MainThreadMarker::new()
-                    .ok_or_else(|| anyhow::anyhow!("page webview created off the main thread"))?;
-                let config = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
-                unsafe { config.setWebsiteDataStore(&store) };
-                builder.with_webview_configuration(config)
+        let builder = {
+            use objc2_web_kit::{WKUserContentController, WKWebViewConfiguration};
+            use wry::WebViewBuilderExtMacos;
+            let mtm = objc2::MainThreadMarker::new()
+                .ok_or_else(|| anyhow::anyhow!("page webview created off the main thread"))?;
+            let store = self.0.lock().unwrap().private_store.clone();
+            match (popup, store) {
+                (Some(config), _) => {
+                    // The opener's store rides along, but so does its content
+                    // controller, whose messages would reach the wrong tab.
+                    unsafe {
+                        config.setUserContentController(&WKUserContentController::new(mtm));
+                    }
+                    builder.with_webview_configuration(config)
+                }
+                (None, Some(store)) => {
+                    let config = unsafe { WKWebViewConfiguration::new(mtm) };
+                    unsafe { config.setWebsiteDataStore(&store) };
+                    builder.with_webview_configuration(config)
+                }
+                (None, None) => builder,
             }
-            None => builder,
+        };
+        let builder = if blank {
+            builder.with_html(NEW_TAB_HTML)
+        } else {
+            builder
         };
         // macOS: page world gets ONLY the minimal closed-shadow
         // recorder; the driver prelude runs in the isolated content
@@ -907,13 +1113,9 @@ impl Shared {
                 .with_initialization_script(EDITED_JS)
                 // No with_background_color: on macOS wry then turns off WebKit's own
                 // white canvas, and unstyled pages go black-on-dark in dark mode.
-                .with_html(NEW_TAB_HTML)
-                .with_navigation_handler(|url| {
-                    url.starts_with("http://")
-                        || url.starts_with("https://")
-                        || url.starts_with("file://")
-                        || url.starts_with("about:")
-                        || url.starts_with("data:")
+                .with_navigation_handler(|url| page_may_load(&url))
+                .with_new_window_req_handler(move |url, features| {
+                    linked.open_linked_tab(id, &url, features)
                 })
                 .with_document_title_changed_handler(move |t| title.on_title_changed(id, t))
                 .with_on_page_load_handler(move |event, url| match event {
@@ -935,6 +1137,13 @@ impl Shared {
             use wry::WebViewExtMacOS;
             install_driver_world(&view);
             suppress_page_focus(&view.webview(), self.active_id() != Some(id));
+            // Popup blocker: window.open needs a click or key press.
+            unsafe {
+                view.webview()
+                    .configuration()
+                    .preferences()
+                    .setJavaScriptCanOpenWindowsAutomatically(false);
+            }
         }
         Ok(view)
     }
@@ -1163,6 +1372,9 @@ impl Shared {
         let shared = self.clone();
         let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
             if let Some(id) = shared.tab_of_event(unsafe { event.as_ref() }) {
+                if let Some(page) = shared.0.lock().unwrap().pages.get_mut(&id) {
+                    page.user_last = Some(Instant::now());
+                }
                 shared.take_over(id);
             }
             event.as_ptr()
@@ -1193,30 +1405,9 @@ impl Shared {
     /// slept tab paints without waiting on the network (busy links made it seconds).
     fn load_into(&self, id: TabId, url: String, from_cache: bool) {
         let is_active = self.active_id() == Some(id);
-        {
-            let mut state = self.0.lock().unwrap();
-            let Some(tab) = state.model.get_mut(id) else {
-                return;
-            };
-            tab.url = url.clone();
-            tab.secure = is_secure(&url);
-            tab.loading = true;
-            tab.favicon = None;
-            tab.title = url::Url::parse(&url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| display_url(&url));
-            if let Some(page) = state.pages.get_mut(&id) {
-                page.failed_url = None;
-                page.showing_error = false;
-                page.begin_load();
-            }
+        if !self.mark_loading(id, &url) {
+            return;
         }
-        self.0
-            .lock()
-            .unwrap()
-            .driver_shared
-            .note_nav_started(id, &url);
         self.with_page(id, |view| {
             if from_cache {
                 load_cached(view, &url);
@@ -1229,6 +1420,30 @@ impl Shared {
             self.emit_active();
         }
         self.mark_dirty();
+    }
+
+    /// Tab, page and driver state for a load of `url` that starts now.
+    /// False when the tab is gone.
+    fn mark_loading(&self, id: TabId, url: &str) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let Some(tab) = state.model.get_mut(id) else {
+            return false;
+        };
+        tab.url = url.to_string();
+        tab.secure = is_secure(url);
+        tab.loading = true;
+        tab.favicon = None;
+        tab.title = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| display_url(url));
+        if let Some(page) = state.pages.get_mut(&id) {
+            page.failed_url = None;
+            page.showing_error = false;
+            page.begin_load();
+        }
+        state.driver_shared.note_nav_started(id, url);
+        true
     }
 
     fn reload_tab(&self, id: TabId) {
@@ -1538,7 +1753,7 @@ impl Shared {
             )
         };
         let Some(window) = window else { return };
-        match self.create_page(&window, size, id) {
+        match self.create_page(&window, size, id, None) {
             Ok(view) => {
                 let _ = view.set_visible(false);
                 let mut state = self.0.lock().unwrap();
@@ -2282,6 +2497,8 @@ impl Shared {
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
         self.park_due_agent_tabs();
+        #[cfg(target_os = "macos")]
+        self.close_page_closed_tabs();
         self.run_driver_commands();
         #[cfg(debug_assertions)]
         if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {
