@@ -105,6 +105,8 @@ pub struct BridgeCtx {
     pub no_wake: bool,
     pub session: u64,
     pub access: BridgeAccess,
+    /// External sessions reach only tabs they own (D-10, D-11).
+    pub external: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1219,6 +1221,7 @@ mod tests {
             no_wake: true,
             session: 7,
             access: BridgeAccess::PageOps,
+            external: false,
         };
         assert!(shared.bridge_refusal(&ctx).is_none());
         shared.revoke_bridge_session(7);

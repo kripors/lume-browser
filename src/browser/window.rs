@@ -825,10 +825,18 @@ impl Shared {
     /// Bridge agent tab (D-06): appended, never activated, no address
     /// focus. Load is fire-and-forget; returns the id immediately.
     /// Hidden until the first bridge call restacks it (Task 3 state).
-    fn open_background_tab(&self, owner_session: u64, url: Option<String>) -> Option<TabId> {
+    fn open_background_tab(
+        &self,
+        owner_session: u64,
+        url: Option<String>,
+        external: bool,
+    ) -> Option<TabId> {
         let (window, size, id) = {
             let mut state = self.0.lock().unwrap();
             let id = state.model.open_background(owner_session);
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.external = external;
+            }
             state.pages.insert(
                 id,
                 PageRuntime {
@@ -1077,8 +1085,102 @@ impl Shared {
         }
     }
 
+    /// D-11: the user acted in an external agent's tab, so it is theirs
+    /// from now on. Runs before the action lands: the bridge tab mirror
+    /// must stop listing the tab before its URL or content can change.
+    fn take_over(&self, id: TabId) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if !state.model.take_over(id) {
+                return;
+            }
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.stacked = false;
+                page.bridge_last = None;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        self.with_cloned_wkwebview(id, |wv| set_occlusion_detection(wv, true));
+        self.emit_tabs();
+        self.mark_dirty();
+    }
+
+    /// The tab whose page webview is `view` or contains it.
+    #[cfg(target_os = "macos")]
+    fn tab_of_view(&self, view: objc2::rc::Retained<objc2_app_kit::NSView>) -> Option<TabId> {
+        use wry::WebViewExtMacOS;
+        let state = self.0.lock().unwrap();
+        let mut next = Some(view);
+        while let Some(view) = next {
+            let hit = state.pages.iter().find(|(_, page)| {
+                page.view
+                    .as_ref()
+                    .is_some_and(|v| std::ptr::addr_eq(&*v.webview(), &*view))
+            });
+            if let Some((id, _)) = hit {
+                return Some(*id);
+            }
+            next = unsafe { view.superview() };
+        }
+        None
+    }
+
+    /// The tab a real click or key press is about to reach, if any.
+    #[cfg(target_os = "macos")]
+    fn tab_of_event(&self, event: &objc2_app_kit::NSEvent) -> Option<TabId> {
+        use objc2_app_kit::{NSEventModifierFlags, NSEventType, NSView};
+        let window = event.window(objc2::MainThreadMarker::new()?)?;
+        let view = if event.r#type() == NSEventType::KeyDown {
+            let flags = event.modifierFlags();
+            let key = event
+                .charactersIgnoringModifiers()
+                .and_then(|s| s.to_string().chars().next());
+            if !super::shortcuts::key_acts_on_page(
+                event.keyCode(),
+                key,
+                flags.contains(NSEventModifierFlags::Command),
+                flags.contains(NSEventModifierFlags::Shift),
+            ) {
+                return None;
+            }
+            window.firstResponder()?.downcast::<NSView>().ok()?
+        } else {
+            let content = window.contentView()?;
+            let parent = unsafe { content.superview() }?;
+            content.hitTest(parent.convertPoint_fromView(event.locationInWindow(), None))?
+        };
+        self.tab_of_view(view)
+    }
+
+    /// Sees only events the app dequeues, so real user input: agent
+    /// input goes straight to the webview (driver/trusted.rs), and a
+    /// page cannot forge one.
+    /// shortcut: misses input with no click or key in the page (file
+    /// drop, Edit > Paste by mouse, dictation); add when Phase 5 gates land.
+    #[cfg(target_os = "macos")]
+    fn watch_user_input(&self) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        use objc2_app_kit::{NSEvent, NSEventMask};
+        let shared = self.clone();
+        let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+            if let Some(id) = shared.tab_of_event(unsafe { event.as_ref() }) {
+                shared.take_over(id);
+            }
+            event.as_ptr()
+        });
+        unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown
+                    | NSEventMask::RightMouseDown
+                    | NSEventMask::OtherMouseDown
+                    | NSEventMask::KeyDown,
+                &handler,
+            )
+        }
+    }
+
     fn navigate(&self, input: &str) {
         let Some(id) = self.active_id() else { return };
+        self.take_over(id);
         let url = resolve_input(input);
         self.navigate_to(id, url);
     }
@@ -1678,6 +1780,7 @@ impl Shared {
             }
             ChromeCommand::Back => {
                 if let Some(id) = self.active_id() {
+                    self.take_over(id);
                     self.with_page(id, |v| {
                         let _ = v.go_back();
                     });
@@ -1685,6 +1788,7 @@ impl Shared {
             }
             ChromeCommand::Forward => {
                 if let Some(id) = self.active_id() {
+                    self.take_over(id);
                     self.with_page(id, |v| {
                         let _ = v.go_forward();
                     });
@@ -1938,7 +2042,8 @@ impl Shared {
                                 Some(super::driver::DriverError::TabAsleep)
                             }
                             Some(t)
-                                if ctx.access == super::driver::js::BridgeAccess::Close
+                                if (ctx.external
+                                    || ctx.access == super::driver::js::BridgeAccess::Close)
                                     && t.owner != super::tabs::TabOwner::Agent(ctx.session) =>
                             {
                                 Some(super::driver::DriverError::TabNotFound)
@@ -2051,7 +2156,8 @@ impl Shared {
         for cmd in tab_ready {
             let result = match &cmd.tab_cmd {
                 Some(super::driver::js::TabCmd::OpenBackground { owner_session, url }) => {
-                    match self.open_background_tab(*owner_session, url.clone()) {
+                    let external = cmd.bridge_ctx.is_some_and(|c| c.external);
+                    match self.open_background_tab(*owner_session, url.clone(), external) {
                         Some(id) => Ok(id.0.to_string()),
                         None => Err(super::driver::DriverError::TabNotFound),
                     }
@@ -2455,10 +2561,16 @@ pub struct BrowserWindow {
     window: Arc<Window>,
     shared: Shared,
     writer: Option<SessionWriter>,
+    #[cfg(target_os = "macos")]
+    input_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
 }
 
 impl Drop for BrowserWindow {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(monitor) = self.input_monitor.take() {
+            unsafe { objc2_app_kit::NSEvent::removeMonitor(&monitor) };
+        }
         // Quit path: flush the debounced snapshot before the writer joins,
         // so relaunch sees the last state (kill -9 bound: ~1s, see session.rs).
         self.shared.flush_pending();
@@ -2550,11 +2662,18 @@ impl BrowserWindow {
             private: kind == WindowKind::Private,
         });
 
+        // Private windows never hold agent tabs (D-02).
+        #[cfg(target_os = "macos")]
+        let input_monitor = (kind == WindowKind::Normal)
+            .then(|| shared.watch_user_input())
+            .flatten();
         let win = Self {
             kind,
             window,
             shared,
             writer,
+            #[cfg(target_os = "macos")]
+            input_monitor,
         };
         if kind == WindowKind::Private {
             win.shared.open_tab(false);
@@ -2708,7 +2827,9 @@ impl BrowserWindow {
                 "An external agent (for example Claude Code in a terminal) will act \
                  with your own logins across the tabs it creates. Approvals do not \
                  exist yet: the agent can open pages and follow page instructions \
-                 without asking you first. Turning this off stops access immediately.",
+                 without asking you first. A tab becomes yours, and the agent loses \
+                 it, when you click, type or navigate in it. Turning this off stops \
+                 access immediately.",
             ));
             alert.addButtonWithTitle(&NSString::from_str("Allow"));
             alert.addButtonWithTitle(&NSString::from_str("Cancel"));

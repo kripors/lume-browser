@@ -988,6 +988,7 @@ fn ctx_for(kind: SessionKind, generation: u64, access: BridgeAccess, no_wake: bo
         no_wake,
         session: kind.session(),
         access,
+        external: kind.is_external(),
     }
 }
 
@@ -1122,6 +1123,19 @@ fn dispatch(
     }
 }
 
+/// The user may take an external agent's tab over while a call runs
+/// (D-11): its result, or error, may then describe the user's page.
+fn recheck_owner(
+    windows: &Arc<dyn BridgeWindows>,
+    kind: SessionKind,
+    tab: TabId,
+) -> Result<(), BridgeError> {
+    if kind.is_external() {
+        resolve_tab(kind, &windows.tabs(), tab, Access::PageOps)?;
+    }
+    Ok(())
+}
+
 fn dispatch_inner(
     windows: &Arc<dyn BridgeWindows>,
     limiter: &Arc<CreateLimiter>,
@@ -1184,7 +1198,9 @@ fn dispatch_inner(
                 BridgeAccess::PageOps,
                 info.owner.is_user(),
             );
-            let snap = windows.snapshot(tab, ctx)?;
+            let snap = windows.snapshot(tab, ctx);
+            recheck_owner(windows, kind, tab)?;
+            let snap = snap?;
             Ok((
                 serde_json::to_value(&snap).unwrap_or(Value::Null),
                 CurrentUpdate::Keep,
@@ -1258,8 +1274,9 @@ fn dispatch_inner(
                 BridgeAccess::PageOps,
                 info.owner.is_user(),
             );
-            let value = windows.page_op(tab, ctx, op)?;
-            Ok((value, CurrentUpdate::Keep))
+            let value = windows.page_op(tab, ctx, op);
+            recheck_owner(windows, kind, tab)?;
+            Ok((value?, CurrentUpdate::Keep))
         }
         "close_tab" => {
             let tab = pick_tab(req, current)?;
@@ -1573,6 +1590,39 @@ mod tests {
             0,
             "connection must drop after 2nd hello"
         );
+    }
+
+    #[test]
+    fn takeover_during_a_call_hides_its_result_from_external_only() {
+        for (kind, hidden) in [
+            (SessionKind::External { session: 5 }, true),
+            (SessionKind::Launched { session: 5 }, false),
+        ] {
+            let (fake, state) = direct_fake(vec![bt(3, TabOwner::Agent(5), false)]);
+            let windows: Arc<dyn BridgeWindows> = fake;
+            state.slow_ms.store(200, Ordering::Relaxed);
+            let taker = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(60));
+                    state.tabs.lock().unwrap()[0].owner = TabOwner::User;
+                })
+            };
+            let req =
+                json!({"id":1,"tool":"navigate","args":{"tab":3,"url":"https://example.com/"}});
+            let (v, _) = dispatch(
+                &windows,
+                &Arc::new(CreateLimiter::default()),
+                &LiveSessions::default(),
+                kind,
+                &req,
+                None,
+                1,
+            );
+            taker.join().unwrap();
+            assert_eq!(v["error"]["code"] == "tab_not_found", hidden, "{v}");
+            assert_eq!(v.to_string().contains("example.com"), !hidden, "{v}");
+        }
     }
 
     #[test]

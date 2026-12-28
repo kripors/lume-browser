@@ -67,6 +67,8 @@ pub struct TabState {
     pub last_active_at: Instant,
     pub scroll_y: f64,
     pub favicon_bytes: Vec<u8>,
+    /// Created by an external agent: user input takes it over (D-11).
+    pub external: bool,
 }
 
 impl TabState {
@@ -87,6 +89,7 @@ impl TabState {
             scroll_y: 0.0,
             favicon_bytes: Vec::new(),
             owner: TabOwner::User,
+            external: false,
         }
     }
 
@@ -184,6 +187,20 @@ impl TabModel {
         state.owner = TabOwner::Agent(owner_session);
         self.tabs.push(state);
         id
+    }
+
+    /// D-11: an external agent's tab the user acts in becomes a user tab,
+    /// at the end of the user group. False for every other tab.
+    pub fn take_over(&mut self, id: TabId) -> bool {
+        let Some(from) = self.index_of(id).filter(|i| self.tabs[*i].external) else {
+            return false;
+        };
+        let mut tab = self.tabs.remove(from);
+        tab.owner = TabOwner::User;
+        tab.external = false;
+        let to = self.end_of_user_group();
+        self.tabs.insert(to, tab);
+        true
     }
 
     /// Removes a tab. Returns the newly active tab when the closed tab was
@@ -463,6 +480,20 @@ mod tests {
         assert_eq!(m.close(users[1]), Some(Some(users[0])));
         assert_eq!(m.get(m.active_id().unwrap()).unwrap().owner, TabOwner::User);
         let _ = agents;
+    }
+
+    #[test]
+    fn take_over_moves_only_external_tabs_to_the_user_group() {
+        let (mut m, users, agents) = model_with_agents();
+        m.get_mut(agents[1]).unwrap().external = true;
+        m.activate(agents[1]);
+        assert!(!m.take_over(users[0]));
+        assert!(!m.take_over(agents[0]), "launched agents keep their tab");
+        assert!(m.take_over(agents[1]));
+        assert_eq!(m.order(), vec![users[0], users[1], agents[1], agents[0]]);
+        assert_eq!(m.get(agents[1]).unwrap().owner, TabOwner::User);
+        assert_eq!(m.active_id(), Some(agents[1]));
+        assert!(!m.take_over(agents[1]), "already the user's");
     }
 
     #[test]

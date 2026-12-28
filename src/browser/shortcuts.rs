@@ -127,6 +127,24 @@ pub fn lookup(key: char, command: bool, shift: bool) -> Option<ShortcutAction> {
         .then_some(action)
 }
 
+/// Whether a key pressed with a page focused acts on that page (D-11).
+/// Scrolling, Esc, copy and app shortcuts only look at it. `key_code` is
+/// the macOS virtual key code, `key` the character without modifiers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn key_acts_on_page(key_code: u16, key: Option<char>, command: bool, shift: bool) -> bool {
+    // Esc, Home, Page Up, End, Page Down, arrows.
+    if matches!(key_code, 53 | 115 | 116 | 119 | 121 | 123..=126) {
+        return false;
+    }
+    match key {
+        // ⌘C/⌘A copy; ⌘Q/⌘H/⌘M are the system's.
+        Some(c) if command => {
+            lookup(c, true, shift).is_none() && !"caqhm".contains(c.to_ascii_lowercase())
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +216,31 @@ mod tests {
         assert_eq!(lookup('0', true, false), Some(ActualSize));
         assert_eq!(lookup('n', true, true), Some(NewPrivateWindow));
         assert_eq!(lookup('/', true, false), Some(ToggleCheatSheet));
+    }
+
+    #[test]
+    fn typing_and_pasting_act_on_the_page_but_looking_does_not() {
+        for (code, key, command, shift, acts) in [
+            (0, Some('a'), false, false, true),
+            (36, Some('\r'), false, false, true),
+            (9, Some('v'), true, false, true),
+            (7, Some('x'), true, false, true),
+            (36, Some('\r'), true, false, true),
+            (0, None, false, false, true), // dead key
+            (8, Some('c'), true, false, false),
+            (18, Some('1'), true, false, false),
+            (13, Some('w'), true, false, false),
+            (12, Some('Q'), true, true, false),
+            (125, Some('\u{f701}'), false, false, false),
+            (121, None, false, false, false),
+            (53, Some('\u{1b}'), false, false, false),
+        ] {
+            assert_eq!(
+                key_acts_on_page(code, key, command, shift),
+                acts,
+                "code {code} key {key:?} command {command}"
+            );
+        }
     }
 
     #[test]
