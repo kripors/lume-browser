@@ -859,15 +859,25 @@ fn handle_connection(
         );
         let _ = w.flush();
     }
-    live_sessions.lock().unwrap().insert(session_id);
-    if kind.is_external()
-        && let Ok(shutdown_stream) = reader.get_ref().try_clone()
-    {
+    if kind.is_external() {
+        // No shutdown handle means toggle-off could not cut this
+        // connection, so refuse it.
+        let Ok(shutdown_stream) = reader.get_ref().try_clone() else {
+            return;
+        };
         external_conns
             .lock()
             .unwrap()
             .insert(session_id, shutdown_stream);
+        // Toggle-off drops the tokens BEFORE draining external_conns: a
+        // hello that raced it registers too late to be drained, but
+        // then finds its token gone here.
+        if !tokens.lock().unwrap().contains_key(token) {
+            external_conns.lock().unwrap().remove(&session_id);
+            return;
+        }
     }
+    live_sessions.lock().unwrap().insert(session_id);
     let mut conn = ConnectionState {
         kind,
         current: None,

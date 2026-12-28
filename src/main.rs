@@ -428,11 +428,7 @@ fn main() -> Result<()> {
                                 .or_else(|| windows.last())
                             {
                                 Some(win) => win.confirm_external_access(confirm_tx.clone()),
-                                None => {
-                                    confirm_pending = false;
-                                    external_on = apply_external(true, &windows, &bridge_server);
-                                    external_item.set_checked(external_on);
-                                }
+                                None => confirm_pending = false,
                             }
                         }
                         continue;
