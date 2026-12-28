@@ -43,6 +43,23 @@ use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_fact
 
 pub const CHROME_HEIGHT: u32 = 80;
 
+/// Idle time after the last bridge call before an agent tab parks
+/// (hidden, occlusion detection on) — measured in the addendum.
+pub const AGENT_PARK_IDLE: Duration = Duration::from_secs(30);
+
+/// Private WebKit occlusion switch, sent to the WKWebView ONLY (never
+/// the NSWindow), behind respondsToSelector:.
+#[cfg(target_os = "macos")]
+fn set_occlusion_detection(wv: &objc2_web_kit::WKWebView, enabled: bool) {
+    use objc2_foundation::NSObjectProtocol;
+    let sel = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+    if wv.respondsToSelector(sel) {
+        let _: () = unsafe {
+            objc2::msg_send![wv, _setWindowOcclusionDetectionEnabled: enabled]
+        };
+    }
+}
+
 const CHROME_HTML: &str = include_str!("../../ui/chrome.html");
 const CHROME_CSS: &str = include_str!("../../ui/chrome.css");
 const CHROME_JS: &str = include_str!("../../ui/chrome.js");
@@ -302,6 +319,10 @@ struct PageRuntime {
     last_progress: f64,
     last_probe_at: Option<Instant>,
     restore_scroll: Option<f64>,
+    /// Last bridge call touching this tab (agent stacking/park clock).
+    bridge_last: Option<Instant>,
+    /// Currently stacked un-hidden below the active page (agent tabs).
+    stacked: bool,
 }
 
 struct State {
@@ -371,7 +392,12 @@ impl Shared {
     }
 
     fn build_snapshot(state: &State) -> SessionSnapshot {
-        let active = state.model.active_id();
+        // Agent tabs are never persisted/restored (D-01, Pitfall 6).
+        let active = state
+            .model
+            .active_tab()
+            .filter(|t| t.owner.is_user())
+            .map(|t| t.id);
         SessionSnapshot {
             window_id: state.window_id.clone(),
             active_tab_id: active.map(|i| i.0),
@@ -379,6 +405,7 @@ impl Shared {
                 .model
                 .tabs()
                 .iter()
+                .filter(|t| t.owner.is_user())
                 .enumerate()
                 .map(|(i, t)| TabRow {
                     tab_id: t.id.0,
@@ -464,6 +491,7 @@ impl Shared {
                     can_go_back: t.can_go_back,
                     can_go_forward: t.can_go_forward,
                     sleeping: t.sleeping,
+                    owner: t.owner.wire().to_string(),
                 })
                 .collect();
             (tabs, state.model.active_id().map(|id| id.0))
@@ -512,14 +540,138 @@ impl Shared {
         self.emit(&ChromeEvent::ZoomChanged { zoom });
     }
 
-    fn sync_visibility(&self) {
-        let state = self.0.lock().unwrap();
-        let active = state.model.active_id();
-        for (id, page) in &state.pages {
-            if let Some(view) = &page.view {
-                let _ = view.set_visible(Some(*id) == active);
-            }
+    /// Agent tab is "in work": driven/pending, or a bridge call <30 s ago.
+    fn agent_in_work(state: &State, tab: &super::tabs::TabState, now: Instant) -> bool {
+        if tab.owner.is_user() || tab.sleeping {
+            return false;
         }
+        if state.driver_shared.is_driven(tab.id)
+            || state.driver_pending.iter().any(|p| p.cmd.tab == tab.id)
+        {
+            return true;
+        }
+        state
+            .pages
+            .get(&tab.id)
+            .and_then(|p| p.bridge_last)
+            .is_some_and(|t| now.duration_since(t) < AGENT_PARK_IDLE)
+    }
+
+    fn sync_visibility(&self) {
+        let now = Instant::now();
+        let decisions: Vec<(TabId, bool)> = {
+            let state = self.0.lock().unwrap();
+            let active = state.model.active_id();
+            state
+                .model
+                .tabs()
+                .iter()
+                .map(|t| {
+                    let visible = Some(t.id) == active && !state.cheat_open
+                        || (!state.cheat_open && Self::agent_in_work(&state, t, now));
+                    (t.id, visible)
+                })
+                .collect()
+        };
+        for (id, visible) in decisions {
+            self.with_page(id, |view| {
+                let _ = view.set_visible(visible);
+            });
+        }
+        self.restack_agent_tabs();
+    }
+
+    /// In-work agent webviews: same bounds as the active page, ordered
+    /// below it, occlusion detection off (WKWebView only). Never
+    /// touches first responder. No State lock held across the calls.
+    fn restack_agent_tabs(&self) {
+        let now = Instant::now();
+        let (candidates, active, size, cheat_open) = {
+            let state = self.0.lock().unwrap();
+            let candidates = state
+                .model
+                .tabs()
+                .iter()
+                .filter(|t| Self::agent_in_work(&state, t, now) && Some(t.id) != state.model.active_id())
+                .map(|t| t.id)
+                .collect::<Vec<_>>();
+            (
+                candidates,
+                state.model.active_id(),
+                state.size,
+                state.cheat_open,
+            )
+        };
+        if cheat_open || candidates.is_empty() {
+            return;
+        }
+        for id in candidates {
+            self.with_page(id, |view| {
+                let _ = view.set_bounds(page_bounds(size));
+                let _ = view.set_visible(true);
+            });
+            #[cfg(target_os = "macos")]
+            if let Some(active_id) = active.filter(|a| *a != id) {
+                self.with_cloned_wkwebview(active_id, |active_wv| {
+                    self.with_cloned_wkwebview(id, |wv| {
+                        set_occlusion_detection(wv, false);
+                        if let Some(parent) = unsafe { wv.superview() } {
+                            parent.addSubview_positioned_relativeTo(
+                                wv,
+                                objc2_app_kit::NSWindowOrderingMode::Below,
+                                Some(active_wv),
+                            );
+                        }
+                    });
+                });
+            }
+            self.0.lock().unwrap().pages.entry(id).or_default().stacked = true;
+        }
+    }
+
+    /// Park idle agent tabs: hidden again, occlusion detection back on.
+    fn park_due_agent_tabs(&self) {
+        let now = Instant::now();
+        let due: Vec<TabId> = {
+            let state = self.0.lock().unwrap();
+            state
+                .model
+                .tabs()
+                .iter()
+                .filter(|t| {
+                    !t.owner.is_user()
+                        && state.pages.get(&t.id).is_some_and(|p| p.stacked)
+                        && !Self::agent_in_work(&state, t, now)
+                })
+                .map(|t| t.id)
+                .collect()
+        };
+        for id in due {
+            self.with_page(id, |view| {
+                let _ = view.set_visible(false);
+            });
+            #[cfg(target_os = "macos")]
+            self.with_cloned_wkwebview(id, |wv| set_occlusion_detection(wv, true));
+            self.0.lock().unwrap().pages.entry(id).or_default().stacked = false;
+        }
+    }
+
+    /// Next park deadline across stacked agent tabs (driven tabs excluded).
+    fn next_park_deadline(&self) -> Option<Instant> {
+        let state = self.0.lock().unwrap();
+        state
+            .model
+            .tabs()
+            .iter()
+            .filter(|t| !t.owner.is_user())
+            .filter_map(|t| {
+                let page = state.pages.get(&t.id)?;
+                if !page.stacked || state.driver_shared.is_driven(t.id) {
+                    return None;
+                }
+                page.bridge_last.map(|t0| t0 + AGENT_PARK_IDLE)
+            })
+            .min()
     }
 
     fn active_id(&self) -> Option<TabId> {
@@ -543,18 +695,23 @@ impl Shared {
     // ---- tab lifecycle ----
 
     fn open_tab(&self, focus_address: bool) {
-        let (window, size) = {
+        let _ = self.spawn_user_tab(focus_address);
+    }
+
+    fn spawn_user_tab(&self, focus_address: bool) -> Option<TabId> {
+        let (window, size, id) = {
             let mut state = self.0.lock().unwrap();
             let id = state.model.open();
             state.pages.insert(id, PageRuntime::default());
-            (state.window.clone(), state.size)
+            (state.window.clone(), state.size, id)
         };
-        let Some(id) = self.active_id() else { return };
-        let Some(window) = window else { return };
+        let window = window?;
         match self.create_page(&window, size, id) {
             Ok(view) => {
                 let _ = view.set_visible(true);
-                self.0.lock().unwrap().pages.get_mut(&id).unwrap().view = Some(view);
+                if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+                    page.view = Some(view);
+                }
             }
             Err(e) => self.log_create_error("failed to create tab webview", e),
         }
@@ -566,6 +723,50 @@ impl Shared {
             self.focus_address_js();
         }
         self.mark_dirty();
+        Some(id)
+    }
+
+    /// Bridge agent tab (D-06): appended, never activated, no address
+    /// focus. Load is fire-and-forget; returns the id immediately.
+    /// Hidden until the first bridge call restacks it (Task 3 state).
+    fn open_background_tab(
+        &self,
+        owner_session: u64,
+        url: Option<String>,
+    ) -> Option<TabId> {
+        let (window, size, id) = {
+            let mut state = self.0.lock().unwrap();
+            let id = state.model.open_background(owner_session);
+            state.pages.insert(
+                id,
+                PageRuntime {
+                    bridge_last: Some(Instant::now()),
+                    ..PageRuntime::default()
+                },
+            );
+            (state.window.clone(), state.size, id)
+        };
+        let window = window?;
+        match self.create_page(&window, size, id) {
+            Ok(view) => {
+                let _ = view.set_visible(false);
+                if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+                    page.view = Some(view);
+                }
+            }
+            Err(e) => {
+                self.log_create_error("failed to create agent tab webview", e);
+                return None;
+            }
+        }
+        // bridge_last is now: the creating call restacks it on return.
+        self.restack_agent_tabs();
+        if let Some(url) = url {
+            self.load_into(id, url, false);
+        }
+        self.emit_tabs();
+        self.mark_dirty();
+        Some(id)
     }
 
     fn create_page(&self, window: &Window, size: PhysicalSize<u32>, id: TabId) -> Result<WebView> {
@@ -632,10 +833,28 @@ impl Shared {
     }
 
     fn close_tab(&self, id: TabId) {
+        // D-06: closing the last USER tab while agent tabs remain opens
+        // a fresh activated user tab first — an agent tab never becomes
+        // active unbidden. The window closes only when no tab remains.
+        let needs_fresh_user = {
+            let state = self.0.lock().unwrap();
+            match state.model.get(id) {
+                None => return, // T-02-01: unknown ids never reach a wry call.
+                Some(t) if t.owner.is_user() => {
+                    let users = state.model.tabs().iter().filter(|t| t.owner.is_user()).count();
+                    let agents = state.model.tabs().iter().filter(|t| !t.owner.is_user()).count();
+                    users == 1 && agents > 0
+                }
+                Some(_) => false,
+            }
+        };
+        if needs_fresh_user {
+            let _ = self.spawn_user_tab(false);
+        }
         let outcome = {
             let mut state = self.0.lock().unwrap();
             if state.model.get(id).is_none() {
-                return; // T-02-01: unknown ids never reach a wry call.
+                return;
             }
             state.pages.remove(&id);
             state.model.close(id)
@@ -1228,6 +1447,7 @@ impl Shared {
         self.with_page(id, |view| {
             let _ = view.zoom(zoom_factor(snapped));
         });
+        self.restack_agent_tabs();
         self.emit_tabs();
         if self.active_id() == Some(id) {
             self.emit(&ChromeEvent::ZoomChanged { zoom: snapped });
@@ -1279,12 +1499,9 @@ impl Shared {
                 let _ = chrome.set_bounds(full_bounds(size));
             }
         }
-        // Child webviews stack page-over-chrome; hide the page so the grown chrome overlay is visible.
-        if let Some(id) = self.active_id() {
-            self.with_page(id, |view| {
-                let _ = view.set_visible(false);
-            });
-        }
+        // Child webviews stack page-over-chrome; hide pages (active and
+        // stacked agents alike) so the grown chrome overlay is visible.
+        self.sync_visibility();
         let rows = cheat_sheet_rows()
             .into_iter()
             .map(|r| ShortcutRow {
@@ -1311,11 +1528,7 @@ impl Shared {
             }
         }
         self.emit(&ChromeEvent::CheatSheetClosed);
-        if let Some(id) = self.active_id() {
-            self.with_page(id, |view| {
-                let _ = view.set_visible(true);
-            });
-        }
+        self.sync_visibility();
         if was_address_focus {
             self.focus_address_js();
         } else if let Some(id) = self.active_id() {
@@ -1646,16 +1859,42 @@ impl Shared {
             }
             ready.push(p.cmd);
         }
+        // Stamp the park clock for bridge commands BEFORE wake/restack
+        // so a woken agent tab restacks in this same pass, after
+        // wake_tab's sync_visibility (never before it).
+        {
+            let mut bridge_tabs: Vec<TabId> = Vec::new();
+            bridge_tabs.extend(keep.iter().filter(|p| p.cmd.bridge_ctx.is_some()).map(|p| p.cmd.tab));
+            bridge_tabs.extend(ready.iter().filter(|c| c.bridge_ctx.is_some()).map(|c| c.tab));
+            bridge_tabs.extend(trusted_ready.iter().filter(|c| c.bridge_ctx.is_some()).map(|c| c.tab));
+            bridge_tabs.extend(tab_ready.iter().filter(|c| c.bridge_ctx.is_some()).map(|c| c.tab));
+            if !bridge_tabs.is_empty() {
+                let mut state = self.0.lock().unwrap();
+                for tab in bridge_tabs {
+                    if let Some(page) = state.pages.get_mut(&tab) {
+                        page.bridge_last = Some(Instant::now());
+                    }
+                }
+            }
+        }
         for id in wake_ids {
             self.wake_tab(id);
         }
-        // Debug-only: release has no TabCmd path (senders are gated
-        // out in js.rs, so tab_ready is always empty there).
-        #[cfg(not(debug_assertions))]
-        let _ = tab_ready;
-        #[cfg(debug_assertions)]
+        self.restack_agent_tabs();
         for cmd in tab_ready {
             let result = match &cmd.tab_cmd {
+                Some(super::driver::js::TabCmd::OpenBackground {
+                    owner_session,
+                    url,
+                }) => match self.open_background_tab(*owner_session, url.clone()) {
+                    Some(id) => Ok(id.0.to_string()),
+                    None => Err(super::driver::DriverError::TabNotFound),
+                },
+                Some(super::driver::js::TabCmd::CloseTab { tab }) => {
+                    self.close_tab(*tab);
+                    Ok("ok".to_string())
+                }
+                #[cfg(debug_assertions)]
                 Some(super::driver::js::TabCmd::Open) => {
                     self.open_tab(false);
                     match self.active_id() {
@@ -1663,10 +1902,12 @@ impl Shared {
                         None => Err(super::driver::DriverError::TabNotFound),
                     }
                 }
+                #[cfg(debug_assertions)]
                 Some(super::driver::js::TabCmd::SetZoom(pct)) => {
                     self.set_zoom(cmd.tab, *pct);
                     Ok("ok".to_string())
                 }
+                #[cfg(debug_assertions)]
                 Some(super::driver::js::TabCmd::Activate(id)) => {
                     self.activate_tab(*id);
                     Ok("ok".to_string())
@@ -1768,6 +2009,7 @@ impl Shared {
 
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
+        self.park_due_agent_tabs();
         self.run_driver_commands();
         #[cfg(debug_assertions)]
         if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {
@@ -2218,6 +2460,8 @@ impl BrowserWindow {
                 let _ = view.set_bounds(page_bounds(size));
             }
         }
+        drop(state);
+        self.shared.restack_agent_tabs();
     }
 
     /// Window-bound PageDriver handle (per-window TabIds).

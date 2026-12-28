@@ -96,22 +96,44 @@ pub fn trusted_click_select_refused(tag: &str, in_select: bool) -> bool {
     tag == "select" || in_select
 }
 
-/// Debug-harness tab operations (02-04): executed on the main
-/// thread by window.rs so D-08 can be tested live. Gated to debug
-/// builds: release has no tab-command path at all (empty enum, the
-/// command field is always `None` there).
-#[cfg(debug_assertions)]
-#[derive(Clone)]
-pub enum TabCmd {
-    Open,
-    Activate(TabId),
-    /// Debug-harness zoom (percent) for Q6 calibration.
-    SetZoom(f64),
+/// Bridge stamp on every bridge-originated DriverCommand (Plan 02
+/// checks generation / no_wake at drain execution time). None for
+/// harness/debug commands, which behave exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeCtx {
+    pub generation: u64,
+    pub no_wake: bool,
+    pub session: u64,
+    pub access: BridgeAccess,
 }
 
-#[cfg(not(debug_assertions))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeAccess {
+    PageOps,
+    Close,
+}
+
+/// Host-side tab operations: executed on the main thread by
+/// window.rs. `OpenBackground`/`CloseTab` are the release bridge path
+/// (ungated); `Open`/`Activate`/`SetZoom` are debug-harness only and
+/// stay cfg-gated on the variants.
 #[derive(Clone)]
-pub enum TabCmd {}
+pub enum TabCmd {
+    OpenBackground {
+        owner_session: u64,
+        url: Option<String>,
+    },
+    CloseTab {
+        tab: TabId,
+    },
+    #[cfg(debug_assertions)]
+    Open,
+    #[cfg(debug_assertions)]
+    Activate(TabId),
+    /// Debug-harness zoom (percent) for Q6 calibration.
+    #[cfg(debug_assertions)]
+    SetZoom(f64),
+}
 
 pub struct DriverCommand {
     pub tab: TabId,
@@ -129,6 +151,8 @@ pub struct DriverCommand {
     /// isolated driver world (page-side repro scripts). Always false
     /// for driver verbs; in release no sender sets it.
     pub page_world: bool,
+    /// Bridge stamp (Plan 01 defines the shape; Plan 02 fills semantics).
+    pub bridge_ctx: Option<BridgeCtx>,
     pub reply: mpsc::Sender<Result<String, DriverError>>,
     /// Caller deadline (enqueue time + DRIVER_TIMEOUT). A command drained
     /// after this instant must never be evaluated: the caller has already
@@ -413,6 +437,7 @@ pub struct JsPageDriver {
     tx: mpsc::Sender<DriverCommand>,
     window: Arc<Window>,
     shared: Arc<DriverShared>,
+    bridge_ctx: Option<BridgeCtx>,
 }
 
 impl JsPageDriver {
@@ -426,7 +451,22 @@ impl JsPageDriver {
         window: Arc<Window>,
         shared: Arc<DriverShared>,
     ) -> Self {
-        Self { tx, window, shared }
+        Self {
+            tx,
+            window,
+            shared,
+            bridge_ctx: None,
+        }
+    }
+
+    /// Bridge-stamped clone: every command it sends carries `ctx`.
+    pub fn with_bridge_ctx(mut self, ctx: BridgeCtx) -> Self {
+        self.bridge_ctx = Some(ctx);
+        self
+    }
+
+    pub fn bridge_ctx(&self) -> Option<BridgeCtx> {
+        self.bridge_ctx
     }
 
     /// Current snapshot generation for a tab (0 before any snapshot).
@@ -484,6 +524,7 @@ impl JsPageDriver {
                 tab_cmd: None,
                 nav: None,
                 page_world,
+                bridge_ctx: self.bridge_ctx,
                 reply,
                 deadline,
             })
@@ -609,6 +650,7 @@ impl JsPageDriver {
                 tab_cmd: None,
                 nav: Some(action),
                 page_world: false,
+                bridge_ctx: self.bridge_ctx,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })
@@ -633,6 +675,7 @@ impl JsPageDriver {
                 tab_cmd: None,
                 nav: None,
                 page_world: false,
+                bridge_ctx: self.bridge_ctx,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })
@@ -640,6 +683,33 @@ impl JsPageDriver {
         self.window.request_redraw();
         rx.recv_timeout(DRIVER_TIMEOUT)
             .map_err(|_| DriverError::Timeout)??;
+        Ok(())
+    }
+
+    /// Release bridge path: create a background agent tab (D-06).
+    /// Replies with the new id immediately; load is not awaited.
+    pub fn open_background(
+        &self,
+        owner_session: u64,
+        url: Option<String>,
+    ) -> Result<TabId, DriverError> {
+        let reply = self.send_tab_cmd(
+            TabId(0),
+            TabCmd::OpenBackground {
+                owner_session,
+                url,
+            },
+        )?;
+        reply
+            .trim()
+            .parse::<u64>()
+            .map(TabId)
+            .map_err(|_| DriverError::Js("open_background: bad reply".into()))
+    }
+
+    /// Release bridge path: close a tab via the window's close_tab.
+    pub fn close_tab(&self, tab: TabId) -> Result<(), DriverError> {
+        self.send_tab_cmd(tab, TabCmd::CloseTab { tab })?;
         Ok(())
     }
 
@@ -666,7 +736,6 @@ impl JsPageDriver {
         Ok(())
     }
 
-    #[cfg(debug_assertions)]
     fn send_tab_cmd(&self, tab: TabId, cmd: TabCmd) -> Result<String, DriverError> {
         let (reply, rx) = mpsc::channel();
         self.tx
@@ -677,6 +746,7 @@ impl JsPageDriver {
                 tab_cmd: Some(cmd),
                 nav: None,
                 page_world: false,
+                bridge_ctx: self.bridge_ctx,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })

@@ -2,6 +2,7 @@
 //! TabId allocation is monotonic and order is explicit: Plan 03 session
 //! rows persist both, so ids must never be reused within a run.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,43 @@ impl std::fmt::Display for TabId {
     }
 }
 
+/// Who a tab belongs to (D-01). `Agent(session)` is the bridge session id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabOwner {
+    User,
+    Agent(u64),
+}
+
+impl TabOwner {
+    pub fn is_user(self) -> bool {
+        matches!(self, TabOwner::User)
+    }
+    /// Chrome wire value ("user" | "agent").
+    pub fn wire(self) -> &'static str {
+        match self {
+            TabOwner::User => "user",
+            TabOwner::Agent(_) => "agent",
+        }
+    }
+}
+
+impl Default for TabOwner {
+    fn default() -> Self {
+        TabOwner::User
+    }
+}
+
+/// Process-global TabId allocator (unique across windows, one process).
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn alloc_tab_id() -> TabId {
+    TabId(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TabState {
+    pub owner: TabOwner,
     pub id: TabId,
     pub url: String,
     pub title: String,
@@ -55,6 +91,7 @@ impl TabState {
             last_active_at: Instant::now(),
             scroll_y: 0.0,
             favicon_bytes: Vec::new(),
+            owner: TabOwner::User,
         }
     }
 
@@ -73,7 +110,6 @@ impl TabState {
 pub struct TabModel {
     tabs: Vec<TabState>,
     active: Option<TabId>,
-    next_id: u64,
 }
 
 impl TabModel {
@@ -114,17 +150,44 @@ impl TabModel {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// Opens a tab immediately right of the active tab (or at the end when
-    /// none is active) and activates it.
+    /// End-of-user-group insert position (before the first agent tab).
+    fn end_of_user_group(&self) -> usize {
+        self.tabs
+            .iter()
+            .position(|t| !t.owner.is_user())
+            .unwrap_or(self.tabs.len())
+    }
+
+    /// Opens a USER tab and activates it. Legacy rule (01-UI-SPEC:193):
+    /// immediately right of the active tab when it is a USER tab; only
+    /// when the active tab is an AGENT tab, at the end of the user group.
     pub fn open(&mut self) -> TabId {
-        let id = TabId(self.next_id.max(1));
-        self.next_id = id.0 + 1;
+        let id = alloc_tab_id();
         let state = TabState::new(id);
-        match self.active.and_then(|a| self.index_of(a)) {
-            Some(i) => self.tabs.insert(i + 1, state),
-            None => self.tabs.push(state),
+        let active_is_user = self
+            .active_tab()
+            .map(|t| t.owner.is_user())
+            .unwrap_or(false);
+        if active_is_user {
+            let i = self.index_of(self.active.unwrap()).unwrap();
+            self.tabs.insert(i + 1, state);
+        } else if self.active.is_some() {
+            // Active is an agent tab: stay inside the user group.
+            let pos = self.end_of_user_group();
+            self.tabs.insert(pos, state);
+        } else {
+            self.tabs.push(state);
         }
         self.active = Some(id);
+        id
+    }
+
+    /// Agent tabs append at the end and never activate (D-06).
+    pub fn open_background(&mut self, owner_session: u64) -> TabId {
+        let id = alloc_tab_id();
+        let mut state = TabState::new(id);
+        state.owner = TabOwner::Agent(owner_session);
+        self.tabs.push(state);
         id
     }
 
@@ -141,8 +204,25 @@ impl TabModel {
         let next = if self.tabs.is_empty() {
             None
         } else {
-            // The tab that slid into idx, else the new last tab.
-            Some(self.tabs[idx.min(self.tabs.len() - 1)].id)
+            // Neighbor rule (right, else left), but never land on an
+            // agent tab unbidden: prefer the nearest remaining USER tab.
+            let candidate = self.tabs[idx.min(self.tabs.len() - 1)].id;
+            let candidate_is_agent = !self.tabs[idx.min(self.tabs.len() - 1)].owner.is_user();
+            if candidate_is_agent {
+                self.tabs[idx..]
+                    .iter()
+                    .find(|t| t.owner.is_user())
+                    .map(|t| t.id)
+                    .or_else(|| {
+                        self.tabs[..idx]
+                            .iter()
+                            .rev()
+                            .find(|t| t.owner.is_user())
+                            .map(|t| t.id)
+                    })
+            } else {
+                Some(candidate)
+            }
         };
         self.active = next;
         Some(next)
@@ -176,7 +256,9 @@ impl TabModel {
     /// Session restore (SHELL-05): replace contents wholesale, keeping ids
     /// monotonic (next allocation is past the largest restored id).
     pub fn restore(&mut self, tabs: Vec<TabState>, active: Option<TabId>) {
-        self.next_id = tabs.iter().map(|t| t.id.0).max().map_or(1, |m| m + 1);
+        if let Some(max) = tabs.iter().map(|t| t.id.0).max() {
+            NEXT_TAB_ID.fetch_max(max + 1, Ordering::Relaxed);
+        }
         self.tabs = tabs;
         self.active = active.filter(|id| self.index_of(*id).is_some());
     }
@@ -185,8 +267,25 @@ impl TabModel {
         let Some(from) = self.index_of(id) else {
             return false;
         };
-        let to = new_index.min(self.tabs.len() - 1);
         let tab = self.tabs.remove(from);
+        // Clamp to the dragged tab's own group (users before agents).
+        let (lo, hi) = if tab.owner.is_user() {
+            let end = self
+                .tabs
+                .iter()
+                .rposition(|t| t.owner.is_user())
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            (0, end)
+        } else {
+            let start = self
+                .tabs
+                .iter()
+                .position(|t| !t.owner.is_user())
+                .unwrap_or(self.tabs.len());
+            (start, self.tabs.len())
+        };
+        let to = new_index.clamp(lo, hi);
         self.tabs.insert(to, tab);
         true
     }
@@ -317,6 +416,79 @@ mod tests {
         m.activate(last);
         assert_eq!(m.activate_next(), Some(first));
         assert_eq!(m.activate_previous(), Some(last));
+    }
+
+    fn model_with_agents() -> (TabModel, Vec<TabId>, Vec<TabId>) {
+        let mut m = TabModel::new();
+        let u1 = m.open();
+        let u2 = m.open();
+        let a1 = m.open_background(7);
+        let a2 = m.open_background(7);
+        (m, vec![u1, u2], vec![a1, a2])
+    }
+
+    #[test]
+    fn open_user_while_agent_active_inserts_end_of_user_group() {
+        let (mut m, users, agents) = model_with_agents();
+        m.activate(agents[0]);
+        let fresh = m.open();
+        assert_eq!(
+            m.order(),
+            vec![users[0], users[1], fresh, agents[0], agents[1]]
+        );
+        assert_eq!(m.get(fresh).unwrap().owner, TabOwner::User);
+    }
+
+    #[test]
+    fn open_user_while_user_active_right_of_active_with_agents_present() {
+        let (mut m, users, agents) = model_with_agents();
+        m.activate(users[0]);
+        let fresh = m.open();
+        assert_eq!(
+            m.order(),
+            vec![users[0], fresh, users[1], agents[0], agents[1]]
+        );
+    }
+
+    #[test]
+    fn open_background_appends_without_activating() {
+        let (mut m, users, agents) = model_with_agents();
+        let before = m.active_id();
+        let a3 = m.open_background(9);
+        assert_eq!(m.active_id(), before);
+        assert_eq!(m.order().last(), Some(&a3));
+        assert_eq!(m.get(a3).unwrap().owner, TabOwner::Agent(9));
+        let _ = (users, agents);
+    }
+
+    #[test]
+    fn close_active_user_prefers_user_over_agent_neighbour() {
+        let (mut m, users, agents) = model_with_agents();
+        m.activate(users[1]); // right neighbour is an agent tab
+        assert_eq!(m.close(users[1]), Some(Some(users[0])));
+        assert_eq!(m.get(m.active_id().unwrap()).unwrap().owner, TabOwner::User);
+        let _ = agents;
+    }
+
+    #[test]
+    fn move_tab_clamps_to_own_group() {
+        let (mut m, users, agents) = model_with_agents();
+        assert!(m.move_tab(agents[0], 0));
+        assert_eq!(m.order(), vec![users[0], users[1], agents[0], agents[1]]);
+        assert!(m.move_tab(users[1], 99));
+        assert_eq!(m.order(), vec![users[0], users[1], agents[0], agents[1]]);
+        // user tab dragged right stays before agents
+        assert!(m.move_tab(users[0], 1));
+        assert_eq!(m.order(), vec![users[1], users[0], agents[0], agents[1]]);
+    }
+
+    #[test]
+    fn global_ids_unique_across_models() {
+        let (mut a, _, _) = model_with_agents();
+        let (mut b, _, _) = model_with_agents();
+        let x = a.open();
+        let y = b.open();
+        assert_ne!(x, y);
     }
 
     #[test]

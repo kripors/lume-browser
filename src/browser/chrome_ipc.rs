@@ -55,6 +55,8 @@ pub struct TabInfo {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub sleeping: bool,
+    /// "user" | "agent" (D-01/D-05).
+    pub owner: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
