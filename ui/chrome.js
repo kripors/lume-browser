@@ -14,6 +14,7 @@ const lockIcon = $("lock-icon");
 const notSecure = $("not-secure-label");
 const zoomBtn = $("zoom-indicator");
 const privatePill = $("private-pill");
+const externalPill = $("external-pill");
 function applyPrivate(isPrivate) {
   document.body.classList.toggle("private", !!isPrivate);
   if (privatePill) privatePill.hidden = !isPrivate;
@@ -126,17 +127,47 @@ function globeNode() {
   svg.appendChild(c); return svg;
 }
 
+function agentChip() {
+  const wrap = document.createElement("span");
+  wrap.className = "agent-chip";
+  wrap.setAttribute("aria-hidden", "true");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16"); svg.setAttribute("width", "16"); svg.setAttribute("height", "16");
+  svg.setAttribute("aria-hidden", "true");
+  const head = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+  head.setAttribute("x", "2.5"); head.setAttribute("y", "5"); head.setAttribute("width", "11"); head.setAttribute("height", "8");
+  head.setAttribute("rx", "2"); head.setAttribute("fill", "none");
+  head.setAttribute("stroke", "currentColor"); head.setAttribute("stroke-width", "1.5");
+  svg.appendChild(head);
+  const ant = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  ant.setAttribute("d", "M8 5V2.5M5.5 2.5h5");
+  ant.setAttribute("stroke", "currentColor"); ant.setAttribute("stroke-width", "1.5");
+  ant.setAttribute("fill", "none"); ant.setAttribute("stroke-linecap", "round");
+  svg.appendChild(ant);
+  for (const cx of ["5.5", "10.5"]) {
+    const eye = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    eye.setAttribute("cx", cx); eye.setAttribute("cy", "9"); eye.setAttribute("r", "1");
+    eye.setAttribute("fill", "currentColor");
+    svg.appendChild(eye);
+  }
+  wrap.appendChild(svg);
+  return wrap;
+}
+
 function renderTabs() {
   tabsEl.textContent = "";
   let activeEl = null;
   for (const tab of tabs.values()) {
+    const isAgent = !!tab.owner && tab.owner !== "user";
     const el = document.createElement("div");
-    el.className = "tab" + (tab.id === activeId ? " active" : "") + (tab.sleeping ? " sleeping" : "");
+    el.className = "tab" + (tab.id === activeId ? " active" : "") + (tab.sleeping ? " sleeping" : "") + (isAgent ? " agent" : "");
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", tab.id === activeId ? "true" : "false");
+    if (isAgent) el.setAttribute("aria-label", "Agent tab: " + (tab.title || "New Tab"));
     el.draggable = true;
     el.dataset.tabId = String(tab.id);
-    el.title = (tab.title || "") + (tab.sleeping ? " (sleeping)" : "");
+    el.title = (tab.title || "") + (tab.sleeping ? " (sleeping)" : "") + (isAgent ? " (agent)" : "");
+    if (isAgent) el.appendChild(agentChip());
     el.appendChild(faviconNode(tab));
     const t = document.createElement("span");
     t.className = "tab-title";
@@ -168,6 +199,9 @@ function renderTabs() {
     el.addEventListener("dragover", (e) => {
       if (dragId == null || dragId === tab.id) return;
       e.preventDefault();
+      // Forbidden zone: another owner's group shows no insert indicator.
+      const dragTab = tabs.get(dragId);
+      if (dragTab && (dragTab.owner || "user") !== (tab.owner || "user")) { insertEl.hidden = true; return; }
       const r = el.getBoundingClientRect();
       const strip = $("tab-strip").getBoundingClientRect();
       insertEl.hidden = false;
@@ -181,6 +215,11 @@ function renderTabs() {
       const from = ids.indexOf(dragId);
       let to = ids.indexOf(tab.id);
       if (e.clientX >= r_left(el) + el.getBoundingClientRect().width / 2) to += 1;
+      // Clamp into the dragged tab's own owner group (host clamps too).
+      const dragOwner = (tabs.get(dragId) || {}).owner || "user";
+      let lo = ids.length, hi = 0;
+      ids.forEach((id, i) => { if (((tabs.get(id) || {}).owner || "user") === dragOwner) { lo = Math.min(lo, i); hi = Math.max(hi, i + 1); } });
+      if (lo < ids.length) to = Math.max(lo, Math.min(hi, to));
       if (from < to) to -= 1;
       insertEl.hidden = true;
       if (from >= 0 && to >= 0) send({ type: "move_tab", tab_id: dragId, to_index: to });
@@ -233,6 +272,9 @@ window.__lume_receive = (event) => {
       break;
     case "window_kind_changed":
       applyPrivate(!!event.private);
+      break;
+    case "external_access_changed":
+      if (externalPill) externalPill.hidden = !event.on;
       break;
     case "title_changed": {
       const tab = activeTab();

@@ -9,6 +9,8 @@ svg[hidden] { display: none; }
   --text-secondary: #6E6E73;
   --separator: #D1D1D6;
   --scrim: rgba(0,0,0,0.4);
+  --agent: #6D4AFF;
+  --agent-bg: rgba(109, 74, 255, 0.14);
 }
 /* D-16 private override: wins over both schemes (later + higher specificity
    than :root); applied per-window only via body.private. */
@@ -19,7 +21,7 @@ body.private {
   --text-secondary: #AEAEB2;
   --separator: transparent;
 }
-#private-pill {
+#private-pill, #external-pill {
   flex: none;
   font-size: 11px; font-weight: 400; line-height: 1.4; white-space: nowrap;
   color: var(--text); background: var(--secondary);
@@ -34,6 +36,8 @@ body.private {
     --text-secondary: #AEAEB2;
     --separator: #38383A;
     --scrim: rgba(0,0,0,0.55);
+    --agent: #A78BFA;
+    --agent-bg: rgba(167, 139, 250, 0.22);
   }
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -63,6 +67,12 @@ body.cheat-open { height: 100vh; }
   cursor: default; position: relative;
 }
 .tab:hover { background: var(--secondary); }
+/* D-05: agent tabs distinct by tint + chip + label (never colour alone). */
+.tab.agent { background: var(--agent-bg); color: var(--text); }
+.tab.agent:hover { background: var(--agent-bg); }
+.tab.agent.active { background: var(--agent-bg); }
+.agent-chip { flex: none; width: 16px; height: 16px; display: flex; align-items: center; justify-content: center; color: var(--agent); }
+.agent-chip svg { width: 16px; height: 16px; }
 .tab.active {
   background: var(--secondary); color: var(--text);
   box-shadow: inset 0 -2px 0 var(--accent);

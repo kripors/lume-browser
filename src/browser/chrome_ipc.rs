@@ -79,6 +79,10 @@ pub enum ChromeEvent {
     WindowKindChanged {
         private: bool,
     },
+    /// External-agent access pill state (D-09); resent on Ready.
+    ExternalAccessChanged {
+        on: bool,
+    },
     TitleChanged {
         title: String,
     },

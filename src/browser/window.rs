@@ -330,6 +330,7 @@ struct State {
     model: TabModel,
     pages: HashMap<TabId, PageRuntime>,
     cheat_open: bool,
+    external_access: bool,
     address_focused: bool,
     close_requested: bool,
     kind: WindowKind,
@@ -374,6 +375,7 @@ impl Shared {
             model: TabModel::new(),
             pages: HashMap::new(),
             cheat_open: false,
+            external_access: false,
             address_focused: false,
             close_requested: false,
             kind,
@@ -510,6 +512,29 @@ impl Shared {
             *mirror.lock().unwrap() = bridge_infos;
         }
         self.emit(&ChromeEvent::TabsChanged { tabs, active_id });
+    }
+
+    /// Pill state for normal windows only (private chrome never shows it);
+    /// resent on Ready because pre-ready emits are dropped.
+    fn emit_external_access(&self) {
+        let (on, private) = {
+            let state = self.0.lock().unwrap();
+            (state.external_access, state.kind == WindowKind::Private)
+        };
+        if !private {
+            self.emit(&ChromeEvent::ExternalAccessChanged { on });
+        }
+    }
+
+    fn set_external_access(&self, on: bool) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.kind == WindowKind::Private {
+                return;
+            }
+            state.external_access = on;
+        }
+        self.emit_external_access();
     }
 
     /// Mirror the active tab into the legacy address-bar/progress events.
@@ -1588,6 +1613,7 @@ impl Shared {
             ChromeCommand::Ready => {
                 self.emit_tabs();
                 self.emit_active();
+                self.emit_external_access();
             }
             ChromeCommand::Navigate { input } => self.navigate(&input),
             ChromeCommand::Reload | ChromeCommand::Retry => {
@@ -2597,6 +2623,15 @@ impl BrowserWindow {
     #[allow(dead_code)] // Plan 03 toggle wake seam
     pub fn request_redraw(&self) {
         self.window.request_redraw();
+    }
+
+    /// Set the external-access pill (normal windows only; no-op private).
+    pub fn set_external_access(&self, on: bool) {
+        self.shared.set_external_access(on);
+    }
+
+    pub fn is_external_access(&self) -> bool {
+        self.shared.0.lock().unwrap().external_access
     }
 }
 
