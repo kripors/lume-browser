@@ -221,6 +221,12 @@ fn main() -> Result<()> {
                                 "LUME_BRIDGE_HARNESS socket={} token={token}",
                                 server.socket_path().display()
                             );
+                            // Debug-only external-kind token so live UAT
+                            // can exercise an External session before the
+                            // Plan 03 toggle exists.
+                            let external = uuid::Uuid::new_v4().to_string();
+                            server.register_external_token(external.clone());
+                            eprintln!("LUME_BRIDGE_EXTERNAL token={external}");
                         }
                         bridge_server = Some(server);
                     }
