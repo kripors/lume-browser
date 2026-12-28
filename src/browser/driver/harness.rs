@@ -274,3 +274,54 @@ fn serve_one(s: &mut std::net::TcpStream, dir: &std::path::Path, port_a: u16, po
         Err(_) => respond("404 Not Found", b"not found"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_condition_wire_shapes_parse() {
+        let parse = |c: serde_json::Value| parse_condition(&json!({ "condition": c }));
+        assert!(matches!(
+            parse(json!("loaded")),
+            Some(WaitCondition::Loaded)
+        ));
+        assert!(parse(json!("text_present")).is_none());
+        assert!(parse(json!({"loaded": true})).is_some_and(|c| matches!(c, WaitCondition::Loaded)));
+        assert!(matches!(
+            parse(json!({"text_present": "Late"})),
+            Some(WaitCondition::TextPresent(s)) if s == "Late"
+        ));
+        assert!(matches!(
+            parse(json!({"ref_present": "e4"})),
+            Some(WaitCondition::RefPresent(r)) if r.0 == "e4"
+        ));
+        assert!(matches!(
+            parse(json!({"kind": "loaded"})),
+            Some(WaitCondition::Loaded)
+        ));
+        assert!(matches!(
+            parse(json!({"kind": "text_present", "value": "x"})),
+            Some(WaitCondition::TextPresent(s)) if s == "x"
+        ));
+        assert!(matches!(
+            parse(json!({"kind": "ref_present", "value": "e2"})),
+            Some(WaitCondition::RefPresent(r)) if r.0 == "e2"
+        ));
+        assert!(parse(json!({"kind": "bogus"})).is_none());
+        assert!(parse(json!({"kind": "text_present"})).is_none());
+        assert!(parse_condition(&json!({})).is_none());
+    }
+
+    #[test]
+    fn error_line_carries_stable_code_and_message() {
+        let line = error_line(&DriverError::StaleRef);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "stale_ref");
+        assert_eq!(v["error"]["message"], "stale ref");
+        let v2: serde_json::Value =
+            serde_json::from_str(&error_line(&DriverError::TabNotVisible)).unwrap();
+        assert_eq!(v2["error"]["code"], "tab_not_visible");
+    }
+}

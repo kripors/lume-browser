@@ -998,12 +998,193 @@ mod tests {
     #[test]
     fn error_codes_are_stable_snake_case() {
         assert_eq!(DriverError::StaleRef.code(), "stale_ref");
-        assert_eq!(DriverError::CspBlocked("x".into()).code(), "csp_blocked");
-        assert_eq!(DriverError::TabNotVisible.code(), "tab_not_visible");
+        assert_eq!(DriverError::Obscured("x".into()).code(), "obscured");
         assert_eq!(
             DriverError::NotActionable { reason: "r" }.code(),
             "not_actionable"
         );
+        assert_eq!(
+            DriverError::TrustedInputUnavailable.code(),
+            "trusted_input_unavailable"
+        );
+        assert_eq!(DriverError::TabNotVisible.code(), "tab_not_visible");
+        assert_eq!(DriverError::FillNotAccepted.code(), "fill_not_accepted");
+        assert_eq!(
+            DriverError::WaitTimeout("loaded".into()).code(),
+            "wait_timeout"
+        );
+        assert_eq!(DriverError::NavigationFailed.code(), "navigation_failed");
+        assert_eq!(DriverError::CspBlocked("x".into()).code(), "csp_blocked");
+        assert_eq!(DriverError::Js("x".into()).code(), "js_error");
+        assert_eq!(DriverError::Timeout.code(), "timeout");
+        assert_eq!(DriverError::TabNotFound.code(), "tab_not_found");
+    }
+
+    #[test]
+    fn csp_blocked_unseen_and_error_mapping() {
+        // All four unseen kinds round-trip, including csp_blocked (D-04).
+        let body = envelope(
+            r#"{"nodes":[],"truncated":null,"unseen":[{"kind":"csp_blocked","url":"https://example.test/x","error":"blocked by policy"},{"kind":"closed_shadow_root","host":"h"},{"kind":"cross_origin_iframe","src":"https://embed.test/","rect":{"x":1.0,"y":2.0,"width":3.0,"height":4.0}},{"kind":"canvas","rect":{"x":0.0,"y":0.0,"width":5.0,"height":5.0}}]}"#,
+        );
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.unseen.len(), 4);
+        assert!(matches!(snap.unseen[0], Unseen::CspBlocked { .. }));
+        assert!(matches!(snap.unseen[1], Unseen::ClosedShadowRoot { .. }));
+        assert!(matches!(snap.unseen[2], Unseen::CrossOriginIframe { .. }));
+        assert!(matches!(snap.unseen[3], Unseen::Canvas { .. }));
+        // Handshake/evaluation failures map to csp_blocked; unrelated JS errors stay js_error.
+        for msg in [
+            "ReferenceError: Can't find variable: __lume_page_driver",
+            "__lume_page_driver is not defined",
+            "SecurityError: blocked",
+            "operation blocked",
+        ] {
+            let err = decode_envelope(&format!(
+                r#"{{"ok":false,"error":{}}}"#,
+                serde_json::json!(msg)
+            ))
+            .unwrap_err();
+            assert!(matches!(err, DriverError::CspBlocked(_)), "{msg}");
+        }
+        let err = decode_envelope(r#"{"ok":false,"error":"ordinary failure"}"#).unwrap_err();
+        assert!(matches!(err, DriverError::Js(_)));
+        // Overlong obscured names and error messages are capped host-side.
+        let long = "x".repeat(200);
+        let err = decode_envelope(&format!(
+            r#"{{"ok":false,"error":"obscured:div#{}"}}"#,
+            long
+        ))
+        .unwrap_err();
+        match err {
+            DriverError::Obscured(s) => assert_eq!(s.chars().count(), NAME_CAP_CHARS),
+            other => panic!("{other:?}"),
+        }
+        let err = decode_envelope(&format!(
+            r#"{{"ok":false,"error":{}}}"#,
+            serde_json::json!("e".repeat(STRING_CAP_CHARS + 100))
+        ))
+        .unwrap_err();
+        assert!(err.to_string().chars().count() <= STRING_CAP_CHARS + 20);
+    }
+
+    #[test]
+    fn double_encoded_envelope_and_missing_value_are_typed() {
+        let inner = r#"{"ok":true,"value":{"nodes":[],"truncated":null,"unseen":[]}}"#;
+        let outer = serde_json::json!(inner).to_string();
+        let snap = decode_snapshot(&outer).expect("double-encoded snapshot decodes");
+        assert!(snap.nodes.is_empty());
+        assert!(matches!(
+            decode_envelope(r#"{"ok":true}"#),
+            Err(DriverError::Js(_))
+        ));
+        assert!(matches!(
+            decode_envelope(r#"{"ok":true,"value":"#),
+            Err(DriverError::Js(_))
+        ));
+    }
+
+    #[test]
+    fn input_type_password_and_combined_omitted() {
+        // Prelude emits `input_type`; host re-nulls both spellings and secret flags.
+        let body = envelope(
+            r#"{"nodes":[{"ref_id":"e1","role":"textbox","name":"PW","value":"hunter2","input_type":"password","disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false},{"ref_id":"e2","role":"textbox","name":"Secret","value":"s3cret","secret":true,"input_type":"text","disabled":false,"checked":false,"expanded":false,"selected":false,"focused":false}],"truncated":null,"unseen":[]}"#,
+        );
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.nodes[0].value, None);
+        assert_eq!(snap.nodes[1].value, None);
+        // Prelude-reported omission accumulates with host cap excess.
+        let nodes: Vec<String> = (1..=501)
+            .map(|i| node_json("button", "B", "").replace("\"e1\"", &format!("\"e{i}\"")))
+            .collect();
+        let body = envelope(&format!(
+            r#"{{"nodes":[{}],"truncated":{{"omitted":7,"hint":"scroll or scope"}},"unseen":[]}}"#,
+            nodes.join(",")
+        ));
+        let snap = decode_snapshot(&body).expect("valid snapshot");
+        assert_eq!(snap.nodes.len(), SNAPSHOT_NODE_CAP);
+        assert_eq!(snap.truncated.unwrap().omitted, 8);
+    }
+
+    #[test]
+    fn extract_structured_budget_and_meta_truncation() {
+        let body = envelope(
+            r#"{"text":"x","truncated":false,"omitted_chars":0,"structured":{"json_ld":[{"a":1},{"b":"0123456789012345678901234567890123456789"}],"meta":{"og:title":"T\u0000","og:description":123,"unknown":"drop"}}}"#,
+        );
+        // Limit 30 bounds the structured budget too: second entry drops, reported.
+        let ex = decode_extract(&body, 30).unwrap();
+        assert_eq!(ex.structured.json_ld.len(), 1);
+        assert_eq!(ex.structured.json_ld[0]["a"], 1);
+        assert!(ex.truncated);
+        assert!(ex.omitted_chars > 0);
+        assert_eq!(
+            ex.structured.meta.get("og:title").map(String::as_str),
+            Some("T")
+        );
+        assert!(!ex.structured.meta.contains_key("og:description"));
+        assert!(!ex.structured.meta.contains_key("unknown"));
+        assert_eq!(clamp_extract_limit(usize::MAX), EXTRACT_MAX_CHARS);
+    }
+
+    #[test]
+    fn fixtures_present_and_self_contained() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let required = [
+            "div-role-button.html",
+            "shadow-closed.html",
+            "csp-strict.html",
+            "react-controlled.html",
+            "vue-vmodel.html",
+            "shadow-open.html",
+            "xorigin-iframe.html",
+            "xorigin-embed.html",
+            "scroll-container.html",
+            "delayed-render.html",
+            "extract-page.html",
+            "nested-cover.html",
+            "password-toggle.html",
+            "password-replace.html",
+            "password-shadow.html",
+            "password-iframe.html",
+            "password-frame.html",
+            "tamper.html",
+            "deadlock.html",
+            "effect.html",
+            "hash-page.html",
+            "nav-start.html",
+            "nav-target.html",
+        ];
+        for name in required {
+            let path = dir.join(name);
+            let html = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("missing fixture {}: {e}", path.display()));
+            assert!(!html.is_empty(), "empty fixture {name}");
+            let lower = html.to_ascii_lowercase();
+            assert!(
+                !lower.contains("@import"),
+                "fixture {name} imports external CSS"
+            );
+            // No external <script src=...>; all framework UMD bodies are inlined.
+            let mut rest = lower.as_str();
+            while let Some(idx) = rest.find("<script") {
+                rest = &rest[idx..];
+                let end = rest.find('>').map(|i| i + 1).unwrap_or(rest.len());
+                let tag = &rest[..end];
+                assert!(
+                    !(tag.contains("src=") && (tag.contains("http") || tag.contains("//"))),
+                    "fixture {name} has an external script tag: {tag}"
+                );
+                rest = &rest[end..];
+            }
+        }
+        let x = std::fs::read_to_string(dir.join("xorigin-iframe.html")).unwrap();
+        assert!(x.contains("__LUME_PORT_B__/xorigin-embed.html"));
+        for name in ["react-controlled.html", "vue-vmodel.html"] {
+            let html = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(
+                html.len() > 50_000,
+                "{name} should inline the framework body"
+            );
+        }
     }
 }
 
@@ -1050,6 +1231,65 @@ mod benchmark_suite {
             "control-sandbox",
         ] {
             assert!(categories.contains(required), "missing category {required}");
+        }
+    }
+
+    #[test]
+    fn frozen_suite_ids_unique_and_tasks_non_destructive() {
+        let v: serde_json::Value = serde_json::from_str(SITES_JSON).unwrap();
+        let sites = v["sites"].as_array().unwrap();
+        let ids: Vec<&str> = sites.iter().map(|s| s["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "github-login",
+                "codeberg-login",
+                "wikipedia-login",
+                "react-dev",
+                "nextjs-org",
+                "vercel-com",
+                "vuejs-org",
+                "nuxt-com",
+                "angular-dev",
+                "wikipedia-search",
+                "hacker-news",
+                "archive-org-search",
+                "mdn-extract",
+                "rust-lang",
+                "youtube-heavy",
+                "shoelace-button",
+                "google-maps",
+                "github-features-csp",
+                "guardian-cookie",
+                "unsplash-scroll",
+                "books-toscrape",
+                "the-internet",
+            ]
+        );
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+        let banned = [
+            "purchase",
+            "buy",
+            "checkout",
+            "pay",
+            "delete",
+            "sign up",
+            "signup",
+            "register",
+            "create account",
+            "credential",
+            "password",
+            "transfer",
+            "send message",
+        ];
+        for site in sites {
+            let task = site["task"].as_str().unwrap().to_ascii_lowercase();
+            for word in banned {
+                assert!(
+                    !task.contains(word),
+                    "destructive/forbidden task word {word} in {site}"
+                );
+            }
         }
     }
 }

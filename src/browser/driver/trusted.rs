@@ -197,5 +197,10 @@ mod tests {
         // Emoji (surrogate pair in UTF-16) is one Rust char = one chunk.
         let chunks = macos::grapheme_chunks("漢🙂é");
         assert_eq!(chunks, vec!["漢", "🙂", "é"]);
+        assert!(macos::grapheme_chunks("").is_empty());
+        assert_eq!(
+            macos::grapheme_chunks("e\u{301}\u{302}"),
+            vec!["e\u{301}\u{302}"]
+        );
     }
 }

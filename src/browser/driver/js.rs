@@ -1070,6 +1070,68 @@ mod tests {
         assert!(deadline_passed(deadline, deadline));
         assert!(deadline_passed(deadline, deadline + Duration::from_secs(1)));
     }
+
+    #[test]
+    fn history_bounds_refresh_and_failed_same_doc_does_not_finish() {
+        let shared = DriverShared::default();
+        let tab = TabId(17);
+        shared.note_nav_started(tab, "https://a.test/one");
+        shared.note_finished(tab, "https://a.test/one", false, false);
+        let s = shared.nav_snapshot(tab);
+        assert!(s.finished && !s.can_back && !s.can_forward);
+        // Same-document history moves emit no Finished: poll refreshes bounds.
+        shared.note_history_bounds(tab, true, true);
+        let s = shared.nav_snapshot(tab);
+        assert!(s.can_back && s.can_forward);
+        // Failed load stays failed even if a same-doc URL is noted.
+        shared.note_load_failed(tab);
+        shared.note_same_doc_url(tab, "https://a.test/two");
+        let s = shared.nav_snapshot(tab);
+        assert!(s.failed && !s.finished && !shared.host_finished(tab));
+        assert_eq!(s.url, "https://a.test/two");
+        // Only a new navigation resets failure.
+        shared.note_nav_started(tab, "https://a.test/three");
+        let s = shared.nav_snapshot(tab);
+        assert!(!s.failed && !s.finished && s.url == "https://a.test/three");
+    }
+
+    #[test]
+    fn trusted_fill_post_multiline_and_readback_trim_truths() {
+        match trusted_fill_post("line1\nline2", true) {
+            TrustedPost::Type {
+                text,
+                allow_newline,
+            } => {
+                assert_eq!(text, "line1\nline2");
+                assert!(allow_newline);
+            }
+            _ => panic!("expected Type"),
+        }
+        assert!(matches!(
+            trusted_fill_post("", false),
+            TrustedPost::Backspace
+        ));
+        assert!(matches!(
+            trusted_fill_post("x", true),
+            TrustedPost::Type {
+                allow_newline: true,
+                ..
+            }
+        ));
+        // Read-back comparison trims surrounding whitespace.
+        assert!(
+            check_fill_readback(" hello ", "hello", true)
+                .unwrap()
+                .accepted
+        );
+        assert!(matches!(
+            check_fill_readback(" hello ", "bye", true),
+            Err(DriverError::FillNotAccepted)
+        ));
+        // Select refusal also triggers for any target inside a <select>.
+        assert!(trusted_click_select_refused("button", true));
+        assert!(!trusted_click_select_refused("button", false));
+    }
 }
 
 #[allow(clippy::items_after_test_module)] // tests sit between inherent impl and trait impl (02-01 layout)
