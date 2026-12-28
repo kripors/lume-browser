@@ -748,7 +748,8 @@ impl Shared {
         }
     }
 
-    /// Next park deadline across stacked agent tabs (driven tabs excluded).
+    /// Next park deadline across stacked agent tabs. A driven tab gets a
+    /// fresh one: nothing else wakes the loop when its last call ends.
     fn next_park_deadline(&self) -> Option<Instant> {
         let state = self.0.lock().unwrap();
         state
@@ -758,8 +759,11 @@ impl Shared {
             .filter(|t| !t.owner.is_user())
             .filter_map(|t| {
                 let page = state.pages.get(&t.id)?;
-                if !page.stacked || state.driver_shared.is_driven(t.id) {
+                if !page.stacked {
                     return None;
+                }
+                if state.driver_shared.is_driven(t.id) {
+                    return Some(Instant::now() + AGENT_PARK_IDLE);
                 }
                 page.bridge_last.map(|t0| t0 + AGENT_PARK_IDLE)
             })

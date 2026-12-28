@@ -31,6 +31,8 @@ pub const MAX_CONNECTIONS: usize = 8;
 pub const MAX_INFLIGHT: usize = 4;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_LINE: usize = 256 * 1024;
+/// A client that stops reading for this long loses its connection.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Token kind in the host-side registry (D-10: the host decides a
 /// session's kind from the token presented, never from client claims).
@@ -711,10 +713,12 @@ impl BridgeServer {
 impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        if self.owns_socket {
-            let _ = UnixStream::connect(&self.socket_path);
-        }
-        if let Some(h) = self.accept_handle.take() {
+        // Wake the accept thread. If the socket file is gone nothing can
+        // wake it, so joining would hang the quit: let process exit end it.
+        if self.owns_socket
+            && UnixStream::connect(&self.socket_path).is_ok()
+            && let Some(h) = self.accept_handle.take()
+        {
             let _ = h.join();
         }
         // Only the owner ever unlinks the socket (T-03-08) or
@@ -850,6 +854,7 @@ fn handle_connection(
         },
     };
     let _ = reader.get_ref().set_read_timeout(None);
+    let _ = reader.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
     {
         let mut w = writer.lock().unwrap();
         let _ = writeln!(
@@ -964,8 +969,11 @@ fn handle_connection(
 
 fn write_line(writer: &Arc<Mutex<UnixStream>>, v: Value) {
     let mut w = writer.lock().unwrap();
-    let _ = writeln!(w, "{v}");
-    let _ = w.flush();
+    // A failed write may have sent half a line: the stream is unusable,
+    // and closing it also ends the reader loop, freeing the slot.
+    if writeln!(w, "{v}").is_err() {
+        let _ = w.shutdown(Shutdown::Both);
+    }
 }
 
 struct ConnectionState {
@@ -1965,6 +1973,18 @@ mod tests {
         let v = call(&mut s, &mut r, json!({"id":2,"tool":"list_tabs","args":{}}));
         let tabs = v["result"]["value"]["tabs"].as_array().unwrap();
         assert!(tabs.iter().any(|t| t["id"] == 88 && t["sleeping"] == true));
+    }
+
+    #[test]
+    fn drop_does_not_hang_when_socket_file_is_gone() {
+        let (server, _state, sock) = fake_server(0);
+        std::fs::remove_file(&sock).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(server);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 
     #[test]
