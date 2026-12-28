@@ -17,6 +17,14 @@ tracing-subscriber = "0.3"
 dirs = "7"
 rusqlite = { version = "0.44", features = ["bundled"] }
 uuid = { version = "1.30", features = ["v4"] }
+# Phase 3: only the lume-mcp forwarder binary links these (see linkage assertion in 03-01).
+rmcp = { version = "3.17.1", features = ["server", "macros", "transport-io", "schemars"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "io-util", "sync", "time"] }
+schemars = "1"
+
+[[bin]]
+name = "lume-mcp"
+path = "src/bin/lume_mcp.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -24,6 +32,9 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-web-kit = { version = "0.3", features = ["WKContentWorld", "WKFrameInfo", "WKUserContentController", "WKUserScript", "block2"] }
 block2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 lto = "fat"

@@ -19,9 +19,10 @@ impl std::fmt::Display for TabId {
 }
 
 /// Who a tab belongs to (D-01). `Agent(session)` is the bridge session id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TabOwner {
+    #[default]
     User,
     Agent(u64),
 }
@@ -36,12 +37,6 @@ impl TabOwner {
             TabOwner::User => "user",
             TabOwner::Agent(_) => "agent",
         }
-    }
-}
-
-impl Default for TabOwner {
-    fn default() -> Self {
-        TabOwner::User
     }
 }
 

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>background-raf fixture</title></head>
+<body>
+<h1 id="status">frames:0 ticks:0 visible:unknown</h1>
+<p>frames: <span id="frames">0</span></p>
+<p>ticks: <span id="ticks">0</span></p>
+<p>visible: <span id="visible">unknown</span></p>
+<script>
+  let frames = 0, ticks = 0;
+  function render() {
+    document.getElementById('status').textContent =
+      'frames:' + frames + ' ticks:' + ticks + ' visible:' +
+      document.getElementById('visible').textContent;
+    document.getElementById('frames').textContent = String(frames);
+  }
+  function loop() {
+    frames += 1;
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+  setInterval(() => {
+    ticks += 1;
+    document.getElementById('ticks').textContent = String(ticks);
+    render();
+  }, 100);
+  new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      document.getElementById('visible').textContent = e.isIntersecting ? 'yes' : 'no';
+      render();
+    }
+  }).observe(document.body);
+</script>
+</body>
+</html>

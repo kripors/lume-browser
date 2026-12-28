@@ -181,9 +181,20 @@ fn main() -> Result<()> {
     let mut windows: Vec<BrowserWindow> = Vec::new();
     let mut booted = false;
     let mut modifiers = ModifiersState::default();
+    // Host bridge (03-01): owned beside `windows`; no EventLoop type
+    // change — driver enqueue wakes the loop via request_redraw.
+    let mut bridge_server: Option<browser::bridge::BridgeServer> = None;
+    let mut bridge_entry: Option<u64> = None;
+    let mut bridge_window_id: Option<tao::window::WindowId> = None;
 
     event_loop.run(move |event, event_loop, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        // WaitUntil ONLY for the next agent-tab park deadline.
+        *control_flow = windows
+            .iter()
+            .filter_map(|w| w.next_park_deadline())
+            .min()
+            .map(ControlFlow::WaitUntil)
+            .unwrap_or(ControlFlow::Wait);
 
         if !booted {
             booted = true;
@@ -193,6 +204,27 @@ fn main() -> Result<()> {
                 Err(_) => {
                     *control_flow = ControlFlow::Exit;
                     return;
+                }
+            }
+            if let Some(w) = windows.last() {
+                match browser::bridge::BridgeServer::start() {
+                    Ok(server) => {
+                        bridge_window_id = Some(w.window_id());
+                        let driver = w.page_driver();
+                        bridge_entry = server.register_window(driver, w.bridge_snapshot_fn());
+                        #[cfg(debug_assertions)]
+                        if std::env::var_os("LUME_DRIVER_HARNESS").is_some_and(|v| v == "1") {
+                            let token = server.mint_launched_token();
+                            eprintln!(
+                                "LUME_BRIDGE_HARNESS socket={} token={token}",
+                                server.socket_path().display()
+                            );
+                        }
+                        bridge_server = Some(server);
+                    }
+                    Err(e) => {
+                        tracing::warn!("bridge disabled: {e}");
+                    }
                 }
             }
         }
@@ -223,7 +255,14 @@ fn main() -> Result<()> {
                 // the registry immediately — no confirmation (D-15). Unknown
                 // ids (already removed via poll-close) are ignored.
                 if let Some(i) = by_id(&windows, window_id) {
-                    windows.remove(i);
+                    let removed = windows.remove(i);
+                    if bridge_window_id == Some(removed.window_id())
+                        && let (Some(server), Some(entry)) = (&bridge_server, bridge_entry)
+                    {
+                        server.unregister_window(entry);
+                        bridge_entry = None;
+                        bridge_window_id = None;
+                    }
                 }
                 if windows.is_empty() {
                     *control_flow = ControlFlow::Exit;
@@ -303,8 +342,16 @@ fn main() -> Result<()> {
                 let mut idx = 0;
                 while idx < windows.len() {
                     if windows[idx].poll() {
+                        let wid = windows[idx].window_id();
                         windows[idx].request_close();
                         windows.remove(idx);
+                        if bridge_window_id == Some(wid)
+                            && let (Some(server), Some(entry)) = (&bridge_server, bridge_entry)
+                        {
+                            server.unregister_window(entry);
+                            bridge_entry = None;
+                            bridge_window_id = None;
+                        }
                     } else {
                         idx += 1;
                     }

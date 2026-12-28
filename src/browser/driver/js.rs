@@ -693,13 +693,7 @@ impl JsPageDriver {
         owner_session: u64,
         url: Option<String>,
     ) -> Result<TabId, DriverError> {
-        let reply = self.send_tab_cmd(
-            TabId(0),
-            TabCmd::OpenBackground {
-                owner_session,
-                url,
-            },
-        )?;
+        let reply = self.send_tab_cmd(TabId(0), TabCmd::OpenBackground { owner_session, url })?;
         reply
             .trim()
             .parse::<u64>()

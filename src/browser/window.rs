@@ -54,9 +54,7 @@ fn set_occlusion_detection(wv: &objc2_web_kit::WKWebView, enabled: bool) {
     use objc2_foundation::NSObjectProtocol;
     let sel = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
     if wv.respondsToSelector(sel) {
-        let _: () = unsafe {
-            objc2::msg_send![wv, _setWindowOcclusionDetectionEnabled: enabled]
-        };
+        let _: () = unsafe { objc2::msg_send![wv, _setWindowOcclusionDetectionEnabled: enabled] };
     }
 }
 
@@ -344,6 +342,8 @@ struct State {
     driver_rx: std::sync::mpsc::Receiver<DriverCommand>,
     driver_pending: Vec<PendingDriverCmd>,
     driver_shared: std::sync::Arc<super::driver::js::DriverShared>,
+    /// Plain-data tab mirror for bridge threads (never touches wry).
+    bridge_tabs: std::sync::Arc<std::sync::Mutex<Vec<super::bridge::BridgeTabInfo>>>,
     #[cfg(debug_assertions)]
     harness_started: bool,
 }
@@ -386,6 +386,7 @@ impl Shared {
             driver_rx,
             driver_pending: Vec::new(),
             driver_shared: std::sync::Arc::new(super::driver::js::DriverShared::default()),
+            bridge_tabs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(debug_assertions)]
             harness_started: false,
         })))
@@ -474,8 +475,14 @@ impl Shared {
     }
 
     fn emit_tabs(&self) {
-        let (tabs, active_id) = {
+        let (tabs, active_id, bridge_infos) = {
             let state = self.0.lock().unwrap();
+            let bridge_infos: Vec<super::bridge::BridgeTabInfo> = state
+                .model
+                .tabs()
+                .iter()
+                .map(super::bridge::bridge_tab_info)
+                .collect();
             let tabs = state
                 .model
                 .tabs()
@@ -494,8 +501,12 @@ impl Shared {
                     owner: t.owner.wire().to_string(),
                 })
                 .collect();
-            (tabs, state.model.active_id().map(|id| id.0))
+            (tabs, state.model.active_id().map(|id| id.0), bridge_infos)
         };
+        {
+            let mirror = self.0.lock().unwrap().bridge_tabs.clone();
+            *mirror.lock().unwrap() = bridge_infos;
+        }
         self.emit(&ChromeEvent::TabsChanged { tabs, active_id });
     }
 
@@ -557,6 +568,11 @@ impl Shared {
             .is_some_and(|t| now.duration_since(t) < AGENT_PARK_IDLE)
     }
 
+    #[allow(dead_code)] // plan-mandated seam (BrowserWindow::tab_snapshot)
+    fn tab_snapshot(&self) -> Vec<super::tabs::TabState> {
+        self.0.lock().unwrap().model.tabs().to_vec()
+    }
+
     fn sync_visibility(&self) {
         let now = Instant::now();
         let decisions: Vec<(TabId, bool)> = {
@@ -592,7 +608,9 @@ impl Shared {
                 .model
                 .tabs()
                 .iter()
-                .filter(|t| Self::agent_in_work(&state, t, now) && Some(t.id) != state.model.active_id())
+                .filter(|t| {
+                    Self::agent_in_work(&state, t, now) && Some(t.id) != state.model.active_id()
+                })
                 .map(|t| t.id)
                 .collect::<Vec<_>>();
             (
@@ -729,11 +747,7 @@ impl Shared {
     /// Bridge agent tab (D-06): appended, never activated, no address
     /// focus. Load is fire-and-forget; returns the id immediately.
     /// Hidden until the first bridge call restacks it (Task 3 state).
-    fn open_background_tab(
-        &self,
-        owner_session: u64,
-        url: Option<String>,
-    ) -> Option<TabId> {
+    fn open_background_tab(&self, owner_session: u64, url: Option<String>) -> Option<TabId> {
         let (window, size, id) = {
             let mut state = self.0.lock().unwrap();
             let id = state.model.open_background(owner_session);
@@ -841,8 +855,18 @@ impl Shared {
             match state.model.get(id) {
                 None => return, // T-02-01: unknown ids never reach a wry call.
                 Some(t) if t.owner.is_user() => {
-                    let users = state.model.tabs().iter().filter(|t| t.owner.is_user()).count();
-                    let agents = state.model.tabs().iter().filter(|t| !t.owner.is_user()).count();
+                    let users = state
+                        .model
+                        .tabs()
+                        .iter()
+                        .filter(|t| t.owner.is_user())
+                        .count();
+                    let agents = state
+                        .model
+                        .tabs()
+                        .iter()
+                        .filter(|t| !t.owner.is_user())
+                        .count();
                     users == 1 && agents > 0
                 }
                 Some(_) => false,
@@ -1864,10 +1888,29 @@ impl Shared {
         // wake_tab's sync_visibility (never before it).
         {
             let mut bridge_tabs: Vec<TabId> = Vec::new();
-            bridge_tabs.extend(keep.iter().filter(|p| p.cmd.bridge_ctx.is_some()).map(|p| p.cmd.tab));
-            bridge_tabs.extend(ready.iter().filter(|c| c.bridge_ctx.is_some()).map(|c| c.tab));
-            bridge_tabs.extend(trusted_ready.iter().filter(|c| c.bridge_ctx.is_some()).map(|c| c.tab));
-            bridge_tabs.extend(tab_ready.iter().filter(|c| c.bridge_ctx.is_some()).map(|c| c.tab));
+            bridge_tabs.extend(
+                keep.iter()
+                    .filter(|p| p.cmd.bridge_ctx.is_some())
+                    .map(|p| p.cmd.tab),
+            );
+            bridge_tabs.extend(
+                ready
+                    .iter()
+                    .filter(|c| c.bridge_ctx.is_some())
+                    .map(|c| c.tab),
+            );
+            bridge_tabs.extend(
+                trusted_ready
+                    .iter()
+                    .filter(|c| c.bridge_ctx.is_some())
+                    .map(|c| c.tab),
+            );
+            bridge_tabs.extend(
+                tab_ready
+                    .iter()
+                    .filter(|c| c.bridge_ctx.is_some())
+                    .map(|c| c.tab),
+            );
             if !bridge_tabs.is_empty() {
                 let mut state = self.0.lock().unwrap();
                 for tab in bridge_tabs {
@@ -1883,13 +1926,12 @@ impl Shared {
         self.restack_agent_tabs();
         for cmd in tab_ready {
             let result = match &cmd.tab_cmd {
-                Some(super::driver::js::TabCmd::OpenBackground {
-                    owner_session,
-                    url,
-                }) => match self.open_background_tab(*owner_session, url.clone()) {
-                    Some(id) => Ok(id.0.to_string()),
-                    None => Err(super::driver::DriverError::TabNotFound),
-                },
+                Some(super::driver::js::TabCmd::OpenBackground { owner_session, url }) => {
+                    match self.open_background_tab(*owner_session, url.clone()) {
+                        Some(id) => Ok(id.0.to_string()),
+                        None => Err(super::driver::DriverError::TabNotFound),
+                    }
+                }
                 Some(super::driver::js::TabCmd::CloseTab { tab }) => {
                     self.close_tab(*tab);
                     Ok("ok".to_string())
@@ -2477,6 +2519,36 @@ impl BrowserWindow {
 
     pub fn poll(&self) -> bool {
         self.shared.poll()
+    }
+
+    #[allow(dead_code)] // later-plan seams (Plan 02/03)
+    pub fn is_private(&self) -> bool {
+        self.kind == WindowKind::Private
+    }
+
+    /// Clone-and-drop tab snapshot for the bridge (lock released
+    /// before any driver/WebKit call by the caller).
+    #[allow(dead_code)] // plan artifact seam; mirror serves the bridge today
+    pub fn tab_snapshot(&self) -> Vec<super::tabs::TabState> {
+        self.shared.tab_snapshot()
+    }
+
+    pub fn next_park_deadline(&self) -> Option<Instant> {
+        self.shared.next_park_deadline()
+    }
+
+    /// Bridge snapshot closure over the plain-data mirror (Send+Sync;
+    /// bridge threads never touch State or wry).
+    pub fn bridge_snapshot_fn(
+        &self,
+    ) -> std::sync::Arc<dyn Fn() -> Vec<super::bridge::BridgeTabInfo> + Send + Sync> {
+        let mirror = self.shared.0.lock().unwrap().bridge_tabs.clone();
+        std::sync::Arc::new(move || mirror.lock().unwrap().clone())
+    }
+
+    #[allow(dead_code)] // Plan 03 toggle wake seam
+    pub fn request_redraw(&self) {
+        self.window.request_redraw();
     }
 }
 

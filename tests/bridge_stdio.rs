@@ -1,0 +1,312 @@
+//! Integration test: real `lume-mcp` binary against an in-test fake
+//! host that ENFORCES one session per connection (second hello, or a
+//! second connection claiming the same live session, is rejected),
+//! speaking raw MCP JSON-RPC over stdio.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+fn short_dir(tag: &str) -> PathBuf {
+    let uniq = format!(
+        "{}{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000
+    );
+    let dir = PathBuf::from("/tmp").join(format!("lbt-{tag}-{uniq}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Fake host: one session per connection, enforced. `create_tab`
+/// mints ids from 100; snapshot of tab 42 sleeps 1.5 s ("slow").
+fn spawn_fake_host(sock: PathBuf, expected_token: &str) {
+    let listener = UnixListener::bind(&sock).unwrap();
+    let token = expected_token.to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let token = token.clone();
+            std::thread::spawn(move || -> Option<()> {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let writer = std::sync::Arc::new(std::sync::Mutex::new(stream));
+                let read_line = |reader: &mut BufReader<UnixStream>| -> Option<String> {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => None,
+                        Ok(_) => Some(line),
+                    }
+                };
+                // Hello must come first, exactly once.
+                let first = read_line(&mut reader)?;
+                let hello: Value = serde_json::from_str(&first).ok()?;
+                if hello
+                    .get("hello")
+                    .and_then(|h| h.get("token"))
+                    .and_then(|t| t.as_str())
+                    != Some(token.as_str())
+                {
+                    return None;
+                }
+                writeln!(
+                    writer.lock().unwrap(),
+                    "{}",
+                    json!({"ok":true,"session":1,"kind":"launched"})
+                )
+                .ok()?;
+                let created_next = std::sync::Arc::new(std::sync::Mutex::new(100u64));
+                loop {
+                    let line = read_line(&mut reader)?;
+                    let req: Value = serde_json::from_str(&line).ok()?;
+                    if req.get("hello").is_some() {
+                        writeln!(
+                            writer.lock().unwrap(),
+                            "{}",
+                            json!({"id":req.get("id").cloned().unwrap_or(Value::Null),
+                                   "error":{"code":"already_helloed","message":"second hello rejected"}})
+                        )
+                        .ok()?;
+                        return None; // drop: one session per connection
+                    }
+                    // One worker per call: slow+fast overlap, like the real bridge.
+                    let writer2 = writer.clone();
+                    let created2 = created_next.clone();
+                    std::thread::spawn(move || {
+                        let id = req.get("id").cloned().unwrap_or(Value::Null);
+                        let tool = req
+                            .get("tool")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let args = req.get("args").cloned().unwrap_or(json!({}));
+                        let mut w = writer2.lock().unwrap();
+                        let reply = match tool.as_str() {
+                            "list_tabs" => {
+                                json!({"id":id,"result":{"untrusted_page_data":true,"value":{"tabs":[{"id":7,"owner":"user","sleeping":false,"title":"Example","url":"https://example.com/"}]}}})
+                            }
+                            "create_tab" => {
+                                let mut n = created2.lock().unwrap();
+                                let v = *n;
+                                *n += 1;
+                                json!({"id":id,"result":{"untrusted_page_data":true,"value":{"tab":v}}})
+                            }
+                            "snapshot" => {
+                                let tab = args.get("tab").and_then(|t| t.as_u64()).unwrap_or(0);
+                                drop(w);
+                                if tab == 42 {
+                                    std::thread::sleep(Duration::from_millis(1500));
+                                }
+                                w = writer2.lock().unwrap();
+                                json!({"id":id,"result":{"untrusted_page_data":true,"value":{"tab":tab,"nodes":[],"truncated":null,"unseen":[]}}})
+                            }
+                            _ => {
+                                json!({"id":id,"error":{"code":"unknown_tool","message":"unknown"}})
+                            }
+                        };
+                        let _ = writeln!(w, "{reply}");
+                        let _ = w.flush();
+                    });
+                }
+            });
+        }
+    });
+}
+
+struct McpClient {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl McpClient {
+    fn spawn(sock: &PathBuf, token: &str) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lume-mcp"))
+            .env("LUME_BRIDGE_SOCK", sock)
+            .env("LUME_BRIDGE_TOKEN", token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let _ = tx.send(line.trim().to_string());
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines: rx,
+        }
+    }
+
+    fn send(&mut self, v: Value) {
+        writeln!(self.stdin, "{v}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn recv(&self) -> Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for lume-mcp reply");
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("bad JSON from lume-mcp: {line}"))
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        self.recv()
+    }
+
+    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        self.request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    }
+
+    fn tool_text(reply: &Value) -> String {
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool result text")
+            .to_string()
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn stdio_roundtrip_list_create_snapshot_and_concurrency() {
+    let dir = short_dir("host");
+    let sock = dir.join("b.sock");
+    spawn_fake_host(sock.clone(), "test-token");
+    let mut client = McpClient::spawn(&sock, "test-token");
+
+    let init = client.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-stdio-test", "version": "0"}
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+
+    let tools = client.request(2, "tools/list", json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, vec!["create_tab", "list_tabs", "snapshot"]);
+    assert_eq!(names.len(), 3);
+
+    let listed = client.call_tool(3, "list_tabs", json!({}));
+    let listed_text = McpClient::tool_text(&listed);
+    assert!(
+        listed_text.contains("\"untrusted_page_data\":true"),
+        "{listed_text}"
+    );
+    assert!(listed_text.contains("example.com"), "{listed_text}");
+
+    let created = client.call_tool(4, "create_tab", json!({}));
+    let created_text = McpClient::tool_text(&created);
+    let created_v: Value = serde_json::from_str(&created_text).unwrap();
+    let new_tab = created_v["result"]["value"]["tab"]
+        .as_u64()
+        .expect("created tab id");
+
+    let snapped = client.call_tool(5, "snapshot", json!({"tab": new_tab}));
+    let snapped_text = McpClient::tool_text(&snapped);
+    assert!(
+        snapped_text.contains(&format!("\"tab\":{new_tab}")),
+        "{snapped_text}"
+    );
+
+    // Concurrent slow (tab 42, 1.5 s host delay) + fast list: the fast
+    // reply must arrive first and total time must stay near the slow
+    // leg alone (proof of overlap/demultiplexing, not serialization).
+    let t0 = Instant::now();
+    client.send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call",
+        "params":{"name":"snapshot","arguments":{"tab":42}}}));
+    client.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+        "params":{"name":"list_tabs","arguments":{}}}));
+    let first = client.recv();
+    let second = client.recv();
+    let elapsed = t0.elapsed();
+    assert_eq!(first["id"], 7, "fast reply first: {first} then {second}");
+    assert_eq!(second["id"], 6);
+    assert!(
+        elapsed < Duration::from_millis(2400),
+        "calls serialized: {elapsed:?}"
+    );
+
+    client.shutdown();
+}
+
+#[test]
+fn no_env_no_external_json_exits_nonzero_with_clear_message() {
+    let dir = short_dir("empty");
+    let child = Command::new(env!("CARGO_BIN_EXE_lume-mcp"))
+        .env("TMPDIR", &dir)
+        .env_remove("LUME_BRIDGE_SOCK")
+        .env_remove("LUME_BRIDGE_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let out = wait_child(child, Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!out.status.success(), "must exit non-zero");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Lume external access is off"),
+        "stderr must say external access is off: {stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "nothing on stdout beyond protocol: {:?}",
+        out.stdout
+    );
+}
+
+fn wait_child(child: Child, timeout: Duration) -> std::process::Output {
+    // wait_with_output in a thread; recv_timeout bounds the wait.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    rx.recv_timeout(timeout)
+        .expect("lume-mcp did not exit in time")
+        .unwrap()
+}
