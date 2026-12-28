@@ -648,11 +648,13 @@ impl Shared {
     }
 
     /// Park idle agent tabs: hidden again, occlusion detection back on.
+    /// The tab the user is looking at only gets its occlusion detection
+    /// back; hiding it would blank the window.
     fn park_due_agent_tabs(&self) {
         let now = Instant::now();
-        let due: Vec<TabId> = {
+        let (due, active): (Vec<TabId>, Option<TabId>) = {
             let state = self.0.lock().unwrap();
-            state
+            let due = state
                 .model
                 .tabs()
                 .iter()
@@ -662,12 +664,15 @@ impl Shared {
                         && !Self::agent_in_work(&state, t, now)
                 })
                 .map(|t| t.id)
-                .collect()
+                .collect();
+            (due, state.model.active_id())
         };
         for id in due {
-            self.with_page(id, |view| {
-                let _ = view.set_visible(false);
-            });
+            if Some(id) != active {
+                self.with_page(id, |view| {
+                    let _ = view.set_visible(false);
+                });
+            }
             #[cfg(target_os = "macos")]
             self.with_cloned_wkwebview(id, |wv| set_occlusion_detection(wv, true));
             self.0.lock().unwrap().pages.entry(id).or_default().stacked = false;
@@ -770,6 +775,9 @@ impl Shared {
             }
             Err(e) => {
                 self.log_create_error("failed to create agent tab webview", e);
+                let mut state = self.0.lock().unwrap();
+                state.pages.remove(&id);
+                state.model.close(id);
                 return None;
             }
         }
