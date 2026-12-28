@@ -235,6 +235,12 @@ fn main() -> Result<()> {
             .map(ControlFlow::WaitUntil)
             .unwrap_or(ControlFlow::Wait);
 
+        if matches!(event, Event::LoopDestroyed) {
+            // The process exits without dropping this closure: drop the
+            // bridge here so quitting removes its socket and external.json.
+            bridge_server = None;
+            return;
+        }
         if !booted {
             booted = true;
             set_dock_icon();
