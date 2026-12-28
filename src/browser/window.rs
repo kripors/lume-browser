@@ -558,8 +558,9 @@ impl Shared {
             builder
                 .with_initialization_script(init_js)
                 .with_initialization_script(EDITED_JS)
+                // No with_background_color: on macOS wry then turns off WebKit's own
+                // white canvas, and unstyled pages go black-on-dark in dark mode.
                 .with_html(NEW_TAB_HTML)
-                .with_background_color((255, 255, 255, 255))
                 .with_navigation_handler(|url| {
                     url.starts_with("http://")
                         || url.starts_with("https://")
