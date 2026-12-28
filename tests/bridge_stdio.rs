@@ -28,13 +28,19 @@ fn short_dir(tag: &str) -> PathBuf {
 
 /// Fake host: one session per connection, enforced. `create_tab`
 /// mints ids from 100; snapshot of tab 42 sleeps 1.5 s ("slow").
-fn spawn_fake_host(sock: PathBuf, expected_token: &str) {
+fn spawn_fake_host(
+    sock: PathBuf,
+    expected_token: &str,
+) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
     let listener = UnixListener::bind(&sock).unwrap();
     let token = expected_token.to_string();
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_outer = recorded.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let token = token.clone();
+            let recorded_outer = recorded_outer.clone();
             std::thread::spawn(move || -> Option<()> {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let writer = std::sync::Arc::new(std::sync::Mutex::new(stream));
@@ -79,6 +85,7 @@ fn spawn_fake_host(sock: PathBuf, expected_token: &str) {
                     // One worker per call: slow+fast overlap, like the real bridge.
                     let writer2 = writer.clone();
                     let created2 = created_next.clone();
+                    let recorded2 = recorded_outer.clone();
                     std::thread::spawn(move || {
                         let id = req.get("id").cloned().unwrap_or(Value::Null);
                         let tool = req
@@ -87,6 +94,10 @@ fn spawn_fake_host(sock: PathBuf, expected_token: &str) {
                             .unwrap_or("")
                             .to_string();
                         let args = req.get("args").cloned().unwrap_or(json!({}));
+                        recorded2
+                            .lock()
+                            .unwrap()
+                            .push(json!({"tool": tool, "args": args}));
                         let mut w = writer2.lock().unwrap();
                         let reply = match tool.as_str() {
                             "list_tabs" => {
@@ -105,10 +116,17 @@ fn spawn_fake_host(sock: PathBuf, expected_token: &str) {
                                     std::thread::sleep(Duration::from_millis(1500));
                                 }
                                 w = writer2.lock().unwrap();
-                                json!({"id":id,"result":{"untrusted_page_data":true,"value":{"tab":tab,"nodes":[],"truncated":null,"unseen":[]}}})
+                                if tab == 999 {
+                                    json!({"id":id,"error":{"code":"stale_ref","message":"stale ref"}})
+                                } else {
+                                    json!({"id":id,"result":{"untrusted_page_data":true,"value":{"tab":tab,"nodes":[],"truncated":null,"unseen":[]}}})
+                                }
+                            }
+                            _ if tool == "evaluate" => {
+                                json!({"id":id,"error":{"code":"unknown_tool","message":"no evaluate tool"}})
                             }
                             _ => {
-                                json!({"id":id,"error":{"code":"unknown_tool","message":"unknown"}})
+                                json!({"id":id,"result":{"untrusted_page_data":true,"value":{"tool":tool,"args":args}}})
                             }
                         };
                         let _ = writeln!(w, "{reply}");
@@ -118,6 +136,7 @@ fn spawn_fake_host(sock: PathBuf, expected_token: &str) {
             });
         }
     });
+    recorded
 }
 
 struct McpClient {
@@ -202,7 +221,7 @@ impl McpClient {
 fn stdio_roundtrip_list_create_snapshot_and_concurrency() {
     let dir = short_dir("host");
     let sock = dir.join("b.sock");
-    spawn_fake_host(sock.clone(), "test-token");
+    let recorded = spawn_fake_host(sock.clone(), "test-token");
     let mut client = McpClient::spawn(&sock, "test-token");
 
     let init = client.request(
@@ -226,8 +245,26 @@ fn stdio_roundtrip_list_create_snapshot_and_concurrency() {
         .collect();
     let mut sorted = names.clone();
     sorted.sort_unstable();
-    assert_eq!(sorted, vec!["create_tab", "list_tabs", "snapshot"]);
-    assert_eq!(names.len(), 3);
+    assert_eq!(
+        sorted,
+        vec![
+            "back",
+            "click",
+            "close_tab",
+            "create_tab",
+            "extract",
+            "forward",
+            "list_tabs",
+            "navigate",
+            "scroll",
+            "select_tab",
+            "snapshot",
+            "type",
+            "wait"
+        ]
+    );
+    assert_eq!(names.len(), 13);
+    assert!(!names.contains(&"evaluate"), "no evaluate tool: {names:?}");
 
     let listed = client.call_tool(3, "list_tabs", json!({}));
     let listed_text = McpClient::tool_text(&listed);
@@ -249,6 +286,56 @@ fn stdio_roundtrip_list_create_snapshot_and_concurrency() {
     assert!(
         snapped_text.contains(&format!("\"tab\":{new_tab}")),
         "{snapped_text}"
+    );
+
+    // Remaining tools round-trip with mapped args to the fake driver.
+    for (id, tool, args) in [
+        (10u64, "select_tab", json!({"tab": new_tab})),
+        (11, "click", json!({"ref": "e1", "trusted": true})),
+        (12, "type", json!({"ref": "e2", "text": "hello"})),
+        (13, "navigate", json!({"url": "https://example.com/"})),
+        (14, "back", json!({})),
+        (15, "forward", json!({})),
+        (
+            16,
+            "wait",
+            json!({"condition": {"kind": "text_present", "value": "x"}, "timeout_ms": 500}),
+        ),
+        (17, "scroll", json!({"target": {"page": {"dx": 0, "dy": 10}}})),
+        (18, "extract", json!({"max_chars": 50})),
+        (19, "close_tab", json!({"tab": new_tab})),
+    ] {
+        let reply = client.call_tool(id, tool, args);
+        let text = McpClient::tool_text(&reply);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["result"]["value"]["tool"], tool, "{tool}: {text}");
+    }
+    {
+        let seen = recorded.lock().unwrap();
+        let find = |tool: &str| {
+            seen.iter()
+                .find(|r| r["tool"] == tool)
+                .unwrap_or_else(|| panic!("{tool} not forwarded: {seen:?}"))
+                .clone()
+        };
+        assert_eq!(find("click")["args"]["ref"], "e1");
+        assert_eq!(find("click")["args"]["trusted"], true);
+        assert_eq!(find("type")["args"]["text"], "hello");
+        assert_eq!(find("navigate")["args"]["url"], "https://example.com/");
+        assert_eq!(find("wait")["args"]["condition"]["kind"], "text_present");
+        assert_eq!(find("wait")["args"]["timeout_ms"], 500);
+        assert_eq!(find("scroll")["args"]["target"]["page"]["dy"], 10);
+        assert_eq!(find("extract")["args"]["max_chars"], 50);
+        assert_eq!(find("select_tab")["args"]["tab"], new_tab);
+    }
+    // Bridge error surfaces as isError text carrying the typed code.
+    let stale = client.call_tool(20, "snapshot", json!({"tab": 999}));
+    assert_eq!(stale["result"]["isError"], true, "{stale}");
+    let stale_text = McpClient::tool_text(&stale);
+    assert!(stale_text.contains("\"stale_ref\""), "{stale_text}");
+    assert!(
+        stale_text.contains("\"untrusted_page_data\":true"),
+        "{stale_text}"
     );
 
     // Concurrent slow (tab 42, 1.5 s host delay) + fast list: the fast

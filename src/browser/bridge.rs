@@ -19,7 +19,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::driver::js::{BridgeAccess, BridgeCtx, JsPageDriver};
-use super::driver::{DriverError, PageDriver, Snapshot};
+use super::driver::{
+    DriverError, ExtractLimits, PageDriver, RefId, ScrollTarget, Snapshot, WaitCondition,
+    navigation_url_allowed,
+};
 use super::tabs::{TabId, TabOwner};
 
 pub const MAX_CONNECTIONS: usize = 8;
@@ -120,12 +123,33 @@ pub fn resolve_tab(
     Ok(info.clone())
 }
 
+/// One page operation, routed to the owning window's driver.
+#[derive(Debug, Clone)]
+pub enum PageOp {
+    Click { reference: RefId, trusted: bool },
+    Fill {
+        reference: RefId,
+        text: String,
+        trusted: bool,
+    },
+    Navigate { url: String },
+    Back,
+    Forward,
+    Wait {
+        condition: WaitCondition,
+        timeout_ms: u64,
+    },
+    Scroll { target: ScrollTarget },
+    Extract { max_chars: Option<usize> },
+}
+
 /// Window surface the bridge dispatches through. Production impl is
 /// [`WindowRegistry`]; tests use fakes. No State lock is held across
 /// these calls (snapshots are clone-and-drop).
 pub trait BridgeWindows: Send + Sync {
     fn tabs(&self) -> Vec<BridgeTabInfo>;
     fn snapshot(&self, tab: TabId, ctx: BridgeCtx) -> Result<Snapshot, BridgeError>;
+    fn page_op(&self, tab: TabId, ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError>;
     fn create_background(
         &self,
         owner_session: u64,
@@ -196,6 +220,63 @@ impl BridgeWindows for WindowRegistry {
             .with_bridge_ctx(ctx)
             .snapshot(tab)
             .map_err(|e| BridgeError::from_driver(&e))
+    }
+
+    fn page_op(&self, tab: TabId, ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError> {
+        let driver = self.entry_for(tab).ok_or_else(BridgeError::not_found)?;
+        let driver = driver.with_bridge_ctx(ctx);
+        let de = |e: DriverError| BridgeError::from_driver(&e);
+        let value = match op {
+            PageOp::Click { reference, trusted } => {
+                serde_json::to_value(driver.click(tab, &reference, trusted).map_err(de)?)
+                    .unwrap_or(Value::Null)
+            }
+            PageOp::Fill {
+                reference,
+                text,
+                trusted,
+            } => serde_json::to_value(
+                driver
+                    .fill(tab, &reference, &text, trusted)
+                    .map_err(de)?,
+            )
+            .unwrap_or(Value::Null),
+            PageOp::Navigate { url } => {
+                serde_json::to_value(driver.navigate(tab, &url).map_err(de)?)
+                    .unwrap_or(Value::Null)
+            }
+            PageOp::Back => {
+                serde_json::to_value(driver.back(tab).map_err(de)?).unwrap_or(Value::Null)
+            }
+            PageOp::Forward => {
+                serde_json::to_value(driver.forward(tab).map_err(de)?).unwrap_or(Value::Null)
+            }
+            PageOp::Wait {
+                condition,
+                timeout_ms,
+            } => {
+                driver
+                    .wait(tab, condition, Duration::from_millis(timeout_ms))
+                    .map_err(de)?;
+                json!({"waited": true})
+            }
+            PageOp::Scroll { target } => {
+                serde_json::to_value(driver.scroll(tab, target).map_err(de)?)
+                    .unwrap_or(Value::Null)
+            }
+            PageOp::Extract { max_chars } => serde_json::to_value(
+                driver
+                    .extract(
+                        tab,
+                        ExtractLimits {
+                            max_chars: max_chars.unwrap_or(0),
+                        },
+                    )
+                    .map_err(de)?,
+            )
+            .unwrap_or(Value::Null),
+        };
+        Ok(value)
     }
 
     fn create_background(
@@ -531,18 +612,25 @@ fn handle_connection(
         let windows = windows.clone();
         let writer2 = writer.clone();
         let inflight2 = inflight.clone();
-        let current = (*shared_current.lock().unwrap()).or(conn.current);
+        let current = *shared_current.lock().unwrap();
         let generation = conn.generation;
         let shared_current2 = shared_current.clone();
         let spawned = std::thread::Builder::new()
             .name("lume-bridge-call".into())
             .spawn(move || {
-                let (reply, created) = dispatch(&windows, conn.kind, &req, current, generation);
-                // create_tab selects the new tab BEFORE the reply goes
-                // out, so a sequential client's next default-tab call
-                // sees it.
-                if let Some(id) = created {
-                    *shared_current2.lock().unwrap() = Some(id);
+                let (reply, update) = dispatch(&windows, conn.kind, &req, current, generation);
+                // Selection changes (create/select/close) land BEFORE
+                // the reply goes out, so a sequential client's next
+                // default-tab call sees them.
+                match update {
+                    CurrentUpdate::Set(id) => *shared_current2.lock().unwrap() = Some(id),
+                    CurrentUpdate::Clear(id) => {
+                        let mut cur = shared_current2.lock().unwrap();
+                        if *cur == Some(id) {
+                            *cur = None;
+                        }
+                    }
+                    CurrentUpdate::Keep => {}
                 }
                 write_line(&writer2, reply);
                 inflight2.fetch_sub(1, Ordering::Relaxed);
@@ -589,21 +677,116 @@ fn err_reply(id: Value, e: &BridgeError) -> Value {
     json!({"id":id,"error":{"code":e.code,"message":e.message}})
 }
 
-/// Tracer dispatch: list_tabs / create_tab / snapshot (+ close_tab
-/// for the model's own tabs, Plan 02 widens). Returns the reply line;
-/// session-current updates ride `created` via the return tuple in
-/// `dispatch_with_current`.
+/// Session-current update returned by dispatch and applied by the
+/// worker before the reply is written.
+#[derive(Debug, Clone, Copy)]
+enum CurrentUpdate {
+    Keep,
+    Set(TabId),
+    Clear(TabId),
+}
+
+fn invalid(message: impl Into<String>) -> BridgeError {
+    BridgeError::new("invalid_params", message)
+}
+
+fn no_tab_selected() -> BridgeError {
+    BridgeError::new(
+        "no_tab_selected",
+        "no tab selected; create or select a tab first",
+    )
+}
+
+/// Args tab (explicit wins over the session's selected tab).
+fn pick_tab(req: &Value, current: Option<TabId>) -> Result<TabId, BridgeError> {
+    req.get("args")
+        .and_then(|a| a.get("tab"))
+        .and_then(|t| t.as_u64())
+        .map(TabId)
+        .or(current)
+        .ok_or_else(no_tab_selected)
+}
+
+fn resolve_page(
+    windows: &Arc<dyn BridgeWindows>,
+    kind: SessionKind,
+    req: &Value,
+    current: Option<TabId>,
+) -> Result<TabId, BridgeError> {
+    let tab = pick_tab(req, current)?;
+    resolve_tab(kind, &windows.tabs(), tab)?;
+    Ok(tab)
+}
+
+fn check_url(kind: SessionKind, url: &str) -> Result<(), BridgeError> {
+    let external_file = kind.is_external()
+        && url::Url::parse(url).is_ok_and(|u| u.scheme() == "file");
+    if external_file || !navigation_url_allowed(url) {
+        return Err(invalid("url not allowed"));
+    }
+    Ok(())
+}
+
+fn parse_condition(req: &Value) -> Result<WaitCondition, BridgeError> {
+    let args = req.get("args").cloned().unwrap_or(Value::Null);
+    let c = args.get("condition").cloned().unwrap_or(Value::Null);
+    if let Some(s) = c.as_str() {
+        return if s == "loaded" {
+            Ok(WaitCondition::Loaded)
+        } else {
+            Err(invalid("condition: unknown kind"))
+        };
+    }
+    if let Some(obj) = c.as_object() {
+        if let Some(kind) = obj.get("kind").and_then(|v| v.as_str()) {
+            return match kind {
+                "loaded" => Ok(WaitCondition::Loaded),
+                "text_present" => obj
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(|s| WaitCondition::TextPresent(s.to_string()))
+                    .ok_or_else(|| invalid("condition: text_present needs a value")),
+                "ref_present" => obj
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(|s| WaitCondition::RefPresent(RefId(s.to_string())))
+                    .ok_or_else(|| invalid("condition: ref_present needs a value")),
+                _ => Err(invalid("condition: unknown kind")),
+            };
+        }
+        if obj.contains_key("loaded") {
+            return Ok(WaitCondition::Loaded);
+        }
+        if let Some(s) = obj.get("text_present").and_then(|v| v.as_str()) {
+            return Ok(WaitCondition::TextPresent(s.to_string()));
+        }
+        if let Some(s) = obj.get("ref_present").and_then(|v| v.as_str()) {
+            return Ok(WaitCondition::RefPresent(RefId(s.to_string())));
+        }
+    }
+    Err(invalid("condition is required"))
+}
+
 fn dispatch(
     windows: &Arc<dyn BridgeWindows>,
     kind: SessionKind,
     req: &Value,
     current: Option<TabId>,
     generation: u64,
-) -> (Value, Option<TabId>) {
+) -> (Value, CurrentUpdate) {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     match dispatch_inner(windows, kind, req, current, generation) {
-        Ok((v, created)) => (ok_reply(id, v), created),
-        Err(e) => (err_reply(id, &e), None),
+        Ok((v, update)) => {
+            let reply = ok_reply(id.clone(), v);
+            // Serialized replies are capped at 256 KiB.
+            if serde_json::to_string(&reply).map(|s| s.len()).unwrap_or(0) > MAX_LINE {
+                let e = BridgeError::new("result_too_large", "result too large");
+                (err_reply(id, &e), CurrentUpdate::Keep)
+            } else {
+                (reply, update)
+            }
+        }
+        Err(e) => (err_reply(id, &e), CurrentUpdate::Keep),
     }
 }
 
@@ -613,7 +796,7 @@ fn dispatch_inner(
     req: &Value,
     current: Option<TabId>,
     generation: u64,
-) -> Result<(Value, Option<TabId>), BridgeError> {
+) -> Result<(Value, CurrentUpdate), BridgeError> {
     let tool = req.get("tool").and_then(|t| t.as_str()).unwrap_or("");
     match tool {
         "list_tabs" => {
@@ -631,63 +814,111 @@ fn dispatch_inner(
                     })
                 })
                 .collect();
-            Ok((json!({"tabs": visible}), None))
+            Ok((json!({"tabs": visible}), CurrentUpdate::Keep))
         }
         "create_tab" => {
-            // NOTE: current-tab selection happens host-side in the
-            // connection loop fast path below for create (see
-            // handle_connection); tracer dispatch creates the tab.
             let url = req
                 .get("args")
                 .and_then(|a| a.get("url"))
                 .and_then(|u| u.as_str())
                 .map(str::to_string);
+            if let Some(u) = &url {
+                check_url(kind, u)?;
+            }
             let ctx = ctx_for(kind, generation, BridgeAccess::PageOps);
             let id = windows.create_background(kind.session(), url, ctx)?;
-            Ok((json!({"tab": id.0}), Some(id)))
+            Ok((json!({"tab": id.0}), CurrentUpdate::Set(id)))
+        }
+        "select_tab" => {
+            let tab = pick_tab(req, current)?;
+            resolve_tab(kind, &windows.tabs(), tab)?;
+            Ok((json!({"selected": tab.0}), CurrentUpdate::Set(tab)))
         }
         "snapshot" => {
-            let tab_arg = req
-                .get("args")
-                .and_then(|a| a.get("tab"))
-                .and_then(|t| t.as_u64())
-                .map(TabId);
-            let tab = match tab_arg.or(current) {
-                Some(t) => t,
-                None => {
-                    return Err(BridgeError::new(
-                        "no_tab_selected",
-                        "no tab selected; create or select a tab first",
-                    ));
-                }
-            };
-            let tabs = windows.tabs();
-            let info = resolve_tab(kind, &tabs, tab)?;
-            let _ = info;
+            let tab = resolve_page(windows, kind, req, current)?;
             let ctx = ctx_for(kind, generation, BridgeAccess::PageOps);
             let snap = windows.snapshot(tab, ctx)?;
-            Ok((serde_json::to_value(&snap).unwrap_or(Value::Null), None))
+            Ok((
+                serde_json::to_value(&snap).unwrap_or(Value::Null),
+                CurrentUpdate::Keep,
+            ))
+        }
+        "click" | "type" | "navigate" | "back" | "forward" | "wait" | "scroll" | "extract" => {
+            let tab = resolve_page(windows, kind, req, current)?;
+            let args = req.get("args").cloned().unwrap_or(Value::Null);
+            let trusted = args.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false);
+            let reference = |req: &Value| -> Result<RefId, BridgeError> {
+                req.get("args")
+                    .and_then(|a| a.get("ref"))
+                    .and_then(|r| r.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| RefId(s.to_string()))
+                    .ok_or_else(|| invalid("ref is required"))
+            };
+            let op = match tool {
+                "click" => PageOp::Click {
+                    reference: reference(req)?,
+                    trusted,
+                },
+                "type" => PageOp::Fill {
+                    reference: reference(req)?,
+                    text: args
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .ok_or_else(|| invalid("text is required"))?
+                        .to_string(),
+                    trusted,
+                },
+                "navigate" => {
+                    let url = args
+                        .get("url")
+                        .and_then(|u| u.as_str())
+                        .ok_or_else(|| invalid("url is required"))?;
+                    check_url(kind, url)?;
+                    PageOp::Navigate {
+                        url: url.to_string(),
+                    }
+                }
+                "back" => PageOp::Back,
+                "forward" => PageOp::Forward,
+                "wait" => PageOp::Wait {
+                    condition: parse_condition(req)?,
+                    timeout_ms: args
+                        .get("timeout_ms")
+                        .and_then(|t| t.as_u64())
+                        .unwrap_or(0),
+                },
+                "scroll" => {
+                    let raw = args
+                        .get("target")
+                        .ok_or_else(|| invalid("target is required"))?
+                        .clone();
+                    PageOp::Scroll {
+                        target: serde_json::from_value::<ScrollTarget>(raw)
+                            .map_err(|_| invalid("target is invalid"))?,
+                    }
+                }
+                _ => PageOp::Extract {
+                    max_chars: args.get("max_chars").and_then(|m| m.as_u64()).map(|m| m as usize),
+                },
+            };
+            let ctx = ctx_for(kind, generation, BridgeAccess::PageOps);
+            let value = windows.page_op(tab, ctx, op)?;
+            Ok((value, CurrentUpdate::Keep))
         }
         "close_tab" => {
-            let tab = req
-                .get("args")
-                .and_then(|a| a.get("tab"))
-                .and_then(|t| t.as_u64())
-                .map(TabId)
-                .or(current)
-                .ok_or_else(|| BridgeError::new("no_tab_selected", "no tab selected"))?;
+            let tab = pick_tab(req, current)?;
             let tabs = windows.tabs();
             let info = resolve_tab(kind, &tabs, tab)?;
-            // External may close only its own (resolve_tab enforces);
-            // launched may close only its own agent tabs (Plan 02
-            // distinct not_owner; tracer: same tab_not_found-safe path
-            // for user tabs is widened in Plan 02).
-            if info.owner.is_user() {
+            // Close requires ownership of the tab by this session.
+            // (External already got tab_not_found above; the distinct
+            // Launched not_owner lands with the resolve matrix.)
+            if info.owner != TabOwner::Agent(kind.session()) {
                 return Err(BridgeError::not_found());
             }
             let ctx = ctx_for(kind, generation, BridgeAccess::Close);
             windows.close_tab(tab, ctx)?;
-            Ok((json!({"closed": tab.0}), None))
+            Ok((json!({"closed": tab.0}), CurrentUpdate::Clear(tab)))
         }
         other => Err(BridgeError::new(
             "unknown_tool",
@@ -705,6 +936,9 @@ mod tests {
     struct FakeState {
         tabs: Mutex<Vec<BridgeTabInfo>>,
         slow_ms: u64,
+        evals: Mutex<Vec<String>>,
+        big_extract: AtomicBool,
+        fail_create: AtomicBool,
     }
 
     struct FakeWindows {
@@ -729,12 +963,43 @@ mod tests {
                 Err(BridgeError::not_found())
             }
         }
+        fn page_op(&self, tab: TabId, _ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError> {
+            if !self.tabs().iter().any(|t| t.id == tab) {
+                return Err(BridgeError::not_found());
+            }
+            self.state.evals.lock().unwrap().push(format!("{op:?}"));
+            if let PageOp::Click { reference, .. } = &op
+                && reference.0 == "stale"
+            {
+                return Err(BridgeError::new("stale_ref", "stale ref"));
+            }
+            Ok(match op {
+                PageOp::Click { .. } => json!({"clicked": true}),
+                PageOp::Fill { .. } => json!({"accepted": true}),
+                PageOp::Navigate { url } => json!({"url": url, "completed": true}),
+                PageOp::Back | PageOp::Forward => {
+                    json!({"url": "https://example.com/", "completed": true})
+                }
+                PageOp::Wait { .. } => json!({"waited": true}),
+                PageOp::Scroll { .. } => json!({"scroll_top": 0.0, "scroll_left": 0.0}),
+                PageOp::Extract { .. } => {
+                    if self.state.big_extract.load(Ordering::Relaxed) {
+                        json!({"text": "x".repeat(300_000), "truncated": false})
+                    } else {
+                        json!({"text": "hi", "truncated": false})
+                    }
+                }
+            })
+        }
         fn create_background(
             &self,
             owner_session: u64,
             _url: Option<String>,
             _ctx: BridgeCtx,
         ) -> Result<TabId, BridgeError> {
+            if self.state.fail_create.load(Ordering::Relaxed) {
+                return Err(BridgeError::new("timeout", "timed out"));
+            }
             let id = TabId(100 + self.state.tabs.lock().unwrap().len() as u64);
             self.state.tabs.lock().unwrap().push(BridgeTabInfo {
                 id,
@@ -770,6 +1035,7 @@ mod tests {
                 },
             ]),
             slow_ms,
+            ..FakeState::default()
         });
         // Short path: Unix socket paths cap at ~104 bytes.
         let short = uuid::Uuid::new_v4().simple().to_string();
@@ -960,6 +1226,61 @@ mod tests {
         let n = r.read_line(&mut line).unwrap_or(0);
         assert_eq!(n, 0, "hello-less connection must be dropped");
         assert!(t0.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn page_tools_roundtrip_and_error_mapping() {
+        let (server, state, sock) = fake_server(0);
+        let token = server.mint_launched_token();
+        let (mut s, mut r) = connect(&sock, &token); // session 1
+        let mine = TabId(77);
+        state.tabs.lock().unwrap().push(BridgeTabInfo {
+            id: mine,
+            owner: TabOwner::Agent(1),
+            sleeping: false,
+            title: "Mine".into(),
+            url: String::new(),
+        });
+        let mut id = 0u64;
+        let mut call_tool = |s: &mut UnixStream, r: &mut BufReader<UnixStream>, tool: &str, args: Value| {
+            id += 1;
+            call(s, r, json!({"id": id, "tool": tool, "args": args}))
+        };
+        for (tool, args) in [
+            ("click", json!({"tab":77,"ref":"e1"})),
+            ("type", json!({"tab":77,"ref":"e1","text":"hello"})),
+            ("navigate", json!({"tab":77,"url":"https://example.com/"})),
+            ("back", json!({"tab":77})),
+            ("forward", json!({"tab":77})),
+            (
+                "wait",
+                json!({"tab":77,"condition":{"kind":"text_present","value":"x"},"timeout_ms":1000}),
+            ),
+            ("scroll", json!({"tab":77,"target":{"page":{"dx":0,"dy":10}}})),
+            ("extract", json!({"tab":77,"max_chars":100})),
+        ] {
+            let v = call_tool(&mut s, &mut r, tool, args);
+            assert!(v.get("result").is_some(), "{tool}: {v}");
+        }
+        let evals = state.evals.lock().unwrap().clone();
+        assert!(evals.iter().any(|e| e.contains("Click")), "{evals:?}");
+        assert!(evals.iter().any(|e| e.contains("Fill")), "{evals:?}");
+        assert!(evals.iter().any(|e| e.contains("Navigate")), "{evals:?}");
+        assert!(evals.iter().any(|e| e.contains("Wait")), "{evals:?}");
+        assert!(evals.iter().any(|e| e.contains("Scroll")), "{evals:?}");
+        assert!(evals.iter().any(|e| e.contains("Extract")), "{evals:?}");
+        // StaleRef surfaces with its driver code.
+        let v = call_tool(&mut s, &mut r, "click", json!({"tab":77,"ref":"stale"}));
+        assert_eq!(v["error"]["code"], "stale_ref", "{v}");
+        // select_tab moves only the session pointer; snapshot defaults to it.
+        let v = call_tool(&mut s, &mut r, "select_tab", json!({"tab":1}));
+        assert!(v.get("result").is_some(), "{v}");
+        let v = call_tool(&mut s, &mut r, "snapshot", json!({}));
+        assert!(v.get("result").is_some(), "{v}");
+        // Oversized reply is capped to the typed error.
+        state.big_extract.store(true, Ordering::Relaxed);
+        let v = call_tool(&mut s, &mut r, "extract", json!({"tab":77}));
+        assert_eq!(v["error"]["code"], "result_too_large", "{v}");
     }
 
     #[test]
