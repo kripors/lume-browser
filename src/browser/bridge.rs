@@ -101,10 +101,7 @@ impl BridgeError {
         Self::new("not_owner", "tab is not owned by this session")
     }
     fn tab_asleep() -> Self {
-        Self::new(
-            "tab_asleep",
-            "user tab is asleep; ask the user to open it",
-        )
+        Self::new("tab_asleep", "user tab is asleep; ask the user to open it")
     }
 }
 
@@ -157,21 +154,30 @@ pub fn resolve_tab(
 /// One page operation, routed to the owning window's driver.
 #[derive(Debug, Clone)]
 pub enum PageOp {
-    Click { reference: RefId, trusted: bool },
+    Click {
+        reference: RefId,
+        trusted: bool,
+    },
     Fill {
         reference: RefId,
         text: String,
         trusted: bool,
     },
-    Navigate { url: String },
+    Navigate {
+        url: String,
+    },
     Back,
     Forward,
     Wait {
         condition: WaitCondition,
         timeout_ms: u64,
     },
-    Scroll { target: ScrollTarget },
-    Extract { max_chars: Option<usize> },
+    Scroll {
+        target: ScrollTarget,
+    },
+    Extract {
+        max_chars: Option<usize>,
+    },
 }
 
 /// Window surface the bridge dispatches through. Production impl is
@@ -215,11 +221,7 @@ fn agent_tab_count(tabs: &[BridgeTabInfo]) -> usize {
         .count()
 }
 
-fn limit_error(
-    kind: SessionKind,
-    tabs: &[BridgeTabInfo],
-    live: &LiveSessions,
-) -> BridgeError {
+fn limit_error(kind: SessionKind, tabs: &[BridgeTabInfo], live: &LiveSessions) -> BridgeError {
     if kind.is_external() {
         // No counts for External: one generic text (no oracle).
         BridgeError::new(
@@ -342,15 +344,10 @@ impl BridgeWindows for WindowRegistry {
                 reference,
                 text,
                 trusted,
-            } => serde_json::to_value(
-                driver
-                    .fill(tab, &reference, &text, trusted)
-                    .map_err(de)?,
-            )
-            .unwrap_or(Value::Null),
+            } => serde_json::to_value(driver.fill(tab, &reference, &text, trusted).map_err(de)?)
+                .unwrap_or(Value::Null),
             PageOp::Navigate { url } => {
-                serde_json::to_value(driver.navigate(tab, &url).map_err(de)?)
-                    .unwrap_or(Value::Null)
+                serde_json::to_value(driver.navigate(tab, &url).map_err(de)?).unwrap_or(Value::Null)
             }
             PageOp::Back => {
                 serde_json::to_value(driver.back(tab).map_err(de)?).unwrap_or(Value::Null)
@@ -368,8 +365,7 @@ impl BridgeWindows for WindowRegistry {
                 json!({"waited": true})
             }
             PageOp::Scroll { target } => {
-                serde_json::to_value(driver.scroll(tab, target).map_err(de)?)
-                    .unwrap_or(Value::Null)
+                serde_json::to_value(driver.scroll(tab, target).map_err(de)?).unwrap_or(Value::Null)
             }
             PageOp::Extract { max_chars } => serde_json::to_value(
                 driver
@@ -560,6 +556,7 @@ impl BridgeServer {
 
     /// True only for the instance that bound the socket (Plan 03
     /// external-toggle seam reads this flag).
+    #[allow(dead_code)] // Plan 03 seam (debug harness print uses it today)
     pub fn owns_socket(&self) -> bool {
         self.owns_socket
     }
@@ -622,6 +619,7 @@ impl Drop for BridgeServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one Arc per shared bridge state
 fn accept_loop(
     listener: UnixListener,
     tokens: TokenRegistry,
@@ -845,12 +843,7 @@ struct ConnectionState {
     generation: u64,
 }
 
-fn ctx_for(
-    kind: SessionKind,
-    generation: u64,
-    access: BridgeAccess,
-    no_wake: bool,
-) -> BridgeCtx {
+fn ctx_for(kind: SessionKind, generation: u64, access: BridgeAccess, no_wake: bool) -> BridgeCtx {
     BridgeCtx {
         generation,
         no_wake,
@@ -909,8 +902,8 @@ fn resolve_page(
 }
 
 fn check_url(kind: SessionKind, url: &str) -> Result<(), BridgeError> {
-    let external_file = kind.is_external()
-        && url::Url::parse(url).is_ok_and(|u| u.scheme() == "file");
+    let external_file =
+        kind.is_external() && url::Url::parse(url).is_ok_and(|u| u.scheme() == "file");
     if external_file || !navigation_url_allowed(url) {
         return Err(invalid("url not allowed"));
     }
@@ -1061,7 +1054,10 @@ fn dispatch_inner(
         "click" | "type" | "navigate" | "back" | "forward" | "wait" | "scroll" | "extract" => {
             let (tab, info) = resolve_page(windows, kind, req, current)?;
             let args = req.get("args").cloned().unwrap_or(Value::Null);
-            let trusted = args.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false);
+            let trusted = args
+                .get("trusted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let reference = |req: &Value| -> Result<RefId, BridgeError> {
                 req.get("args")
                     .and_then(|a| a.get("ref"))
@@ -1098,10 +1094,7 @@ fn dispatch_inner(
                 "forward" => PageOp::Forward,
                 "wait" => PageOp::Wait {
                     condition: parse_condition(req)?,
-                    timeout_ms: args
-                        .get("timeout_ms")
-                        .and_then(|t| t.as_u64())
-                        .unwrap_or(0),
+                    timeout_ms: args.get("timeout_ms").and_then(|t| t.as_u64()).unwrap_or(0),
                 },
                 "scroll" => {
                     let raw = args
@@ -1114,7 +1107,10 @@ fn dispatch_inner(
                     }
                 }
                 _ => PageOp::Extract {
-                    max_chars: args.get("max_chars").and_then(|m| m.as_u64()).map(|m| m as usize),
+                    max_chars: args
+                        .get("max_chars")
+                        .and_then(|m| m.as_u64())
+                        .map(|m| m as usize),
                 },
             };
             let ctx = ctx_for(
@@ -1541,10 +1537,11 @@ mod tests {
             url: String::new(),
         });
         let mut id = 0u64;
-        let mut call_tool = |s: &mut UnixStream, r: &mut BufReader<UnixStream>, tool: &str, args: Value| {
-            id += 1;
-            call(s, r, json!({"id": id, "tool": tool, "args": args}))
-        };
+        let mut call_tool =
+            |s: &mut UnixStream, r: &mut BufReader<UnixStream>, tool: &str, args: Value| {
+                id += 1;
+                call(s, r, json!({"id": id, "tool": tool, "args": args}))
+            };
         for (tool, args) in [
             ("click", json!({"tab":77,"ref":"e1"})),
             ("type", json!({"tab":77,"ref":"e1","text":"hello"})),
@@ -1555,7 +1552,10 @@ mod tests {
                 "wait",
                 json!({"tab":77,"condition":{"kind":"text_present","value":"x"},"timeout_ms":1000}),
             ),
-            ("scroll", json!({"tab":77,"target":{"page":{"dx":0,"dy":10}}})),
+            (
+                "scroll",
+                json!({"tab":77,"target":{"page":{"dx":0,"dy":10}}}),
+            ),
             ("extract", json!({"tab":77,"max_chars":100})),
         ] {
             let v = call_tool(&mut s, &mut r, tool, args);
@@ -1678,7 +1678,9 @@ mod tests {
         let v = create(&windows, &limiter, &live, launched);
         assert_eq!(v["error"]["code"], "timeout", "{v}");
         assert_eq!(agent_tab_count(&state.tabs.lock().unwrap()), 1);
-        state.insert_then_fail_create.store(false, Ordering::Relaxed);
+        state
+            .insert_then_fail_create
+            .store(false, Ordering::Relaxed);
         let mut ids = Vec::new();
         for _ in 0..4 {
             let v = create(&windows, &limiter, &live, launched);
@@ -1690,12 +1692,20 @@ mod tests {
         let v = create(&windows, &limiter, &live, launched);
         assert_eq!(v["error"]["code"], "agent_tab_limit", "{v}");
         assert!(
-            v["error"]["message"].as_str().unwrap().contains("0 from ended"),
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("0 from ended"),
             "{v}"
         );
         // Once session 1 ends, its 5 tabs are the ended ones.
         live.lock().unwrap().remove(&1);
-        let v = create(&windows, &limiter, &live, SessionKind::Launched { session: 2 });
+        let v = create(
+            &windows,
+            &limiter,
+            &live,
+            SessionKind::Launched { session: 2 },
+        );
         assert!(
             v["error"]["message"]
                 .as_str()
@@ -1711,8 +1721,7 @@ mod tests {
             SessionKind::External { session: 9 },
         );
         assert_eq!(
-            v["error"]["message"],
-            "agent tab limit reached; close an agent tab first",
+            v["error"]["message"], "agent tab limit reached; close an agent tab first",
             "{v}"
         );
         // Closing one agent tab frees the slot again.
@@ -1737,9 +1746,7 @@ mod tests {
     #[test]
     fn revoke_after_enqueue_zero_evaluations() {
         let (fake, state) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
-        state
-            .slow_ms
-            .store(300, Ordering::Relaxed);
+        state.slow_ms.store(300, Ordering::Relaxed);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
         let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
@@ -1777,9 +1784,7 @@ mod tests {
         assert!(server.owns_socket());
         let other_state = Arc::new(FakeState::default());
         let second = BridgeServer::start_with(
-            Arc::new(FakeWindows {
-                state: other_state,
-            }),
+            Arc::new(FakeWindows { state: other_state }),
             sock.clone(),
             Duration::from_millis(300),
         )
@@ -1812,7 +1817,11 @@ mod tests {
     #[test]
     fn sleeping_user_tab_asleep_over_socket() {
         let (server, state, sock) = fake_server(0);
-        state.tabs.lock().unwrap().push(bt(88, TabOwner::User, true));
+        state
+            .tabs
+            .lock()
+            .unwrap()
+            .push(bt(88, TabOwner::User, true));
         let token = server.mint_launched_token();
         let (mut s, mut r) = connect(&sock, &token);
         let v = call(

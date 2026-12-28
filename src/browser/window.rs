@@ -1858,18 +1858,12 @@ impl Shared {
                     } else {
                         match state.model.get(p.cmd.tab) {
                             None => Some(super::driver::DriverError::TabNotFound),
-                            Some(t)
-                                if ctx.no_wake
-                                    && t.owner.is_user()
-                                    && t.sleeping =>
-                            {
+                            Some(t) if ctx.no_wake && t.owner.is_user() && t.sleeping => {
                                 Some(super::driver::DriverError::TabAsleep)
                             }
                             Some(t)
-                                if ctx.access
-                                    == super::driver::js::BridgeAccess::Close
-                                    && t.owner
-                                        != super::tabs::TabOwner::Agent(ctx.session) =>
+                                if ctx.access == super::driver::js::BridgeAccess::Close
+                                    && t.owner != super::tabs::TabOwner::Agent(ctx.session) =>
                             {
                                 Some(super::driver::DriverError::TabNotFound)
                             }

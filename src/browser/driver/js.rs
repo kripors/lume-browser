@@ -242,7 +242,8 @@ impl DriverShared {
     }
 
     pub fn bridge_generation(&self, session: u64) -> u64 {
-        self.bridge_gen_cell(session).load(std::sync::atomic::Ordering::SeqCst)
+        self.bridge_gen_cell(session)
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn bridge_cancelled_cell(&self, session: u64) -> Arc<std::sync::atomic::AtomicBool> {
@@ -1227,10 +1228,7 @@ mod tests {
             Some(DriverError::Revoked)
         ));
         // Other sessions are unaffected.
-        let other = BridgeCtx {
-            session: 8,
-            ..ctx
-        };
+        let other = BridgeCtx { session: 8, ..ctx };
         assert!(shared.bridge_refusal(&other).is_none());
     }
 

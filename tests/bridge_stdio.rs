@@ -301,7 +301,11 @@ fn stdio_roundtrip_list_create_snapshot_and_concurrency() {
             "wait",
             json!({"condition": {"kind": "text_present", "value": "x"}, "timeout_ms": 500}),
         ),
-        (17, "scroll", json!({"target": {"page": {"dx": 0, "dy": 10}}})),
+        (
+            17,
+            "scroll",
+            json!({"target": {"page": {"dx": 0, "dy": 10}}}),
+        ),
         (18, "extract", json!({"max_chars": 50})),
         (19, "close_tab", json!({"tab": new_tab})),
     ] {
