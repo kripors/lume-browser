@@ -1277,7 +1277,13 @@ impl PageDriver for JsPageDriver {
         // Always dispatch: even a fragment-only change is a real
         // navigation whose resulting URL must be observed (item 2).
         // wait_nav detects the same-document case via live position.
-        let before_pos = self.doc_position(tab, Duration::from_secs(3));
+        // Mid-load the document cannot answer: do not hold up the navigation.
+        let pos_timeout = if before.seq != before.finished_seq && !before.failed {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(3)
+        };
+        let before_pos = self.doc_position(tab, pos_timeout);
         let same_doc = before_pos.as_deref().is_some_and(|p| {
             let href = p.lines().next().unwrap_or("");
             !href.is_empty() && strip_fragment(href) == strip_fragment(url) && href != url

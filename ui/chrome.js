@@ -63,7 +63,8 @@ function renderAddress() {
     addressEl.value = displayOf(url);
   }
   const isHttp = url.startsWith("http://");
-  const isHttps = url.startsWith("https://");
+  // Host-owned: false on the error page, where no connection was made.
+  const isHttps = !!(tab && tab.secure);
   // SVGElement has no `hidden` IDL property; toggle the attribute.
   lockIcon.toggleAttribute("hidden", !isHttps);
   notSecure.hidden = !(isHttp && url);

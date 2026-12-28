@@ -49,8 +49,36 @@ const CHROME_JS: &str = include_str!("../../ui/chrome.js");
 const ERROR_HTML: &str = include_str!("../../ui/error.html");
 
 /// wry 0.58 exposes no navigation-failure callback (provisional or committed),
-/// so a load that never commits within this window is treated as failed.
-const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// so off macOS a load that never commits within this window counts as failed.
+#[cfg(not(target_os = "macos"))]
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `isLoading` drops for about 1 ms when one load replaces another (every
+/// tab wake), so WebKit must stay idle this long before a load counts as over.
+#[cfg(target_os = "macos")]
+const IDLE_GRACE: Duration = Duration::from_millis(250);
+
+/// True once a pending load is over. If it never committed, it failed.
+/// WebKit keeps `isLoading` true while a slow server is still answering.
+#[cfg(target_os = "macos")]
+fn load_ended(page: &mut PageRuntime) -> bool {
+    use wry::WebViewExtMacOS;
+    let idle = page
+        .view
+        .as_ref()
+        .is_some_and(|v| unsafe { !v.webview().isLoading() });
+    if !idle {
+        page.idle_since = None;
+        return false;
+    }
+    page.idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_GRACE
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_ended(page: &mut PageRuntime) -> bool {
+    page.load_started
+        .is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT)
+}
 
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -249,6 +277,18 @@ pub fn page_bounds(size: PhysicalSize<u32>) -> Rect {
     }
 }
 
+impl PageRuntime {
+    fn begin_load(&mut self) {
+        self.committed = false;
+        self.load_started = Some(Instant::now());
+        self.last_progress = -1.0;
+        #[cfg(target_os = "macos")]
+        {
+            self.idle_since = None;
+        }
+    }
+}
+
 #[derive(Default)]
 struct PageRuntime {
     view: Option<WebView>,
@@ -256,6 +296,9 @@ struct PageRuntime {
     failed_url: Option<String>,
     showing_error: bool,
     load_started: Option<Instant>,
+    /// macOS: when WebKit went idle during an uncommitted load.
+    #[cfg(target_os = "macos")]
+    idle_since: Option<Instant>,
     last_progress: f64,
     last_probe_at: Option<Instant>,
     restore_scroll: Option<f64>,
@@ -736,9 +779,7 @@ impl Shared {
             if let Some(page) = state.pages.get_mut(&id) {
                 page.failed_url = None;
                 page.showing_error = false;
-                page.committed = false;
-                page.load_started = Some(Instant::now());
-                page.last_progress = -1.0;
+                page.begin_load();
             }
         }
         self.0
@@ -783,9 +824,7 @@ impl Shared {
                 tab.loading = true;
             }
             if let Some(page) = state.pages.get_mut(&id) {
-                page.committed = false;
-                page.load_started = Some(Instant::now());
-                page.last_progress = -1.0;
+                page.begin_load();
             }
         }
         let cur = self.tab_url(id);
@@ -837,6 +876,7 @@ impl Shared {
             };
             tab.loading = false;
             tab.title = "Can't reach this page".into();
+            tab.secure = false;
             tab.favicon = None;
             tab.can_go_back = false;
             tab.can_go_forward = false;
@@ -1590,7 +1630,17 @@ impl Shared {
             // Stay pending while asleep (post-wake) or loading: evaluating
             // mid-load hits the interim document and its callback may
             // never fire. The deadline check above bounds this wait.
-            if sleeping || loading {
+            // Host-side navigation evaluates nothing and must be able to
+            // replace a load stuck on a slow server.
+            let replaces_load = matches!(
+                p.cmd.nav,
+                Some(
+                    super::driver::js::NavAction::Load(_)
+                        | super::driver::js::NavAction::Back
+                        | super::driver::js::NavAction::Forward
+                )
+            );
+            if sleeping || loading && !replaces_load {
                 keep.push(p);
                 continue;
             }
@@ -1739,7 +1789,7 @@ impl Shared {
         self.sweep_sleep_eligible();
         let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
         for id in tab_ids {
-            let (deadline_hit, committed) = {
+            let failed = {
                 let mut s = self.0.lock().unwrap();
                 let loading = s.model.get(id).is_some_and(|t| t.loading);
                 let Some(page) = s.pages.get_mut(&id) else {
@@ -1764,9 +1814,9 @@ impl Shared {
                 if let Some((back, forward)) = bounds {
                     s.driver_shared.note_history_bounds(id, back, forward);
                 }
-                (hit, committed_now)
+                failed
             };
-            if deadline_hit && !committed {
+            if failed {
                 self.fail(id);
             }
         }
