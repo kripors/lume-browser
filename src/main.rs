@@ -264,7 +264,10 @@ fn main() -> Result<()> {
                         if server.owns_socket()
                             && std::env::var_os("LUME_DRIVER_HARNESS").is_some_and(|v| v == "1")
                         {
-                            let token = server.mint_launched_token();
+                            let (conversation, token) = server.mint_launched_conversation();
+                            let _ =
+                                server.begin_turn(conversation, browser::bridge::TurnKind::Message);
+                            server.set_harness_allow_all(conversation);
                             eprintln!(
                                 "LUME_BRIDGE_HARNESS socket={} token={token}",
                                 server.socket_path().display()

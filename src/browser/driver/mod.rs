@@ -290,6 +290,8 @@ pub enum DriverError {
     TabNotFound,
     #[error("session revoked")]
     Revoked,
+    #[error("the agent is not in a turn")]
+    NoActiveTurn,
     #[error("user tab is asleep")]
     TabAsleep,
 }
@@ -311,6 +313,7 @@ impl DriverError {
             Self::Timeout => "timeout",
             Self::TabNotFound => "tab_not_found",
             Self::Revoked => "revoked",
+            Self::NoActiveTurn => "no_active_turn",
             Self::TabAsleep => "tab_asleep",
         }
     }

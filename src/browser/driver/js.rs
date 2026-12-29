@@ -102,6 +102,8 @@ pub fn trusted_click_select_refused(tag: &str, in_select: bool) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BridgeCtx {
     pub generation: u64,
+    /// Active turn generation stamped by ctx_for (0 for External).
+    pub turn: u64,
     pub no_wake: bool,
     pub session: u64,
     pub access: BridgeAccess,
@@ -232,6 +234,9 @@ pub struct DriverShared {
     /// atomic loads, so the drain never takes the bridge registry lock.
     bridge_gens: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>,
     bridge_cancelled: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Active turn per launched bridge session (0 = no active turn);
+    /// queued commands stamped with another turn are refused at drain.
+    bridge_turns: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>,
 }
 
 impl DriverShared {
@@ -275,10 +280,31 @@ impl DriverShared {
             || self.bridge_generation(session) != generation
     }
 
+    pub fn set_bridge_turn(&self, session: u64, turn: u64) {
+        self.bridge_turn_cell(session)
+            .store(turn, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn bridge_turn_cell(&self, session: u64) -> Arc<std::sync::atomic::AtomicU64> {
+        self.bridge_turns
+            .lock()
+            .unwrap()
+            .entry(session)
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .clone()
+    }
+
+    pub fn bridge_turn(&self, session: u64) -> u64 {
+        self.bridge_turn_cell(session)
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Drain-time refusal for a stamped bridge command, if any.
     pub fn bridge_refusal(&self, ctx: &BridgeCtx) -> Option<DriverError> {
         if self.bridge_revoked(ctx.session, ctx.generation) {
             Some(DriverError::Revoked)
+        } else if !ctx.external && self.bridge_turn(ctx.session) != ctx.turn {
+            Some(DriverError::NoActiveTurn)
         } else {
             None
         }
@@ -553,11 +579,16 @@ impl JsPageDriver {
     /// session has been revoked (generation bumped / token flipped).
     fn check_bridge_revoked(&self) -> Result<(), DriverError> {
         match self.bridge_ctx {
-            Some(ctx) if self.shared.bridge_revoked(ctx.session, ctx.generation) => {
-                Err(DriverError::Revoked)
-            }
+            Some(ctx) => match self.shared.bridge_refusal(&ctx) {
+                Some(e) => Err(e),
+                None => Ok(()),
+            },
             _ => Ok(()),
         }
+    }
+
+    pub fn set_bridge_turn(&self, session: u64, turn: u64) {
+        self.shared.set_bridge_turn(session, turn);
     }
 
     /// Current snapshot generation for a tab (0 before any snapshot).
@@ -1230,6 +1261,7 @@ mod tests {
         let g0 = shared.bridge_generation(7);
         let ctx = BridgeCtx {
             generation: g0,
+            turn: 0,
             no_wake: true,
             session: 7,
             access: BridgeAccess::PageOps,

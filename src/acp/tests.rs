@@ -69,6 +69,7 @@ fn test_config(dir: &Path) -> AcpConfig {
         bridge_socket: dir.join("bridge.sock"),
         bridge_token: "test-token".to_string(),
         lume_mcp_path: Some(lume_mcp_exe()),
+        hub: None,
     }
 }
 
@@ -520,6 +521,68 @@ fn acp_flood_drops_chunks_but_delivers_turn_finished() {
     assert!(
         chunks <= 300,
         "bounded channel must drop chunks, got {chunks}"
+    );
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_hub_turn_cleared_after_resolve_error_and_death() {
+    use crate::browser::bridge::ConversationHub;
+    for (mode, expect_error) in [("stream", false), ("prompt-error", true), ("crash", false)] {
+        let dir = short_dir("hubturn");
+        let log = dir.join("fake.log");
+        let hub = ConversationHub::default();
+        let mut cfg = test_config(&dir);
+        cfg.hub = Some(hub.clone());
+        let rt = runtime();
+        let client = AcpClient::new(rt.handle(), fake_def(mode, &log, 0), cfg);
+        let conversation = client.conversation().expect("hub mints conversation");
+        assert!(client.prompt("hello"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut done = false;
+        while Instant::now() < deadline && !done {
+            match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(AcpEvent::TurnFinished { .. }) => done = true,
+                Ok(AcpEvent::AgentError { .. }) if expect_error => done = true,
+                Ok(AcpEvent::AgentExited { .. }) if mode == "crash" => done = true,
+                Ok(_) => {}
+                Err(e) => panic!("{mode}: {e:?}"),
+            }
+        }
+        assert!(done, "{mode} turn ended");
+        assert!(
+            hub.active_turn(conversation).is_none(),
+            "{mode}: turn must never stay active"
+        );
+        drop(client);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn acp_cancel_clears_active_turn_immediately() {
+    use crate::browser::bridge::ConversationHub;
+    let dir = short_dir("hubcancel");
+    let log = dir.join("fake.log");
+    let hub = ConversationHub::default();
+    let mut cfg = test_config(&dir);
+    cfg.hub = Some(hub.clone());
+    let rt = runtime();
+    let client = AcpClient::new(rt.handle(), fake_def("stream", &log, 3000), cfg);
+    let conversation = client.conversation().unwrap();
+    assert!(client.prompt("hello"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hub.active_turn(conversation).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(hub.active_turn(conversation).is_some(), "turn began");
+    assert!(client.cancel());
+    assert!(
+        hub.active_turn(conversation).is_none(),
+        "Stop clears the turn at once"
     );
     drop(client);
     drop(rt);

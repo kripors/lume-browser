@@ -25,6 +25,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::agent::{AcpError, AgentDef, PermissionRule, SessionParams, resolve_command};
+use crate::browser::bridge::{ConversationHub, ConversationId, TurnKind};
 
 /// Events from the ACP task to the host (std mpsc; the main loop drains).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,9 +179,13 @@ impl Drop for ProcessGroupGuard {
 pub struct AcpConfig {
     pub workdir: PathBuf,
     pub bridge_socket: PathBuf,
+    /// Token used when `hub` is None (isolated fake-agent tests).
     pub bridge_token: String,
     /// Injected at spawn; None uses the sibling of current_exe().
     pub lume_mcp_path: Option<PathBuf>,
+    /// When set, the client mints its launched conversation token before
+    /// spawn and drives the conversation's active turn around each prompt.
+    pub hub: Option<ConversationHub>,
 }
 
 enum ClientCommand {
@@ -193,6 +198,8 @@ enum ClientCommand {
 pub struct AcpClient {
     pid: Arc<AtomicU32>,
     guard: Arc<ProcessGroupGuard>,
+    conversation: Option<ConversationId>,
+    hub: Option<ConversationHub>,
     events: std::sync::mpsc::Receiver<AcpEvent>,
     commands: UnboundedSender<ClientCommand>,
 }
@@ -206,22 +213,47 @@ impl Drop for AcpClient {
 }
 
 impl AcpClient {
-    pub fn new(runtime: &tokio::runtime::Handle, def: AgentDef, config: AcpConfig) -> Self {
+    pub fn new(runtime: &tokio::runtime::Handle, def: AgentDef, mut config: AcpConfig) -> Self {
         let (event_tx, event_rx) = std::sync::mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let pid = Arc::new(AtomicU32::new(0));
         let task_pid = pid.clone();
         let guard = Arc::new(ProcessGroupGuard::new());
         let task_guard = guard.clone();
+        let (conversation, hub) = match &config.hub {
+            Some(hub) => {
+                let (conversation, token) = hub.mint_launched();
+                config.bridge_token = token;
+                (Some(conversation), Some(hub.clone()))
+            }
+            None => (None, None),
+        };
+        let task_hub = hub.clone();
         runtime.spawn(async move {
-            run_client(def, config, cmd_rx, event_tx, task_pid, task_guard).await;
+            run_client(
+                def,
+                config,
+                task_hub,
+                conversation,
+                cmd_rx,
+                event_tx,
+                task_pid,
+                task_guard,
+            )
+            .await;
         });
         Self {
             pid,
             guard,
+            conversation,
+            hub,
             events: event_rx,
             commands: cmd_tx,
         }
+    }
+
+    pub fn conversation(&self) -> Option<ConversationId> {
+        self.conversation
     }
 
     /// Send one prompt text (already built with [`build_prompt`] by the host).
@@ -232,6 +264,11 @@ impl AcpClient {
     }
 
     pub fn cancel(&self) -> bool {
+        // Stop clears the active turn at once (host-side backstop: any
+        // already-stamped bridge call is refused when drained).
+        if let (Some(hub), Some(conversation)) = (&self.hub, self.conversation) {
+            hub.clear_turn_on_stop(conversation);
+        }
         self.commands.send(ClientCommand::Cancel).is_ok()
     }
 
@@ -292,14 +329,21 @@ fn decide_permission_rule(
     RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
 }
 
+#[allow(clippy::too_many_arguments)] // one Arc per shared client state
 async fn run_client(
     def: AgentDef,
     config: AcpConfig,
+    hub: Option<ConversationHub>,
+    conversation: Option<ConversationId>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ClientCommand>,
     events: std::sync::mpsc::SyncSender<AcpEvent>,
     pid_shared: Arc<AtomicU32>,
     guard: Arc<ProcessGroupGuard>,
 ) {
+    let turn_hub = match (hub, conversation) {
+        (Some(hub), Some(conversation)) => Some((hub, conversation)),
+        _ => None,
+    };
     let emit_error = |code: AcpError| {
         let _ = events.send(AcpEvent::AgentError {
             code: code.code().to_string(),
@@ -455,12 +499,33 @@ async fn run_client(
                     match cmd_rx.recv().await {
                         Some(ClientCommand::Prompt(t)) => t,
                         Some(ClientCommand::Cancel) => {
+                            if let Some((hub, conversation)) = &turn_hub {
+                                hub.clear_turn_on_stop(*conversation);
+                            }
                             let _ =
                                 cx.send_notification(CancelNotification::new(session_id.clone()));
                             continue;
                         }
                         None => return Ok(()),
                     }
+                };
+                let turn = match &turn_hub {
+                    Some((hub, conversation)) => {
+                        match hub.begin_turn(*conversation, TurnKind::Message) {
+                            Ok(n) => Some(n),
+                            Err(_) => {
+                                send_terminal_async(
+                                    &tx_main,
+                                    AcpEvent::AgentError {
+                                        code: AcpError::TurnActive.code().to_string(),
+                                    },
+                                )
+                                .await;
+                                continue;
+                            }
+                        }
+                    }
+                    None => None,
                 };
                 let request = PromptRequest::new(
                     session_id.clone(),
@@ -474,14 +539,26 @@ async fn run_client(
                         cmd = cmd_rx.recv() => match cmd {
                             Some(ClientCommand::Prompt(t)) => pending.push_back(t),
                             Some(ClientCommand::Cancel) => {
+                                if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
+                                    hub.clear_turn_on_stop(*conversation);
+                                    let _ = n;
+                                }
                                 let _ = cx.send_notification(CancelNotification::new(
                                     session_id.clone(),
                                 ));
                             }
-                            None => return Ok(()),
+                            None => {
+                                if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
+                                    hub.end_turn(*conversation, n);
+                                }
+                                return Ok(());
+                            }
                         }
                     }
                 };
+                if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
+                    hub.end_turn(*conversation, n);
+                }
                 match response {
                     Ok(resp) => {
                         send_terminal_async(

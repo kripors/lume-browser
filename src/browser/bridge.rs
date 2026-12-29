@@ -26,6 +26,7 @@ use super::driver::{
     navigation_url_allowed,
 };
 use super::tabs::{TabId, TabOwner};
+use uuid::Uuid;
 
 pub const MAX_CONNECTIONS: usize = 8;
 pub const MAX_INFLIGHT: usize = 4;
@@ -36,12 +37,29 @@ pub const MAX_LINE: usize = 256 * 1024;
 /// A client that stops reading for this long loses its connection.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One conversation per window (D-05). Minted with its launched token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConversationId(Uuid);
+
+/// What kind of turn is active: a user message or a page summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Summary turns begin in 04-03
+pub enum TurnKind {
+    Message,
+    Summary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveTurn {
+    pub n: u64,
+    pub kind: TurnKind,
+}
+
 /// Token kind in the host-side registry (D-10: the host decides a
 /// session's kind from the token presented, never from client claims).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // External constructed via register_external_token (Plan 03)
 enum TokenKind {
-    Launched,
+    Launched { conversation: ConversationId },
     External,
 }
 
@@ -108,6 +126,12 @@ impl BridgeError {
     }
     fn tab_asleep() -> Self {
         Self::new("tab_asleep", "user tab is asleep; ask the user to open it")
+    }
+    fn no_active_turn() -> Self {
+        Self::new("no_active_turn", "the agent is not in a turn")
+    }
+    fn approval_required() -> Self {
+        Self::new("approval_required", "changing a user tab requires approval")
     }
 }
 
@@ -207,6 +231,9 @@ pub trait BridgeWindows: Send + Sync {
     }
     /// Revoke a session everywhere (generation bump + cancel token).
     fn revoke_session(&self, _session: u64) {}
+    /// Mirror the conversation's active turn (0 = none) so queued
+    /// commands stamped with a stale turn are refused at drain time.
+    fn set_bridge_turn(&self, _session: u64, _turn: u64) {}
 }
 
 /// Atomic slot counter for the 5-agent-tab limit (D-04): the count is
@@ -427,6 +454,13 @@ impl BridgeWindows for WindowRegistry {
             e.driver.revoke_bridge_session(session);
         }
     }
+
+    fn set_bridge_turn(&self, session: u64, turn: u64) {
+        let entries = self.entries.lock().unwrap();
+        for e in entries.iter() {
+            e.driver.set_bridge_turn(session, turn);
+        }
+    }
 }
 
 /// `$TMPDIR/lume-bridge-<uid>` — fixed per user so external clients
@@ -453,9 +487,227 @@ pub fn external_json_path() -> PathBuf {
 
 type TokenRegistry = Arc<Mutex<HashMap<String, TokenKind>>>;
 
+#[derive(Default)]
+struct ConversationState {
+    active_turn: Option<ActiveTurn>,
+    /// D-03 answers per user tab (filled in 04-03).
+    #[allow(dead_code)]
+    answers: HashMap<TabId, bool>,
+    last_turn: u64,
+    /// Debug-only harness exemption; never settable from IPC or config.
+    #[cfg(debug_assertions)]
+    allow_all: bool,
+}
+
+#[derive(Default)]
+struct HubInner {
+    conversations: HashMap<ConversationId, ConversationState>,
+    sessions: HashMap<u64, ConversationId>,
+}
+
+/// Shared conversation state: baked into the bridge server and cloned to
+/// the ACP client so both see the same active turn and token binding.
+#[derive(Clone, Default)]
+pub struct ConversationHub {
+    inner: Arc<Mutex<HubInner>>,
+    tokens: TokenRegistry,
+    windows: Arc<Mutex<Option<Arc<dyn BridgeWindows>>>>,
+}
+
+impl ConversationHub {
+    fn sync_turn(&self, conversation: ConversationId) {
+        let Some(windows) = self.windows.lock().unwrap().clone() else {
+            return;
+        };
+        let (turn, sessions): (u64, Vec<u64>) = {
+            let inner = self.inner.lock().unwrap();
+            let turn = inner
+                .conversations
+                .get(&conversation)
+                .and_then(|s| s.active_turn)
+                .map(|t| t.n)
+                .unwrap_or(0);
+            let sessions = inner
+                .sessions
+                .iter()
+                .filter(|(_, c)| **c == conversation)
+                .map(|(s, _)| *s)
+                .collect();
+            (turn, sessions)
+        };
+        for session in sessions {
+            windows.set_bridge_turn(session, turn);
+        }
+    }
+    pub fn mint_launched(&self) -> (ConversationId, String) {
+        let conversation = ConversationId(Uuid::new_v4());
+        let token = Uuid::new_v4().to_string();
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(token.clone(), TokenKind::Launched { conversation });
+        self.inner
+            .lock()
+            .unwrap()
+            .conversations
+            .insert(conversation, ConversationState::default());
+        (conversation, token)
+    }
+
+    fn attach_session(&self, session: u64, conversation: ConversationId) -> bool {
+        let turn = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.conversations.contains_key(&conversation) {
+                return false;
+            }
+            inner.sessions.insert(session, conversation);
+            inner
+                .conversations
+                .get(&conversation)
+                .and_then(|s| s.active_turn)
+                .map(|t| t.n)
+                .unwrap_or(0)
+        };
+        if let Some(windows) = self.windows.lock().unwrap().clone() {
+            windows.set_bridge_turn(session, turn);
+        }
+        true
+    }
+
+    fn detach_session(&self, session: u64) {
+        self.inner.lock().unwrap().sessions.remove(&session);
+    }
+
+    pub fn conversation_for(&self, session: u64) -> Option<ConversationId> {
+        self.inner.lock().unwrap().sessions.get(&session).copied()
+    }
+
+    pub fn begin_turn(
+        &self,
+        conversation: ConversationId,
+        kind: TurnKind,
+    ) -> Result<u64, BridgeError> {
+        let mut inner = self.inner.lock().unwrap();
+        let state = inner
+            .conversations
+            .get_mut(&conversation)
+            .ok_or_else(|| BridgeError::new("internal", "unknown conversation"))?;
+        if let Some(active) = state.active_turn {
+            return Err(BridgeError::new(
+                "internal",
+                format!("turn {} already active", active.n),
+            ));
+        }
+        state.last_turn += 1;
+        let n = state.last_turn;
+        state.active_turn = Some(ActiveTurn { n, kind });
+        drop(inner);
+        self.sync_turn(conversation);
+        Ok(n)
+    }
+
+    pub fn end_turn(&self, conversation: ConversationId, n: u64) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(state) = inner.conversations.get_mut(&conversation)
+                && state.active_turn.map(|t| t.n) == Some(n)
+            {
+                state.active_turn = None;
+            }
+        }
+        self.sync_turn(conversation);
+    }
+
+    pub fn clear_turn_on_stop(&self, conversation: ConversationId) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(state) = inner.conversations.get_mut(&conversation) {
+                state.active_turn = None;
+            }
+        }
+        self.sync_turn(conversation);
+    }
+
+    pub fn active_turn(&self, conversation: ConversationId) -> Option<ActiveTurn> {
+        self.inner
+            .lock()
+            .unwrap()
+            .conversations
+            .get(&conversation)
+            .and_then(|s| s.active_turn)
+    }
+
+    /// Summary flag helper (04-03 uses the kind for summary-turn refusal).
+    #[allow(dead_code)]
+    pub fn active_turn_kind(&self, conversation: ConversationId) -> Option<TurnKind> {
+        self.active_turn(conversation).map(|t| t.kind)
+    }
+
+    /// Revalidation helper: a call stamped with `turn` is stale when the
+    /// conversation has no active turn or a different one.
+    #[allow(dead_code)] // test-fake revalidation; production checks live in DriverShared
+    pub fn turn_refusal(&self, session: u64, turn: u64) -> Option<BridgeError> {
+        let conversation = self.conversation_for(session)?;
+        match self.active_turn(conversation) {
+            Some(active) if active.n == turn => None,
+            _ => Some(BridgeError::no_active_turn()),
+        }
+    }
+
+    /// True only for the debug-only harness conversation (allow-all flag).
+    pub fn allows_user_changes(&self, conversation: ConversationId) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            self.inner
+                .lock()
+                .unwrap()
+                .conversations
+                .get(&conversation)
+                .is_some_and(|s| s.allow_all)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = conversation;
+            false
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_allow_all(&self, conversation: ConversationId) {
+        if let Some(state) = self
+            .inner
+            .lock()
+            .unwrap()
+            .conversations
+            .get_mut(&conversation)
+        {
+            state.allow_all = true;
+        }
+    }
+
+    fn revoke(&self, conversation: ConversationId) -> Vec<u64> {
+        self.tokens.lock().unwrap().retain(
+            |_, k| !matches!(k, TokenKind::Launched { conversation: c } if *c == conversation),
+        );
+        let mut inner = self.inner.lock().unwrap();
+        inner.conversations.remove(&conversation);
+        let sessions: Vec<u64> = inner
+            .sessions
+            .iter()
+            .filter(|(_, c)| **c == conversation)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in &sessions {
+            inner.sessions.remove(s);
+        }
+        sessions
+    }
+}
+
 pub struct BridgeServer {
     socket_path: PathBuf,
     tokens: TokenRegistry,
+    conversations: ConversationHub,
     windows: Arc<dyn BridgeWindows>,
     registry: Option<Arc<WindowRegistry>>,
     shutdown: Arc<AtomicBool>,
@@ -481,13 +733,6 @@ fn external_path_for(socket_path: &std::path::Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("external.json"))
 }
 
-/// Register a launched-agent token (Phase 4 launching entry point).
-/// Returns the token; it is never logged.
-#[allow(dead_code)] // Phase 4 launching seam (method below is used today)
-pub fn mint_launched_token(server: &BridgeServer) -> String {
-    server.mint_launched_token()
-}
-
 impl BridgeServer {
     pub fn start() -> std::io::Result<Self> {
         let registry = Arc::new(WindowRegistry::new());
@@ -511,10 +756,16 @@ impl BridgeServer {
         // Stale-socket probe: a live host answering means this is a
         // second instance — do not bind, unlink, or touch its files.
         if socket_path.exists() && UnixStream::connect(&socket_path).is_ok() {
+            let tokens: TokenRegistry = Arc::new(Mutex::new(HashMap::new()));
             return Ok(Self {
                 external_path: external_path_for(&socket_path),
                 socket_path,
-                tokens: Arc::new(Mutex::new(HashMap::new())),
+                conversations: ConversationHub {
+                    inner: Arc::default(),
+                    tokens: tokens.clone(),
+                    windows: Arc::default(),
+                },
+                tokens,
                 windows,
                 registry: None,
                 shutdown: Arc::new(AtomicBool::new(false)),
@@ -537,9 +788,15 @@ impl BridgeServer {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
         }
+        let tokens: TokenRegistry = Arc::new(Mutex::new(HashMap::new()));
         let server = Self {
             socket_path: socket_path.clone(),
-            tokens: Arc::new(Mutex::new(HashMap::new())),
+            conversations: ConversationHub {
+                inner: Arc::default(),
+                tokens: tokens.clone(),
+                windows: Arc::default(),
+            },
+            tokens,
             windows,
             registry: None,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -552,7 +809,9 @@ impl BridgeServer {
             external_conns: Arc::new(Mutex::new(HashMap::new())),
             external_path: external_path_for(&socket_path),
         };
+        *server.conversations.windows.lock().unwrap() = Some(server.windows.clone());
         let tokens = server.tokens.clone();
+        let conversations = server.conversations.clone();
         let windows = server.windows.clone();
         let limiter = server.limiter.clone();
         let live_sessions = server.live_sessions.clone();
@@ -566,6 +825,7 @@ impl BridgeServer {
                 accept_loop(
                     listener,
                     tokens,
+                    conversations,
                     windows,
                     limiter,
                     live_sessions,
@@ -603,13 +863,53 @@ impl BridgeServer {
         self.live_sessions.lock().unwrap().remove(&session);
     }
 
-    pub fn mint_launched_token(&self) -> String {
-        let token = uuid::Uuid::new_v4().to_string();
-        self.tokens
-            .lock()
-            .unwrap()
-            .insert(token.clone(), TokenKind::Launched);
-        token
+    /// Mint a launched conversation: creates the conversation state, binds a
+    /// fresh token to it, and returns both (the token is never logged).
+    pub fn mint_launched_conversation(&self) -> (ConversationId, String) {
+        self.conversations.mint_launched()
+    }
+
+    #[allow(dead_code)] // 04-02 window wiring seam
+    pub fn conversation_hub(&self) -> ConversationHub {
+        self.conversations.clone()
+    }
+
+    pub fn begin_turn(
+        &self,
+        conversation: ConversationId,
+        kind: TurnKind,
+    ) -> Result<u64, BridgeError> {
+        self.conversations.begin_turn(conversation, kind)
+    }
+
+    #[allow(dead_code)]
+    pub fn end_turn(&self, conversation: ConversationId, n: u64) {
+        self.conversations.end_turn(conversation, n);
+    }
+
+    #[allow(dead_code)] // 04-02 Stop wiring calls these via the hub/server
+    pub fn clear_turn_on_stop(&self, conversation: ConversationId) {
+        self.conversations.clear_turn_on_stop(conversation);
+    }
+
+    #[allow(dead_code)]
+    pub fn active_turn(&self, conversation: ConversationId) -> Option<ActiveTurn> {
+        self.conversations.active_turn(conversation)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn set_harness_allow_all(&self, conversation: ConversationId) {
+        self.conversations.set_allow_all(conversation);
+    }
+
+    /// Revoke a conversation: delete its token, drop its state, and revoke
+    /// every bridge session attached to it.
+    #[allow(dead_code)] // 04-02 teardown hooks call this
+    pub fn revoke_conversation(&self, conversation: ConversationId) {
+        let sessions = self.conversations.revoke(conversation);
+        for session in sessions {
+            self.revoke_session(session);
+        }
     }
 
     /// Plan 03's external-access toggle registers its token here.
@@ -736,6 +1036,7 @@ impl Drop for BridgeServer {
 fn accept_loop(
     listener: UnixListener,
     tokens: TokenRegistry,
+    conversations: ConversationHub,
     windows: Arc<dyn BridgeWindows>,
     limiter: Arc<CreateLimiter>,
     live_sessions: LiveSessions,
@@ -756,6 +1057,7 @@ fn accept_loop(
         }
         conns.fetch_add(1, Ordering::Relaxed);
         let tokens = tokens.clone();
+        let conversations = conversations.clone();
         let windows = windows.clone();
         let limiter = limiter.clone();
         let live_sessions = live_sessions.clone();
@@ -768,6 +1070,7 @@ fn accept_loop(
                 handle_connection(
                     stream,
                     tokens,
+                    conversations,
                     windows,
                     limiter,
                     live_sessions,
@@ -814,6 +1117,7 @@ fn read_capped(reader: &mut impl BufRead) -> Option<String> {
 fn handle_connection(
     stream: UnixStream,
     tokens: TokenRegistry,
+    conversations: ConversationHub,
     windows: Arc<dyn BridgeWindows>,
     limiter: Arc<CreateLimiter>,
     live_sessions: LiveSessions,
@@ -848,9 +1152,17 @@ fn handle_connection(
     };
     let session_id = next_session.fetch_add(1, Ordering::Relaxed);
     let kind = match kind_tag {
-        TokenKind::Launched => SessionKind::Launched {
-            session: session_id,
-        },
+        TokenKind::Launched { conversation } => {
+            // A second connection presenting the same token shares the
+            // conversation; a revoked conversation's token authenticates
+            // nothing (token is removed on revoke).
+            if !conversations.attach_session(session_id, conversation) {
+                return;
+            }
+            SessionKind::Launched {
+                session: session_id,
+            }
+        }
         TokenKind::External => SessionKind::External {
             session: session_id,
         },
@@ -916,6 +1228,7 @@ fn handle_connection(
         }
         inflight.fetch_add(1, Ordering::Relaxed);
         let windows = windows.clone();
+        let conversations = conversations.clone();
         let limiter = limiter.clone();
         let live_sessions = live_sessions.clone();
         let writer2 = writer.clone();
@@ -930,6 +1243,7 @@ fn handle_connection(
                     &windows,
                     &limiter,
                     &live_sessions,
+                    &conversations,
                     conn.kind,
                     &req,
                     current,
@@ -965,6 +1279,7 @@ fn handle_connection(
     // with its generation are refused at drain time, never executed.
     windows.revoke_session(session_id);
     live_sessions.lock().unwrap().remove(&session_id);
+    conversations.detach_session(session_id);
     external_conns.lock().unwrap().remove(&session_id);
     let _ = &mut conn;
 }
@@ -984,9 +1299,16 @@ struct ConnectionState {
     generation: u64,
 }
 
-fn ctx_for(kind: SessionKind, generation: u64, access: BridgeAccess, no_wake: bool) -> BridgeCtx {
+fn ctx_for(
+    kind: SessionKind,
+    generation: u64,
+    turn: u64,
+    access: BridgeAccess,
+    no_wake: bool,
+) -> BridgeCtx {
     BridgeCtx {
         generation,
+        turn,
         no_wake,
         session: kind.session(),
         access,
@@ -1092,10 +1414,12 @@ fn parse_condition(req: &Value) -> Result<WaitCondition, BridgeError> {
     Err(invalid("condition is required"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     windows: &Arc<dyn BridgeWindows>,
     limiter: &Arc<CreateLimiter>,
     live_sessions: &LiveSessions,
+    hub: &ConversationHub,
     kind: SessionKind,
     req: &Value,
     current: Option<TabId>,
@@ -1106,6 +1430,7 @@ fn dispatch(
         windows,
         limiter,
         live_sessions,
+        hub,
         kind,
         req,
         current,
@@ -1138,15 +1463,32 @@ fn recheck_owner(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_inner(
     windows: &Arc<dyn BridgeWindows>,
     limiter: &Arc<CreateLimiter>,
     live_sessions: &LiveSessions,
+    hub: &ConversationHub,
     kind: SessionKind,
     req: &Value,
     current: Option<TabId>,
     generation: u64,
 ) -> Result<(Value, CurrentUpdate), BridgeError> {
+    // Launched sessions only act inside an active turn; ctx_for stamps the
+    // conversation's active turn generation, never a blind "current" one.
+    // External sessions keep today's stamping (turn 0) unchanged.
+    let launched = if kind.is_external() {
+        None
+    } else {
+        let conversation = hub
+            .conversation_for(kind.session())
+            .ok_or_else(BridgeError::no_active_turn)?;
+        let active = hub
+            .active_turn(conversation)
+            .ok_or_else(BridgeError::no_active_turn)?;
+        Some((conversation, active.n))
+    };
+    let turn = launched.map(|(_, n)| n).unwrap_or(0);
     let tool = req.get("tool").and_then(|t| t.as_str()).unwrap_or("");
     match tool {
         "list_tabs" => {
@@ -1181,7 +1523,7 @@ fn dispatch_inner(
             // AFTER insertion leaves the model count carrying the tab,
             // so releasing the reservation neither leaks nor doubles.
             limiter.reserve(windows, kind, live_sessions)?;
-            let ctx = ctx_for(kind, generation, BridgeAccess::PageOps, false);
+            let ctx = ctx_for(kind, generation, turn, BridgeAccess::PageOps, false);
             let result = windows.create_background(kind.session(), url, ctx);
             limiter.release();
             let id = result?;
@@ -1197,6 +1539,7 @@ fn dispatch_inner(
             let ctx = ctx_for(
                 kind,
                 generation,
+                turn,
                 BridgeAccess::PageOps,
                 info.owner.is_user(),
             );
@@ -1210,6 +1553,14 @@ fn dispatch_inner(
         }
         "click" | "type" | "navigate" | "back" | "forward" | "wait" | "scroll" | "extract" => {
             let (tab, info) = resolve_page(windows, kind, req, current)?;
+            let changing = matches!(tool, "click" | "type" | "navigate" | "back" | "forward");
+            if changing && !kind.is_external() && info.owner.is_user() {
+                let (conversation, _) = launched.expect("launched checked above");
+                if !hub.allows_user_changes(conversation) {
+                    // 04-03 replaces this refusal with the D-03 question.
+                    return Err(BridgeError::approval_required());
+                }
+            }
             let args = req.get("args").cloned().unwrap_or(Value::Null);
             let trusted = args
                 .get("trusted")
@@ -1273,6 +1624,7 @@ fn dispatch_inner(
             let ctx = ctx_for(
                 kind,
                 generation,
+                turn,
                 BridgeAccess::PageOps,
                 info.owner.is_user(),
             );
@@ -1284,7 +1636,7 @@ fn dispatch_inner(
             let tab = pick_tab(req, current)?;
             let tabs = windows.tabs();
             resolve_tab(kind, &tabs, tab, Access::Close)?;
-            let ctx = ctx_for(kind, generation, BridgeAccess::Close, false);
+            let ctx = ctx_for(kind, generation, turn, BridgeAccess::Close, false);
             windows.close_tab(tab, ctx)?;
             Ok((json!({"closed": tab.0}), CurrentUpdate::Clear(tab)))
         }
@@ -1310,6 +1662,8 @@ mod tests {
         insert_then_fail_create: AtomicBool,
         slow_create: AtomicBool,
         gens: Mutex<HashMap<u64, u64>>,
+        hub: Mutex<Option<ConversationHub>>,
+        seen_turns: Mutex<Vec<u64>>,
     }
 
     struct FakeWindows {
@@ -1356,6 +1710,13 @@ mod tests {
             if ctx.generation != self.bridge_generation(ctx.session) {
                 return Err(BridgeError::new("revoked", "session revoked"));
             }
+            if !ctx.external
+                && let Some(hub) = self.state.hub.lock().unwrap().clone()
+                && let Some(e) = hub.turn_refusal(ctx.session, ctx.turn)
+            {
+                return Err(e);
+            }
+            self.state.seen_turns.lock().unwrap().push(ctx.turn);
             self.state.evals.lock().unwrap().push(format!("{op:?}"));
             if let PageOp::Click { reference, .. } = &op
                 && reference.0 == "stale"
@@ -1445,6 +1806,7 @@ mod tests {
             Duration::from_millis(300),
         )
         .unwrap();
+        *state.hub.lock().unwrap() = Some(server.conversation_hub());
         (server, state, sock)
     }
 
@@ -1559,7 +1921,8 @@ mod tests {
     #[test]
     fn list_create_snapshot_roundtrip_and_second_hello_rejected() {
         let (server, _state, sock) = fake_server(0);
-        let token = server.mint_launched_token();
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
         let (mut s, mut r) = connect(&sock, &token);
         let listed = call(&mut s, &mut r, json!({"id":1,"tool":"list_tabs","args":{}}));
         assert_eq!(
@@ -1592,6 +1955,7 @@ mod tests {
             0,
             "connection must drop after 2nd hello"
         );
+        server.end_turn(conversation, 1);
     }
 
     #[test]
@@ -1600,7 +1964,7 @@ mod tests {
             (SessionKind::External { session: 5 }, true),
             (SessionKind::Launched { session: 5 }, false),
         ] {
-            let (fake, state) = direct_fake(vec![bt(3, TabOwner::Agent(5), false)]);
+            let (fake, state, hub, _conv) = direct_fake(vec![bt(3, TabOwner::Agent(5), false)]);
             let windows: Arc<dyn BridgeWindows> = fake;
             state.slow_ms.store(200, Ordering::Relaxed);
             let taker = {
@@ -1616,6 +1980,7 @@ mod tests {
                 &windows,
                 &Arc::new(CreateLimiter::default()),
                 &LiveSessions::default(),
+                &hub,
                 kind,
                 &req,
                 None,
@@ -1654,7 +2019,8 @@ mod tests {
     #[test]
     fn slow_and_fast_calls_overlap() {
         let (server, _state, sock) = fake_server(400);
-        let token = server.mint_launched_token();
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
         let (mut s, mut r) = connect(&sock, &token);
         let t0 = Instant::now();
         writeln!(s, "{}", json!({"id":1,"tool":"snapshot","args":{"tab":42}})).unwrap();
@@ -1670,12 +2036,14 @@ mod tests {
         }
         assert_eq!(first_id, Some(2), "fast reply must arrive before slow");
         assert!(t0.elapsed() < Duration::from_millis(350).mul_f64(2.0));
+        server.end_turn(conversation, 1);
     }
 
     #[test]
     fn fifth_inflight_is_too_many_inflight() {
         let (server, _state, sock) = fake_server(600);
-        let token = server.mint_launched_token();
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
         let (mut s, mut r) = connect(&sock, &token);
         for i in 1..=5 {
             writeln!(s, "{}", json!({"id":i,"tool":"snapshot","args":{"tab":42}})).unwrap();
@@ -1699,6 +2067,7 @@ mod tests {
             codes.iter().any(|c| c == "too_many_inflight"),
             "codes: {codes:?}"
         );
+        server.end_turn(conversation, 1);
     }
 
     #[test]
@@ -1717,7 +2086,8 @@ mod tests {
     #[test]
     fn page_tools_roundtrip_and_error_mapping() {
         let (server, state, sock) = fake_server(0);
-        let token = server.mint_launched_token();
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
         let (mut s, mut r) = connect(&sock, &token); // session 1
         let mine = TabId(77);
         state.tabs.lock().unwrap().push(BridgeTabInfo {
@@ -1771,36 +2141,55 @@ mod tests {
         state.big_extract.store(true, Ordering::Relaxed);
         let v = call_tool(&mut s, &mut r, "extract", json!({"tab":77}));
         assert_eq!(v["error"]["code"], "result_too_large", "{v}");
+        server.end_turn(conversation, 1);
     }
 
-    fn direct_fake(tabs: Vec<BridgeTabInfo>) -> (Arc<FakeWindows>, Arc<FakeState>) {
+    fn direct_fake(
+        tabs: Vec<BridgeTabInfo>,
+    ) -> (
+        Arc<FakeWindows>,
+        Arc<FakeState>,
+        ConversationHub,
+        ConversationId,
+    ) {
         let state = Arc::new(FakeState {
             tabs: Mutex::new(tabs),
             ..FakeState::default()
         });
+        let hub = ConversationHub::default();
+        let (conv, _) = hub.mint_launched();
+        for session in 1..=16 {
+            assert!(hub.attach_session(session, conv));
+        }
+        hub.begin_turn(conv, TurnKind::Message).unwrap();
+        *state.hub.lock().unwrap() = Some(hub.clone());
         (
             Arc::new(FakeWindows {
                 state: state.clone(),
             }),
             state,
+            hub,
+            conv,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_req(
         windows: &Arc<dyn BridgeWindows>,
         limiter: &Arc<CreateLimiter>,
         live: &LiveSessions,
+        hub: &ConversationHub,
         kind: SessionKind,
         req: Value,
         current: Option<TabId>,
         generation: u64,
     ) -> Value {
-        dispatch(windows, limiter, live, kind, &req, current, generation).0
+        dispatch(windows, limiter, live, hub, kind, &req, current, generation).0
     }
 
     #[test]
     fn concurrent_creates_exactly_five_succeed() {
-        let (fake, state) = direct_fake(vec![bt(1, TabOwner::User, false)]);
+        let (fake, state, hub, _conv) = direct_fake(vec![bt(1, TabOwner::User, false)]);
         state.slow_create.store(true, Ordering::Relaxed);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
@@ -1810,11 +2199,13 @@ mod tests {
             let windows = windows.clone();
             let limiter = limiter.clone();
             let live = live.clone();
+            let hub = hub.clone();
             handles.push(std::thread::spawn(move || {
                 dispatch_req(
                     &windows,
                     &limiter,
                     &live,
+                    &hub,
                     SessionKind::Launched { session: 1 },
                     json!({"id": i, "tool": "create_tab", "args": {}}),
                     None,
@@ -1839,7 +2230,7 @@ mod tests {
 
     #[test]
     fn limit_lifecycle_close_frees_and_failures_release() {
-        let (fake, state) = direct_fake(vec![bt(1, TabOwner::User, false)]);
+        let (fake, state, hub, _conv) = direct_fake(vec![bt(1, TabOwner::User, false)]);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
         let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
@@ -1853,6 +2244,7 @@ mod tests {
                 windows,
                 limiter,
                 live,
+                &hub,
                 kind,
                 json!({"id": 1, "tool": "create_tab", "args": {}}),
                 None,
@@ -1921,6 +2313,7 @@ mod tests {
             &windows,
             &limiter,
             &live,
+            &hub,
             launched,
             json!({"id": 2, "tool": "close_tab", "args": {"tab": first.0}}),
             None,
@@ -1936,7 +2329,7 @@ mod tests {
 
     #[test]
     fn revoke_after_enqueue_zero_evaluations() {
-        let (fake, state) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
+        let (fake, state, hub, _conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
         state.slow_ms.store(300, Ordering::Relaxed);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
@@ -1946,11 +2339,13 @@ mod tests {
             let windows = windows.clone();
             let limiter = limiter.clone();
             let live = live.clone();
+            let hub = hub.clone();
             std::thread::spawn(move || {
                 dispatch_req(
                     &windows,
                     &limiter,
                     &live,
+                    &hub,
                     SessionKind::Launched { session: 1 },
                     json!({"id": 1, "tool": "click", "args": {"tab": 77, "ref": "e1"}}),
                     None,
@@ -1984,7 +2379,8 @@ mod tests {
         drop(second);
         assert!(sock.exists(), "non-owner drop must leave the socket");
         // First instance still answers.
-        let token = server.mint_launched_token();
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
         let (mut s, mut r) = connect(&sock, &token);
         let v = call(&mut s, &mut r, json!({"id":1,"tool":"list_tabs","args":{}}));
         assert!(v.get("result").is_some(), "{v}");
@@ -2003,6 +2399,7 @@ mod tests {
         )
         .unwrap();
         assert!(rebound.owns_socket());
+        server.end_turn(conversation, 1);
     }
 
     #[test]
@@ -2013,7 +2410,8 @@ mod tests {
             .lock()
             .unwrap()
             .push(bt(88, TabOwner::User, true));
-        let token = server.mint_launched_token();
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
         let (mut s, mut r) = connect(&sock, &token);
         let v = call(
             &mut s,
@@ -2025,6 +2423,7 @@ mod tests {
         let v = call(&mut s, &mut r, json!({"id":2,"tool":"list_tabs","args":{}}));
         let tabs = v["result"]["value"]["tabs"].as_array().unwrap();
         assert!(tabs.iter().any(|t| t["id"] == 88 && t["sleeping"] == true));
+        server.end_turn(conversation, 1);
     }
 
     #[test]
@@ -2138,12 +2537,259 @@ mod tests {
         assert!(!path.exists(), "owner quit deletes external.json");
     }
 
+    fn click_req(tab: u64) -> Value {
+        json!({"id": 1, "tool": "click", "args": {"tab": tab, "ref": "e1"}})
+    }
+
+    #[test]
+    fn queued_call_before_stop_refused_at_drain_zero_evals() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
+        state.slow_ms.store(300, Ordering::Relaxed);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
+        let generation = fake.bridge_generation(1);
+        let handle = {
+            let windows = windows.clone();
+            let limiter = limiter.clone();
+            let live = live.clone();
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                dispatch_req(
+                    &windows,
+                    &limiter,
+                    &live,
+                    &hub,
+                    SessionKind::Launched { session: 1 },
+                    click_req(77),
+                    None,
+                    generation,
+                )
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        hub.clear_turn_on_stop(conv);
+        let v = handle.join().unwrap();
+        assert_eq!(v["error"]["code"], "no_active_turn", "{v}");
+        assert!(
+            state.evals.lock().unwrap().is_empty(),
+            "stop must not evaluate"
+        );
+    }
+
+    #[test]
+    fn calls_outside_turn_refused_and_next_turn_stamps_late_call() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live = LiveSessions::default();
+        let launched = SessionKind::Launched { session: 1 };
+        let generation = 1;
+        // After Stop: no active turn.
+        hub.clear_turn_on_stop(conv);
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            click_req(77),
+            None,
+            generation,
+        );
+        assert_eq!(v["error"]["code"], "no_active_turn", "{v}");
+        // Between turns: turn 1 ended, next not begun.
+        let n = hub.begin_turn(conv, TurnKind::Message).unwrap();
+        assert_eq!(n, 2);
+        hub.end_turn(conv, n);
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            click_req(77),
+            None,
+            generation,
+        );
+        assert_eq!(v["error"]["code"], "no_active_turn", "{v}");
+        // After a Summary turn ended.
+        let n = hub.begin_turn(conv, TurnKind::Summary).unwrap();
+        hub.end_turn(conv, n);
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            click_req(77),
+            None,
+            generation,
+        );
+        assert_eq!(v["error"]["code"], "no_active_turn", "{v}");
+        assert!(
+            state.evals.lock().unwrap().is_empty(),
+            "refusals must not evaluate"
+        );
+        // During turn N+1 a late call counts as N+1 (documented limit).
+        let n = hub.begin_turn(conv, TurnKind::Message).unwrap();
+        // A second begin while active is refused.
+        assert!(hub.begin_turn(conv, TurnKind::Message).is_err());
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            click_req(77),
+            None,
+            generation,
+        );
+        assert!(v.get("result").is_some(), "{v}");
+        assert_eq!(*state.seen_turns.lock().unwrap(), vec![n]);
+        assert_eq!(state.evals.lock().unwrap().len(), 1);
+        hub.end_turn(conv, n);
+    }
+
+    #[test]
+    fn interim_approval_required_for_user_tab_changes_only() {
+        let (fake, state, hub, conv) = direct_fake(vec![
+            bt(77, TabOwner::User, false),
+            bt(78, TabOwner::Agent(1), false),
+        ]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live = LiveSessions::default();
+        let launched = SessionKind::Launched { session: 1 };
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            click_req(77),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "approval_required", "{v}");
+        assert!(state.evals.lock().unwrap().is_empty());
+        // Reads on the user tab proceed.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 2, "tool": "snapshot", "args": {"tab": 77}}),
+            None,
+            1,
+        );
+        assert!(v.get("result").is_some(), "{v}");
+        // Changing an agent-owned tab proceeds.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            click_req(78),
+            None,
+            1,
+        );
+        assert!(v.get("result").is_some(), "{v}");
+        assert_eq!(state.evals.lock().unwrap().len(), 1);
+        #[cfg(debug_assertions)]
+        {
+            hub.set_allow_all(conv);
+            let v = dispatch_req(
+                &windows,
+                &limiter,
+                &live,
+                &hub,
+                launched,
+                click_req(77),
+                None,
+                1,
+            );
+            assert!(v.get("result").is_some(), "harness allow-all: {v}");
+            assert_eq!(state.evals.lock().unwrap().len(), 2);
+        }
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn second_connection_shares_turn_and_reconnect_reattaches() {
+        let (server, state, sock) = fake_server(0);
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
+        let (_sa, _ra) = connect(&sock, &token);
+        let (mut sb, mut rb) = connect(&sock, &token);
+        // Call on conn B dispatches under the turn begun for the conversation.
+        let v = call(&mut sb, &mut rb, click_req(42));
+        assert!(v.get("result").is_some(), "{v}");
+        assert_eq!(state.evals.lock().unwrap().len(), 1);
+        assert_eq!(*state.seen_turns.lock().unwrap(), vec![1]);
+        drop(sb);
+        drop(rb);
+        // After the turn ends, a reconnected conn A is refused.
+        server.end_turn(conversation, 1);
+        let (mut s2, mut r2) = connect(&sock, &token);
+        let v = call(&mut s2, &mut r2, click_req(42));
+        assert_eq!(v["error"]["code"], "no_active_turn", "{v}");
+        assert_eq!(
+            state.evals.lock().unwrap().len(),
+            1,
+            "refusal must not evaluate"
+        );
+        // Reconnect attaches again for the next turn.
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
+        let v = call(&mut s2, &mut r2, click_req(42));
+        assert!(v.get("result").is_some(), "{v}");
+        assert_eq!(state.evals.lock().unwrap().len(), 2);
+        server.end_turn(conversation, 2);
+    }
+
+    #[test]
+    fn revoke_conversation_old_token_authenticates_nothing() {
+        let (server, _state, sock) = fake_server(0);
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
+        let (mut s, mut r) = connect(&sock, &token);
+        let v = call(&mut s, &mut r, json!({"id":1,"tool":"list_tabs","args":{}}));
+        assert!(v.get("result").is_some(), "{v}");
+        drop(s);
+        drop(r);
+        server.revoke_conversation(conversation);
+        assert!(server.active_turn(conversation).is_none());
+        assert!(server.begin_turn(conversation, TurnKind::Message).is_err());
+        // Old token: connection closed without a hello reply.
+        let mut raw = UnixStream::connect(&sock).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(raw, "{}", json!({"hello":{"token":token}})).unwrap();
+        let mut reader = BufReader::new(raw);
+        let line = read_line_timeout(&mut reader);
+        assert!(
+            line.is_none(),
+            "revoked token must authenticate nothing, got {line:?}"
+        );
+    }
+
+    fn read_line_timeout(reader: &mut impl BufRead) -> Option<String> {
+        let mut buf = String::new();
+        match reader.read_line(&mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(buf),
+        }
+    }
+
     #[test]
     fn snapshot_without_tab_or_current_is_no_tab_selected() {
         let (server, _state, sock) = fake_server(0);
-        let token = server.mint_launched_token();
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
         let (mut s, mut r) = connect(&sock, &token);
         let v = call(&mut s, &mut r, json!({"id":1,"tool":"snapshot","args":{}}));
         assert_eq!(v["error"]["code"], "no_tab_selected");
+        server.end_turn(conversation, 1);
     }
 }
