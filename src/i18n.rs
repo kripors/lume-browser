@@ -216,17 +216,11 @@ const PT: &[(&str, &str)] = &[
     ("Allow", "Permitir"),
     ("Cancel", "Cancelar"),
     // Chat: start view and saved conversations
-    ("Conversations", "Conversas"),
+    ("Recent conversations", "Conversas recentes"),
+    ("Today", "Hoje"),
+    ("Yesterday", "Ontem"),
     ("New conversation", "Nova conversa"),
-    (
-        "Your conversations will appear here.",
-        "Suas conversas vão aparecer aqui.",
-    ),
     ("What can I help with?", "O que você quer saber?"),
-    (
-        "To visit a site instead, type its address above.",
-        "Para abrir um site, digite o endereço acima.",
-    ),
     ("Delete?", "Excluir?"),
     ("Delete {title}", "Excluir {title}"),
     ("Confirm: delete {title}", "Confirmar: excluir {title}"),

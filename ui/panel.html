@@ -22,36 +22,32 @@
     </symbol>
   </svg>
   <div id="resize-handle" aria-hidden="true"></div>
-  <nav id="home-side" aria-label="Conversations">
-    <div id="home-brand"><svg width="18" height="17" aria-hidden="true"><use href="#lume-logo"/></svg><span>Lume</span></div>
-    <button id="home-new" type="button">New conversation</button>
-    <div id="home-side-title">Conversations</div>
-    <div id="chat-list" role="list"></div>
-    <div id="chat-list-empty">Your conversations will appear here.</div>
-  </nav>
   <div id="panel-head">
-    <span id="agent-picker-wrap">
-      <label class="visually-hidden" for="agent-picker">Agent</label>
-      <select id="agent-picker" aria-describedby="agent-picker-reason">
-        <option value="claude" selected>Claude Code</option>
-      </select>
-    </span>
-    <span id="agent-picker-reason" class="visually-hidden"></span>
-    <button id="model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-describedby="agent-picker-reason">
-      <span id="model-name">Model</span>
-      <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true"><path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <div id="model-menu" hidden>
-      <input id="model-search" type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="model-list" placeholder="Search models" aria-label="Search models" autocomplete="off" spellcheck="false">
-      <div id="model-status" role="status"></div>
-      <div id="model-list" role="listbox" aria-label="Models"></div>
+    <div id="agent-controls">
+      <span id="agent-picker-wrap">
+        <label class="visually-hidden" for="agent-picker">Agent</label>
+        <select id="agent-picker" aria-describedby="agent-picker-reason">
+          <option value="claude" selected>Claude Code</option>
+        </select>
+      </span>
+      <span id="agent-picker-reason" class="visually-hidden"></span>
+      <button id="model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-describedby="agent-picker-reason">
+        <span id="model-name">Model</span>
+        <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true"><path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div id="model-menu" hidden>
+        <input id="model-search" type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="model-list" placeholder="Search models" aria-label="Search models" autocomplete="off" spellcheck="false">
+        <div id="model-status" role="status"></div>
+        <div id="model-list" role="listbox" aria-label="Models"></div>
+      </div>
     </div>
     <span class="head-spacer"></span>
     <button class="icon-btn" id="new-conversation-btn" aria-label="New conversation" title="New conversation">
-      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span id="new-conversation-label">New conversation</span>
     </button>
     <button class="icon-btn" id="close-panel-btn" aria-label="Close agent chat" title="Close agent chat (Esc)">
-      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 3l10 10M13 3L3 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 3l10 10M13 3L3 13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </button>
   </div>
   <div id="switch-bar" hidden>
@@ -60,9 +56,8 @@
     <button id="switch-keep" type="button">Keep Claude Code</button>
   </div>
   <div id="home-hero">
-    <svg width="52" height="48" aria-hidden="true"><use href="#lume-logo"/></svg>
+    <svg width="60" height="55" aria-hidden="true"><use href="#lume-logo"/></svg>
     <h1>What can I help with?</h1>
-    <p>To visit a site instead, type its address above.</p>
   </div>
   <div id="messages-wrap">
     <div id="messages" role="log" aria-label="Conversation" aria-live="off" tabindex="0">
@@ -81,15 +76,23 @@
       <button id="permission-deny" type="button">Don't allow</button>
     </div>
   </div>
-  <div id="chip-row"><span id="context-chip"></span></div>
   <div id="composer">
-    <div id="mention-list" role="listbox" aria-label="Open tabs" hidden></div>
-    <textarea id="composer-input" rows="1" placeholder="Message Claude Code…" aria-label="Message the agent" aria-autocomplete="list" aria-controls="mention-list"></textarea>
-    <button class="icon-btn" id="send-btn" aria-label="Send" title="Send (Enter)">
-      <svg id="send-icon" viewBox="0 0 16 16" width="16" height="16"><path d="M8 13V3M4 6.5L8 2.5l4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 13.5h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-      <svg id="stop-icon" viewBox="0 0 16 16" width="16" height="16" hidden><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>
-    </button>
+    <div id="composer-box">
+      <div id="mention-list" role="listbox" aria-label="Open tabs" hidden></div>
+      <textarea id="composer-input" rows="1" placeholder="Message Claude Code…" aria-label="Message the agent" aria-autocomplete="list" aria-controls="mention-list"></textarea>
+      <div id="composer-footer">
+        <span id="context-chip"></span>
+        <button class="icon-btn" id="send-btn" aria-label="Send" title="Send (Enter)">
+          <svg id="send-icon" viewBox="0 0 16 16" width="16" height="16"><path d="M8 13V4M4.5 7.5 8 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg id="stop-icon" viewBox="0 0 16 16" width="16" height="16" hidden><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor"/></svg>
+        </button>
+      </div>
+    </div>
   </div>
+  <section id="home-recent" hidden>
+    <h2>Recent conversations</h2>
+    <div id="chat-list" role="list"></div>
+  </section>
   <div id="live-polite" class="visually-hidden" role="status"></div>
   <div id="card-live" class="visually-hidden" aria-live="assertive"></div>
   <script src="lume://chrome/i18n.js"></script>

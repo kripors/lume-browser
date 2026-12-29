@@ -92,7 +92,7 @@ function makeSvg(paths, cls) {
     path.setAttribute("d", d);
     path.setAttribute("fill", "none");
     path.setAttribute("stroke", "currentColor");
-    path.setAttribute("stroke-width", "1.6");
+    path.setAttribute("stroke-width", "1.4");
     path.setAttribute("stroke-linecap", "round");
     path.setAttribute("stroke-linejoin", "round");
     svg.appendChild(path);
@@ -839,7 +839,20 @@ function regroupTools() {
 let homeTab = null; // id of the new tab in front, or null beside a page
 const shownIn = new Set(); // new tabs showing the conversation, not the start view
 const chatListEl = $("chat-list");
-const homeNewBtn = $("home-new");
+const homeRecentEl = $("home-recent");
+const agentControlsEl = $("agent-controls");
+const headEl = $("panel-head");
+const composerFooterEl = $("composer-footer");
+
+function dayLabel(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const startOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((startOf(now) - startOf(d)) / 86400000);
+  if (days === 0) return tr("Today");
+  if (days === 1) return tr("Yesterday");
+  return d.toLocaleDateString(document.documentElement.lang, { day: "numeric", month: "short" });
+}
 
 function onStart() {
   return homeTab != null && !shownIn.has(homeTab);
@@ -850,9 +863,17 @@ function updateHome() {
   if (homeTab != null && running) shownIn.add(homeTab);
   document.body.classList.toggle("home", homeTab != null);
   document.body.classList.toggle("start", onStart());
+  // Agent pills live inside the composer on the new tab and in the head beside a page.
+  if (homeTab != null) {
+    if (agentControlsEl.parentElement !== composerFooterEl) {
+      composerFooterEl.insertBefore(agentControlsEl, composerFooterEl.firstChild);
+    }
+  } else if (agentControlsEl.parentElement !== headEl) {
+    headEl.insertBefore(agentControlsEl, headEl.firstChild);
+  }
   autogrowComposer();
   const reason = running ? tr("Stop the current reply first") : "";
-  for (const btn of [homeNewBtn, ...chatListEl.querySelectorAll("button")]) {
+  for (const btn of chatListEl.querySelectorAll("button")) {
     btn.setAttribute("aria-disabled", String(running));
     btn.title = reason || btn.dataset.hint || "";
   }
@@ -876,7 +897,13 @@ function renderChats(event) {
     const open = document.createElement("button");
     open.type = "button";
     open.className = "chat-open";
-    open.textContent = chat.title;
+    const titleEl = document.createElement("span");
+    titleEl.className = "chat-title";
+    titleEl.textContent = chat.title;
+    const dayEl = document.createElement("span");
+    dayEl.className = "chat-day";
+    dayEl.textContent = dayLabel(chat.updated_at);
+    open.append(titleEl, dayEl);
     open.dataset.hint = `${chat.title}\n${chat.agent} · ${new Date(chat.updated_at).toLocaleString(document.documentElement.lang)}`;
     open.addEventListener("click", () => {
       if (running) return;
@@ -908,6 +935,7 @@ function renderChats(event) {
     item.append(open, del);
     chatListEl.appendChild(item);
   }
+  homeRecentEl.hidden = event.items.length === 0;
   updateHome();
 }
 
@@ -945,8 +973,6 @@ function openChat(events) {
   updateHome();
   setStuck(true);
 }
-
-homeNewBtn.addEventListener("click", newConversation);
 
 // ---- run state / composer ----
 
