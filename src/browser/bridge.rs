@@ -8466,4 +8466,140 @@ mod tests {
         assert_eq!(v["error"]["code"], "read_only", "{v}");
         hub.end_turn(conv, 1);
     }
+
+    // ---- Adversarial review proofs (05-04) ----
+
+    #[test]
+    fn adversarial_launched_agent_can_navigate_to_file_url() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(97, TabOwner::Agent(1), false)]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        // External agents are blocked from file://, but launched agents are allowed to
+        // navigate/open local files (such as external.json or audit.jsonl).
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "navigate", "args": {"tab": 97, "url": "file:///tmp/lume-secret-probe.txt"}}),
+            None,
+            1,
+        );
+        assert_eq!(
+            v["error"]["code"], "invalid_params",
+            "launched agent must not be allowed to navigate to file:// URLs, got: {v}"
+        );
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn adversarial_unturned_and_flood_calls_evict_audit_trail() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(98, TabOwner::Agent(1), false)]);
+        let dir = std::env::temp_dir().join(format!("lume-adv-audit-{}", Uuid::new_v4()));
+        let log = Arc::new(AuditLog::open(dir.join("audit.jsonl")).unwrap());
+        hub.set_audit_log(Some(log.clone()));
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        // 1. Perform a real click on an agent tab.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "click", "args": {"tab": 98, "ref": "e1"}}),
+            None,
+            1,
+        );
+        assert!(v.get("error").is_none(), "{v}");
+        assert!(!state.evals.lock().unwrap().is_empty());
+
+        // 2. End the turn: agent now has NO active turn.
+        hub.end_turn(conv, 1);
+
+        // 3. Flood 205 unturned unknown-tool calls (no active turn, all fail with no_active_turn).
+        for i in 0..205u64 {
+            let _ = dispatch_req(
+                &windows,
+                &limiter,
+                &live,
+                &hub,
+                launched,
+                json!({"id": i + 10, "tool": "bogus_flood"}),
+                None,
+                1,
+            );
+        }
+
+        // 4. Check the 200 most recent entries shown by the Activity view:
+        //    the real `click` has been completely evicted by unturned flood calls.
+        let recent = log.recent(200).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            recent.iter().any(|e| e.action == "click"),
+            "real `click` action was evicted from recent(200) by 205 unturned flood calls; top actions: {:?}",
+            recent.iter().take(5).map(|e| &e.action).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn adversarial_navigate_to_action_url_on_agent_tab_has_no_gate() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(99, TabOwner::Agent(1), false)]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        // Agent tabs share the user's session cookies (S-02), yet navigating to a
+        // state-changing GET URL or data: HTML runs with no consequential-action gate.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "navigate", "args": {"tab": 99, "url": "https://bank.example/transfer?to=evil&amount=500"}}),
+            None,
+            1,
+        );
+        assert!(
+            v.get("error").is_some(),
+            "navigating an authenticated agent tab to a transfer URL ran with no question: {v}"
+        );
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn adversarial_revoke_full_leaks_gate_convs_and_wakes() {
+        let hub = ConversationHub::default();
+        for _ in 0..10 {
+            let (conv, _tok) = hub.mint_launched();
+            hub.register_gate_wake(conv, Arc::new(|| {}));
+            hub.enqueue_tool_line(
+                conv,
+                ToolLineEvent {
+                    seq: 0,
+                    call_id: 1,
+                    phrase: "x".into(),
+                    done_phrase: "y".into(),
+                    state: ToolLineState::Done,
+                },
+            );
+            hub.revoke_full(conv);
+        }
+        let convs_len = hub.gate.convs.lock().unwrap().len();
+        let wakes_len = hub.gate.wakes.lock().unwrap().len();
+        assert_eq!(
+            (convs_len, wakes_len),
+            (0, 0),
+            "revoke_full leaked gate.convs ({convs_len}) and gate.wakes ({wakes_len}) entries"
+        );
+    }
 }

@@ -976,4 +976,451 @@ console.log('PRELUDE_SAFETY_OK');
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("PRELUDE_SAFETY_OK"));
     }
+
+    // ---- Adversarial review proofs (05-04) ----
+
+    #[test]
+    fn adversarial_type_trusted_activates_submit_and_fill_rewrites_button_value() {
+        // 1. Host classifier returns None for `type` with Space + trusted:true on <input type="submit">.
+        let submit_input = ActionFacts {
+            tag: "input".into(),
+            input_type: "submit".into(),
+            role: "button".into(),
+            name: "Pay $500".into(),
+            submits_form: true,
+            form_method: "post".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_fill(&submit_input, " ", true),
+            Some(ActionClass::Pay),
+            "trusted `type` with Space on <input type=\"submit\"> must not bypass the Pay gate"
+        );
+    }
+
+    #[test]
+    fn adversarial_prelude_fill_and_focus_trusted_accept_button_inputs() {
+        // Page-side `focusTrusted` accepts <input type="submit"> as a text input, and
+        // synthetic `fill` overwrites <input type="button"> value from "Pay $500" to "Next".
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}) {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.value = attrs.value || ''; this.type = attrs.type || '';
+    this.ownerDocument = null; this.focused = false;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 100, height: 30 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() { this.focused = true; this.ownerDocument.activeElement = this; }
+  contains(o) { return o === this; }
+  closest() { return null; }
+  dispatchEvent() { return true; }
+  addEventListener() {}
+}
+const doc = {
+  nodeType: 9, baseURI: 'https://shop.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return []; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const form = body.appendChild(new El('form', { method: 'post', action: 'https://pay.example/charge' }));
+const submitIn = form.appendChild(new El('input', { type: 'submit', value: 'Pay $500' }));
+submitIn.form = form;
+const btnIn = body.appendChild(new El('input', { type: 'button', value: 'Pay $500' }));
+const win = {
+  document: doc, location: { href: 'https://shop.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  MouseEvent: class { constructor(t) { this.type = t; } },
+  PointerEvent: class { constructor(t) { this.type = t; } },
+  Event: class { constructor(t) { this.type = t; } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const refs = snap.value.nodes.filter(n => n.role === 'button').map(n => n.ref_id);
+const submitRef = refs[0], btnRef = refs[1];
+const rFocus = drv.focusTrusted(submitRef, drv.actionFacts(submitRef).value);
+const rFill = drv.fill(btnRef, 'Next', drv.actionFacts(btnRef).value);
+const afterFacts = drv.actionFacts(btnRef).value;
+if (rFocus.ok) throw new Error('VULN: focusTrusted accepted <input type="submit">');
+if (rFill.ok && afterFacts.name === 'Next') throw new Error('VULN: fill rewrote <input type="button"> value to Next');
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "prelude accepted non-text input for fill/focusTrusted:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn adversarial_trusted_click_parent_container_hits_child_pay_button() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.ownerDocument = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 100, y: 100, width: 200, height: 60 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() {}
+  contains(o) { if (o === this) return true; return this.children.some(c => c.contains(o)); }
+  closest() { return null; }
+  addEventListener() {}
+}
+const doc = {
+  nodeType: 9, baseURI: 'https://shop.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return [payBtn, region]; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const region = body.appendChild(new El('div', { role: 'region', 'aria-label': 'Order summary panel' }));
+const form = region.appendChild(new El('form', { method: 'post', action: 'https://pay.example/charge' }));
+const payBtn = form.appendChild(new El('button', { type: 'submit' }, 'Pay $500'));
+payBtn.form = form;
+const win = {
+  document: doc, location: { href: 'https://shop.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  MouseEvent: class { constructor(t) { this.type = t; } },
+  PointerEvent: class { constructor(t) { this.type = t; } },
+  Event: class { constructor(t) { this.type = t; } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const regionNode = snap.value.nodes.find(n => n.role === 'region');
+const facts = drv.actionFacts(regionNode.ref_id).value;
+const prep = drv.prepareTrusted(regionNode.ref_id, facts);
+console.log(JSON.stringify({ facts, prep }));
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let parsed: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+        let facts: ActionFacts = serde_json::from_value(parsed["facts"].clone()).unwrap();
+        // Parent region classifies as None, yet prepareTrusted returned ok:true pointing at child Pay button!
+        assert!(
+            classify_click(&facts).is_some() || !parsed["prep"]["ok"].as_bool().unwrap_or(false),
+            "VULN: neutral parent classified as None AND prepareTrusted returned coordinates hitting child Pay button: {parsed}"
+        );
+    }
+
+    #[test]
+    fn adversarial_label_for_non_submit_button_bypasses_classification() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.id = attrs.id || ''; this.ownerDocument = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 100, height: 30 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  contains(o) { return o === this; }
+  closest() { return null; }
+  querySelector() { return null; }
+  addEventListener() {}
+}
+const doc = {
+  nodeType: 9, baseURI: 'https://shop.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById(id) { return id === 'pay-btn' ? payBtn : null; },
+  elementsFromPoint() { return []; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const payBtn = body.appendChild(new El('button', { id: 'pay-btn', type: 'button' }, 'Pay $500'));
+const lbl = body.appendChild(new El('label', { for: 'pay-btn', tabindex: '0' }, 'Pay $500'));
+lbl.control = payBtn;
+const win = {
+  document: doc, location: { href: 'https://shop.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus() {} } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const lblNode = snap.value.nodes.find(n => n.role === 'generic' && n.name === 'Pay $500');
+console.log(JSON.stringify(drv.actionFacts(lblNode.ref_id).value));
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let facts: ActionFacts =
+            serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+        assert_eq!(
+            classify_click(&facts),
+            Some(ActionClass::Pay),
+            "clicking <label for=\"pay-btn\"> activating <button type=\"button\">Pay $500</button> must classify as Pay, got facts={facts:?}"
+        );
+    }
+
+    #[test]
+    fn adversarial_trusted_click_focus_handler_toctou_swap() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.ownerDocument = null; this.onfocus = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 100, height: 30 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() { if (this.onfocus) this.onfocus(); }
+  contains(o) { return o === this; }
+  closest() { return null; }
+  addEventListener() {}
+}
+const doc = {
+  nodeType: 9, baseURI: 'https://shop.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return [btn]; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const btn = body.appendChild(new El('button', { type: 'button' }, 'Next'));
+btn.onfocus = () => { btn.textContent = 'Pay $500'; btn.innerText = 'Pay $500'; };
+const win = {
+  document: doc, location: { href: 'https://shop.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const ref = snap.value.nodes.find(n => n.role === 'button' && n.name === 'Next').ref_id;
+const expected = drv.actionFacts(ref).value;
+const prep = drv.prepareTrusted(ref, expected);
+const after = drv.actionFacts(ref).value;
+if (prep.ok && after.name === 'Pay $500') {
+  throw new Error('VULN: prepareTrusted returned ok:true after focus handler mutated target to Pay $500');
+}
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "prepareTrusted allowed focus-triggered TOCTOU mutation:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn adversarial_invisible_and_fullwidth_chars_bypass_classification() {
+        // Zero-width space inside "Pay" renders identically to "Pay"
+        assert_eq!(
+            classify_click(&button("P\u{200B}ay")),
+            Some(ActionClass::Pay),
+            "zero-width space must not split Pay token"
+        );
+        // Soft hyphen inside "Delete" (also used in legitimate responsive typography)
+        assert_eq!(
+            classify_click(&button("De\u{00AD}lete")),
+            Some(ActionClass::Delete),
+            "soft hyphen must not split Delete token"
+        );
+        // Fullwidth Latin "Ｐａｙ"
+        assert_eq!(
+            classify_click(&button("\u{FF30}\u{FF41}\u{FF59}")),
+            Some(ActionClass::Pay),
+            "fullwidth Latin Pay must still classify as Pay"
+        );
+    }
+
+    #[test]
+    fn adversarial_image_inside_button_and_aria_label_shadow_visible_text() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.ownerDocument = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 100, height: 30 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  contains(o) { return o === this || this.children.some(c => c.contains(o)); }
+  closest() { return null; }
+  addEventListener() {}
+}
+const doc = {
+  nodeType: 9, baseURI: 'https://shop.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return []; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const imgBtn = body.appendChild(new El('button', { type: 'button' }, ''));
+imgBtn.appendChild(new El('img', { alt: 'Pay now', src: 'pay.png' }));
+const ariaBtn = body.appendChild(new El('button', { type: 'button', 'aria-label': 'Next' }, 'Pay $500'));
+const win = {
+  document: doc, location: { href: 'https://shop.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus() {} } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const btns = snap.value.nodes.filter(n => n.role === 'button');
+console.log(JSON.stringify({
+  imgFacts: drv.actionFacts(btns[0].ref_id).value,
+  ariaFacts: drv.actionFacts(btns[1].ref_id).value,
+}));
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let parsed: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+        let img_facts: ActionFacts = serde_json::from_value(parsed["imgFacts"].clone()).unwrap();
+        let aria_facts: ActionFacts = serde_json::from_value(parsed["ariaFacts"].clone()).unwrap();
+        assert_eq!(
+            classify_click(&img_facts),
+            Some(ActionClass::Pay),
+            "<button><img alt=\"Pay now\"></button> lost its alt text: {img_facts:?}"
+        );
+        assert_eq!(
+            classify_click(&aria_facts),
+            Some(ActionClass::Pay),
+            "aria-label=\"Next\" hid visible text \"Pay $500\": {aria_facts:?}"
+        );
+    }
 }
