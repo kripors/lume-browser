@@ -809,10 +809,17 @@ fn error_card_data(
     agent_id: &str,
 ) -> Option<ErrorCardData> {
     use crate::acp::client::StartError;
-    // Fail-closed Codex config (unparseable user config.toml): the
-    // launch never happened, so this is the crash card, restartable.
     if code == "config_unparseable" {
-        return Some(crash_card_data(agent));
+        return Some(ErrorCardData {
+            kind: "retry",
+            heading: format!("Lume couldn't read your {agent} settings."),
+            body: format!(
+                "Lume turns off your own {agent} tools before starting it, and needs config.toml in your .codex folder for that. Check the file, then try again."
+            ),
+            reason: None,
+            primary_label: "Try again".into(),
+            link: None,
+        });
     }
     let def =
         crate::acp::agent::agent_def_by_id(agent_id).unwrap_or_else(crate::acp::agent::claude_code);
@@ -877,7 +884,7 @@ fn error_card_data(
     }
     // An adapter-less agent (opencode) that never answers initialize
     // is a crash, not a failed download.
-    if code == "initialize_failed" || code == "session_new_failed" {
+    if code == "initialize_failed" || (code == "session_new_failed" && reason.is_none()) {
         return Some(crash_card_data(agent));
     }
     // Refusal/quota with the agent's own reason: card with reason shown.
@@ -2776,6 +2783,9 @@ impl Shared {
     fn confirm_agent_switch(&self) {
         let confirmed = {
             let mut state = self.0.lock().unwrap();
+            if state.acp_runs.running() {
+                state.agent_picker.cancel_pending();
+            }
             state.agent_picker.confirm()
         };
         let Some(_to) = confirmed else {
@@ -3288,6 +3298,7 @@ impl Shared {
     ) -> bool {
         let mut client = {
             let mut state = self.0.lock().unwrap();
+            state.agent_picker.cancel_pending();
             match state.acp_client.take() {
                 Some(existing) if !existing.is_ended() => Some(existing),
                 other => {
@@ -5247,10 +5258,13 @@ mod tests {
             "{}",
             oc_auth.body
         );
-        // Codex fail-closed config is the crash card.
         let unparseable =
-            error_card_data("config_unparseable", None, "Codex", "codex").expect("crash card");
-        assert_eq!(unparseable.kind, "crash");
+            error_card_data("config_unparseable", None, "Codex", "codex").expect("config card");
+        assert_eq!(unparseable.kind, "retry");
+        assert_eq!(
+            unparseable.heading,
+            "Lume couldn't read your Codex settings."
+        );
         // No card ever carries a curl-pipe-shell install line.
         for card in [&node, &cli, &dl, &auth, &codex_auth, &oc_auth, &oc_init] {
             let all = format!("{} {} {}", card.heading, card.body, card.primary_label);

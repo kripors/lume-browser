@@ -1604,6 +1604,22 @@ fn codex_user_server_names_parses_names_only() {
 }
 
 #[test]
+fn codex_user_server_names_reads_keys_under_the_plain_header() {
+    let dir = short_dir("codexplain");
+    let path = dir.join("c.toml");
+    std::fs::write(
+        &path,
+        "[mcp_servers]\nalpha = { command = \"x\" }\nbeta.command = \"y\"\n\"my.server\" = {}\n\n[other]\ngamma = 1\n",
+    )
+    .unwrap();
+    assert_eq!(
+        codex_user_server_names(&path).expect("parseable"),
+        ["alpha", "beta", "my.server"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn codex_user_server_names_huge_file_fails_closed() {
     let dir = short_dir("codexhuge");
     let path = dir.join("huge.toml");
@@ -1792,11 +1808,11 @@ fn fake_codex_shape_stop_during_fallback() {
         }
     }
     assert!(saw_stopped, "no TurnStopped after Stop during fallback");
-    assert!(
-        methods(&log).iter().any(|m| m == "session/cancel"),
-        "cancel reached the agent: {:?}",
-        methods(&log)
-    );
+    let prompts = methods(&log)
+        .iter()
+        .filter(|m| *m == "session/prompt")
+        .count();
+    assert_eq!(prompts, 1, "the stopped prompt was sent again");
     drop(client);
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1907,7 +1923,7 @@ fn start_error_classify_table() {
     );
     assert_eq!(
         StartError::classify(&codex_def, "session_new_failed", None),
-        Some(StartError::DownloadFailed)
+        None
     );
     assert_eq!(StartError::classify(&oc, "initialize_failed", None), None);
     assert_eq!(

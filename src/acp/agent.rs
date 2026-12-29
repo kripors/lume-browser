@@ -322,6 +322,8 @@ const CODEX_CONFIG_MAX_BYTES: u64 = 1 << 20;
 /// (`mcp_servers.x = ...`), root inline tables
 /// (`mcp_servers = { x = {...} }`), trailing comments and CRLF.
 ///
+/// Keys under a plain `[mcp_servers]` header count too.
+///
 /// Return value: `Some(names)` on success (missing file = empty list,
 /// never an error), or `None` when the file exists but cannot be read
 /// safely (unreadable, over the size cap, invalid UTF-8, or a malformed
@@ -349,6 +351,8 @@ pub fn codex_user_server_names(path: &Path) -> Option<Vec<String>> {
         }
     };
     let mut in_root = true;
+    // Keys written straight under a plain `[mcp_servers]` header.
+    let mut in_servers = false;
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r').trim();
         if line.is_empty() || line.starts_with('#') {
@@ -356,6 +360,7 @@ pub fn codex_user_server_names(path: &Path) -> Option<Vec<String>> {
         }
         if let Some(header) = line.strip_prefix('[') {
             in_root = false;
+            in_servers = false;
             let array = header.starts_with('[');
             let body = header.strip_prefix('[').unwrap_or(header);
             let close = if array { "]]" } else { "]" };
@@ -369,10 +374,11 @@ pub fn codex_user_server_names(path: &Path) -> Option<Vec<String>> {
             let inner = &body[..end];
             match parse_dotted_key(inner) {
                 Some(segments) => {
-                    if segments.first().map(String::as_str) == Some("mcp_servers")
-                        && let Some(name) = segments.get(1)
-                    {
-                        push_name(&mut names, name.clone());
+                    if segments.first().map(String::as_str) == Some("mcp_servers") {
+                        match segments.get(1) {
+                            Some(name) => push_name(&mut names, name.clone()),
+                            None => in_servers = true,
+                        }
                     }
                 }
                 None => {
@@ -385,6 +391,9 @@ pub fn codex_user_server_names(path: &Path) -> Option<Vec<String>> {
         }
         if in_root {
             collect_root_assignment(line, &mut names);
+        } else if in_servers && let Some(eq) = find_unquoted(line, b'=') {
+            let name = parse_dotted_key(&line[..eq])?.swap_remove(0);
+            push_name(&mut names, name);
         }
     }
     Some(names)

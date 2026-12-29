@@ -747,6 +747,7 @@ function regroupTools() {
 
 function setRunning(next) {
   running = next;
+  if (next) hideSwitchBar();
   if (!next) stopping = false;
   sendIcon.toggleAttribute("hidden", running);
   stopIcon.toggleAttribute("hidden", !running);
@@ -988,6 +989,7 @@ window.__lume_receive = (event) => {
       break;
     case "conversation_reset":
       hideCard();
+      hideSwitchBar();
       gateWaiting = false;
       applyGateWaiting();
       clearThinking();

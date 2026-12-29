@@ -57,9 +57,7 @@ impl StartError {
                 StartError::MissingCli(name.to_string())
             });
         }
-        if (code == "initialize_failed" || code == "session_new_failed")
-            && def.needed_binaries.contains(&"npx")
-        {
+        if code == "initialize_failed" && def.needed_binaries.contains(&"npx") {
             return Some(StartError::DownloadFailed);
         }
         if code == "agent_error_-32000"
@@ -1183,7 +1181,11 @@ async fn run_client_inner(
             Some(names) => Some(names.clone()),
             None => match dirs::home_dir() {
                 Some(home) => {
-                    super::agent::codex_user_server_names(&home.join(".codex/config.toml"))
+                    // The child inherits CODEX_HOME, so Codex reads there.
+                    let codex_home = std::env::var_os("CODEX_HOME")
+                        .filter(|dir| !dir.is_empty())
+                        .map_or_else(|| home.join(".codex"), PathBuf::from);
+                    super::agent::codex_user_server_names(&codex_home.join("config.toml"))
                 }
                 None => Some(Vec::new()),
             },
@@ -1609,6 +1611,12 @@ async fn run_client_inner(
                             }
                         }
                     };
+                    if pending_cancel {
+                        // Stopped before the retry was sent: do not send it.
+                        pending_cancel = false;
+                        cancel_req = true;
+                        break res;
+                    }
                     match set_res {
                         Some(Ok(applied)) => {
                             fallback_used = true;
@@ -1625,21 +1633,6 @@ async fn run_client_inner(
                                 },
                             )
                             .await;
-                            if pending_cancel {
-                                pending_cancel = false;
-                                cancel_req = true;
-                                cancel_deadline = Some(
-                                    tokio::time::Instant::now() + cancel_escalation,
-                                );
-                                if let (Some((hub, conversation)), Some(_n)) =
-                                    (&turn_hub, turn)
-                                {
-                                    hub.clear_turn_on_stop(*conversation);
-                                }
-                                let _ = cx.send_notification(CancelNotification::new(
-                                    session_id.clone(),
-                                ));
-                            }
                             continue;
                         }
                         _ => break res,
@@ -1685,6 +1678,18 @@ async fn run_client_inner(
                                 .await;
                             }
                             return Ok(());
+                        }
+                        if cancel_req {
+                            // Some agents answer a cancelled prompt with an error.
+                            send_reliable_async(
+                                &tx_main,
+                                AcpEvent::TurnStopped {
+                                    seq: 0,
+                                    killed: false,
+                                },
+                            )
+                            .await;
+                            continue;
                         }
                         send_reliable_async(
                             &tx_main,
