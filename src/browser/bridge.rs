@@ -890,6 +890,7 @@ impl BridgeServer {
 
     /// Mint a launched conversation: creates the conversation state, binds a
     /// fresh token to it, and returns both (the token is never logged).
+    #[allow(dead_code)] // debug harness (main.rs) + tests; hub path used in release
     pub fn mint_launched_conversation(&self) -> (ConversationId, String) {
         self.conversations.mint_launched()
     }
@@ -899,6 +900,7 @@ impl BridgeServer {
         self.conversations.clone()
     }
 
+    #[allow(dead_code)] // debug harness (main.rs) + tests
     pub fn begin_turn(
         &self,
         conversation: ConversationId,

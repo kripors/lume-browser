@@ -619,10 +619,19 @@ fn acp_prespawn_error_revokes_conversation_and_ends_client() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!client.prompt("again"), "ended client refuses prompts");
-    assert!(
-        hub.begin_turn(conversation, TurnKind::Message).is_err(),
-        "conversation revoked on pre-spawn error"
-    );
+    // Revocation lands right after the ended flag; poll briefly for it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if hub.begin_turn(conversation, TurnKind::Message).is_err() {
+            break;
+        }
+        // Undo the probe turn so the next probe is meaningful.
+        if let Some(active) = hub.active_turn(conversation) {
+            hub.end_turn(conversation, active.n);
+        }
+        assert!(Instant::now() < deadline, "conversation never revoked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     drop(client);
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
