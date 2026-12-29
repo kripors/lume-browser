@@ -10,6 +10,8 @@ pub mod context_menu;
 // (Phase 3 wires MCP); in release much of it is legitimately unused.
 #[allow(dead_code)]
 pub mod driver;
+#[cfg(target_os = "macos")]
+pub mod extensions;
 pub mod panel_ipc;
 pub mod session;
 pub mod shortcuts;

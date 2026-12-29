@@ -47,6 +47,11 @@ pub enum ChromeCommand {
     SummarizeClicked,
     /// Shield click: ad blocker on or off for the active tab's site.
     ToggleBlocker,
+    /// Extension button click; `rect` is where it is in the toolbar.
+    ExtensionClicked {
+        id: String,
+        rect: [f64; 4],
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +146,11 @@ pub enum ChromeEvent {
     /// here, or the lists are not loaded yet.
     BlockerState {
         on: Option<bool>,
+    },
+    /// Buttons of the extensions that are on.
+    #[cfg(target_os = "macos")]
+    ExtensionsChanged {
+        items: Vec<super::extensions::Button>,
     },
 }
 

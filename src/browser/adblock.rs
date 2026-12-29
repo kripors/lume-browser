@@ -155,10 +155,13 @@ impl Blocker {
             .and_then(|u| site_of(&u.to_string()))
             .is_some_and(|site| self.is_off(&site, private));
         let controller = unsafe { config.userContentController() };
-        unsafe { controller.removeAllContentRuleLists() };
-        if !off {
-            for list in self.lists.iter().flatten() {
-                unsafe { controller.addContentRuleList(list) };
+        // Not all lists: extensions may have added theirs.
+        for list in self.lists.iter().flatten() {
+            unsafe {
+                controller.removeContentRuleList(list);
+                if !off {
+                    controller.addContentRuleList(list);
+                }
             }
         }
     }
@@ -172,7 +175,14 @@ impl Blocker {
 
 fn use_list(index: usize, list: Retained<WKContentRuleList>) {
     BLOCKER.with_borrow_mut(|b| {
-        b.lists[index] = Some(list);
+        if let Some(old) = b.lists[index].replace(list) {
+            for page in b.pages.iter().filter_map(Weak::load) {
+                unsafe {
+                    let controller = page.configuration().userContentController();
+                    controller.removeContentRuleList(&old);
+                }
+            }
+        }
         b.apply_all();
     });
     // The toolbar button follows on the next pass of the main loop.

@@ -391,6 +391,9 @@ window.__lume_receive = (event) => {
       panelWaiting = !!event.waiting;
       applyPanelWaiting();
       break;
+    case "extensions_changed":
+      renderExtensions(event.items);
+      break;
     case "blocker_state": {
       const text = tr(event.on == null ? "Ad blocker: nothing to block here"
         : event.on ? "Ad blocker on. Click to turn it off for this site."
@@ -405,6 +408,38 @@ window.__lume_receive = (event) => {
       break;
   }
 };
+
+function renderExtensions(items) {
+  const focused = document.activeElement && document.activeElement.dataset.ext;
+  $("extensions").replaceChildren(...items.map((item) => {
+    const btn = document.createElement("button");
+    btn.className = "icon-btn ext-btn";
+    btn.dataset.ext = item.id;
+    btn.title = item.name;
+    btn.setAttribute("aria-label", item.badge ? `${item.name}: ${item.badge}` : item.name);
+    if (item.icon) {
+      const img = document.createElement("img");
+      img.src = item.icon;
+      img.alt = "";
+      btn.append(img);
+    } else {
+      btn.append(item.name.slice(0, 1));
+    }
+    if (item.badge) {
+      const badge = document.createElement("span");
+      badge.className = "ext-badge";
+      badge.textContent = item.badge;
+      btn.append(badge);
+    }
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("click", () => {
+      const r = btn.getBoundingClientRect();
+      send({ type: "extension_clicked", id: item.id, rect: [r.x, r.y, r.width, r.height] });
+    });
+    return btn;
+  }));
+  if (focused) document.querySelector(`[data-ext="${focused}"]`)?.focus();
+}
 
 window.__lume_focus_chat = () => {
   if (chatBtn) chatBtn.focus();

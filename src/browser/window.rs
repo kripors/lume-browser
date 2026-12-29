@@ -93,6 +93,15 @@ fn page_may_load(url: &str) -> bool {
     ["http://", "https://", "file://", "about:", "data:", "blob:"]
         .iter()
         .any(|scheme| url.starts_with(scheme))
+        // Asked for frames too, such as Bitwarden's menu inside a page.
+        // WebKit decides which extension pages a site may reach.
+        || is_extension_url(url)
+}
+
+/// A page that belongs to an extension, like the Bitwarden vault. Agents
+/// never see these tabs, and they are not restored.
+fn is_extension_url(url: &str) -> bool {
+    url.starts_with("webkit-extension://")
 }
 
 #[cfg(target_os = "macos")]
@@ -496,6 +505,9 @@ impl PageRuntime {
 #[derive(Default)]
 struct PageRuntime {
     view: Option<WebView>,
+    /// The webview was made with the extension controller.
+    #[cfg(target_os = "macos")]
+    extensions: bool,
     committed: bool,
     failed_url: Option<String>,
     showing_error: bool,
@@ -790,6 +802,9 @@ fn summarize_reason_for(
         Some(url) if url.is_empty() || url == "about:blank" => {
             Some(tr("Nothing to summarize on a new tab").into())
         }
+        Some(url) if is_extension_url(url) => {
+            Some(tr("Extension pages are not shared with the agent").into())
+        }
         Some(_) if loading => Some(tr("Wait for the page to finish loading").into()),
         Some(_) if failed => Some(tr("Nothing to summarize on an error page").into()),
         Some(_) => None,
@@ -800,7 +815,7 @@ fn summarize_reason_for(
 fn mention_tabs(tabs: &[super::tabs::TabState]) -> Vec<super::panel_ipc::MentionTab> {
     let mut out: Vec<super::panel_ipc::MentionTab> = Vec::new();
     for tab in tabs {
-        if tab.url.is_empty() || tab.url == "about:blank" {
+        if tab.url.is_empty() || tab.url == "about:blank" || is_extension_url(&tab.url) {
             continue;
         }
         let host = super::bridge::card_host(&tab.url);
@@ -1095,14 +1110,16 @@ impl Shared {
     /// Rows persisted to session restore: user tabs only — agent tabs
     /// are never persisted or restored (D-01, Pitfall 6).
     fn persisted_tabs(tabs: &[super::tabs::TabState]) -> Vec<&super::tabs::TabState> {
-        tabs.iter().filter(|t| t.owner.is_user()).collect()
+        tabs.iter()
+            .filter(|t| t.owner.is_user() && !is_extension_url(&t.url))
+            .collect()
     }
 
     fn build_snapshot(state: &State) -> SessionSnapshot {
         let active = state
             .model
             .active_tab()
-            .filter(|t| t.owner.is_user())
+            .filter(|t| t.owner.is_user() && !is_extension_url(&t.url))
             .map(|t| t.id);
         SessionSnapshot {
             window_id: state.window_id.clone(),
@@ -1183,6 +1200,7 @@ impl Shared {
                 .model
                 .tabs()
                 .iter()
+                .filter(|t| !is_extension_url(&t.url))
                 .map(super::bridge::bridge_tab_info)
                 .collect();
             let tabs = state
@@ -1843,13 +1861,20 @@ impl Shared {
     // ---- tab lifecycle ----
 
     fn open_tab(&self, focus_address: bool) {
-        let _ = self.spawn_user_tab(focus_address);
+        let _ = self.spawn_user_tab(focus_address, "");
     }
 
-    fn spawn_user_tab(&self, focus_address: bool) -> Option<TabId> {
+    /// `url` is only noted, not loaded: the webview of an extension page
+    /// must know from the start.
+    fn spawn_user_tab(&self, focus_address: bool, url: &str) -> Option<TabId> {
         let (window, size, id) = {
             let mut state = self.0.lock().unwrap();
             let id = state.model.open();
+            if !url.is_empty()
+                && let Some(tab) = state.model.get_mut(id)
+            {
+                tab.url = url.to_owned();
+            }
             state.pages.insert(id, PageRuntime::default());
             (state.window.clone(), state.size, id)
         };
@@ -2062,6 +2087,15 @@ impl Shared {
         id: TabId,
         popup: Option<PopupConfig>,
     ) -> Result<WebView> {
+        // An extension page needs the configuration of its extension, and
+        // none of the scripts that serve the agent, who never sees it.
+        let extension = is_extension_url(&self.tab_url(id));
+        #[cfg(target_os = "macos")]
+        let popup = popup.or_else(|| {
+            extension
+                .then(|| super::extensions::page_config(&self.tab_url(id)))
+                .flatten()
+        });
         let blank = popup.is_none();
         let linked = self.clone();
         let started = self.clone();
@@ -2078,23 +2112,44 @@ impl Shared {
             use wry::WebViewBuilderExtMacos;
             let mtm = objc2::MainThreadMarker::new()
                 .ok_or_else(|| anyhow::anyhow!("page webview created off the main thread"))?;
-            let store = self.0.lock().unwrap().private_store.clone();
-            match (popup, store) {
+            let (store, users) = {
+                let state = self.0.lock().unwrap();
+                let users = state.model.get(id).is_some_and(|t| t.owner.is_user());
+                (state.private_store.clone(), users)
+            };
+            let config = match (popup, store) {
                 (Some(config), _) => {
                     // The opener's store rides along, but so does its content
                     // controller, whose messages would reach the wrong tab.
                     unsafe {
                         config.setUserContentController(&WKUserContentController::new(mtm));
                     }
-                    builder.with_webview_configuration(config)
+                    config
                 }
                 (None, Some(store)) => {
                     let config = unsafe { WKWebViewConfiguration::new(mtm) };
                     unsafe { config.setWebsiteDataStore(&store) };
-                    builder.with_webview_configuration(config)
+                    config
                 }
-                (None, None) => builder,
-            }
+                (None, None) => {
+                    let config = unsafe { WKWebViewConfiguration::new(mtm) };
+                    // Not in the agent's tabs: an extension there would fill
+                    // in passwords or sign for the agent.
+                    if users {
+                        super::extensions::attach(&config);
+                    }
+                    config
+                }
+            };
+            // A tab that wakes up has no entry yet.
+            self.0
+                .lock()
+                .unwrap()
+                .pages
+                .entry(id)
+                .or_default()
+                .extensions = unsafe { config.webExtensionController() }.is_some();
+            builder.with_webview_configuration(config)
         };
         let builder = if blank {
             builder.with_html(translate_page(
@@ -2119,10 +2174,15 @@ impl Shared {
             let state = self.0.lock().unwrap();
             (state.panel_open, state.panel_width)
         };
-        let view = build_child(
+        let builder = if extension {
+            builder
+        } else {
             builder
                 .with_initialization_script(init_js)
                 .with_initialization_script(EDITED_JS)
+        };
+        let view = build_child(
+            builder
                 // No with_background_color: on macOS wry then turns off WebKit's own
                 // white canvas, and unstyled pages go black-on-dark in dark mode.
                 .with_navigation_handler(|url| page_may_load(&url))
@@ -2171,7 +2231,9 @@ impl Shared {
         #[cfg(target_os = "macos")]
         {
             use wry::WebViewExtMacOS;
-            install_driver_world(&view);
+            if !extension {
+                install_driver_world(&view);
+            }
             super::context_menu::install(&view.webview());
             super::adblock::install(&view.webview());
             suppress_page_focus(&view.webview(), self.active_id() != Some(id));
@@ -2213,7 +2275,7 @@ impl Shared {
             }
         };
         if needs_fresh_user {
-            let _ = self.spawn_user_tab(false);
+            let _ = self.spawn_user_tab(false, "");
         }
         let outcome = {
             let mut state = self.0.lock().unwrap();
@@ -2860,6 +2922,7 @@ impl Shared {
                 .filter(|t| {
                     !t.sleeping
                         && t.live
+                        && !is_extension_url(&t.url)
                         && Some(t.id) != active
                         && now.duration_since(t.last_active_at) >= threshold
                         // D-14: never probe-sleep a tab being driven.
@@ -3617,7 +3680,7 @@ impl Shared {
             return;
         }
         let href = parsed.to_string();
-        if let Some(id) = self.spawn_user_tab(false) {
+        if let Some(id) = self.spawn_user_tab(false, "") {
             self.load_into(id, href, false);
         }
     }
@@ -3860,6 +3923,97 @@ impl Shared {
             )
         };
         summarize_reason_for(private, url.as_deref(), loading, failed, running)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn emit_extensions(&self, items: Vec<super::extensions::Button>) {
+        if self.0.lock().unwrap().kind == WindowKind::Normal {
+            self.emit(&ChromeEvent::ExtensionsChanged { items });
+        }
+    }
+
+    /// Show extensions the user's tabs. The agent's tabs are left out, and
+    /// so is a tab the user took over from it, until it is opened again.
+    /// A sleeping tab has no page: Bitwarden would wait for it forever.
+    #[cfg(target_os = "macos")]
+    fn sync_extensions(&self) {
+        use wry::WebViewExtMacOS;
+        let (tabs, active) = {
+            let state = self.0.lock().unwrap();
+            let tabs: Vec<_> = state
+                .model
+                .tabs()
+                .iter()
+                .filter(|t| t.owner.is_user())
+                .filter_map(|t| {
+                    let page = state.pages.get(&t.id)?;
+                    let view = page.view.as_ref().filter(|_| page.extensions)?.webview();
+                    Some(super::extensions::TabInfo {
+                        id: t.id.0,
+                        url: if t.url.is_empty() {
+                            "about:blank".into()
+                        } else {
+                            t.url.clone()
+                        },
+                        title: t.title.clone(),
+                        loading: t.loading,
+                        view: objc2::rc::Retained::into_super(view),
+                    })
+                })
+                .collect();
+            (tabs, state.model.active_id().map(|id| id.0))
+        };
+        super::extensions::sync(tabs, active);
+    }
+
+    /// Carry out what extensions asked for and tell them what changed.
+    #[cfg(target_os = "macos")]
+    fn run_extensions(&self) {
+        use super::extensions::{self, Request};
+        if self.0.lock().unwrap().kind == WindowKind::Private {
+            return;
+        }
+        if let Some(items) = extensions::take_buttons() {
+            self.emit_extensions(items);
+        }
+        if !extensions::needs_tabs() {
+            return;
+        }
+        self.sync_extensions();
+        extensions::load_ready();
+        for request in extensions::take_requests() {
+            match request {
+                Request::Open { url, active, done } => {
+                    let id = self.open_for_extension(&url, active);
+                    self.sync_extensions();
+                    let tab = id.and_then(|id| extensions::tab(id.0));
+                    done(tab.as_deref());
+                }
+                Request::Load(id, url) if page_may_load(&url) => {
+                    self.load_into(TabId(id), url, false);
+                }
+                Request::Load(..) => {}
+                Request::Reload(id) => self.reload_tab(TabId(id)),
+                Request::Activate(id) => self.activate_tab(TabId(id)),
+                Request::Close(id) => self.close_tab(TabId(id)),
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_for_extension(&self, url: &str, active: bool) -> Option<TabId> {
+        if !url.is_empty() && !page_may_load(url) {
+            return None;
+        }
+        let before = self.active_id();
+        let id = self.spawn_user_tab(false, url)?;
+        if !url.is_empty() {
+            self.load_into(id, url.to_owned(), false);
+        }
+        if !active && let Some(before) = before {
+            self.activate_tab(before);
+        }
+        Some(id)
     }
 
     /// Tell the toolbar when the blocker state of the active tab changed.
@@ -4393,6 +4547,7 @@ impl Shared {
                 {
                     self.0.lock().unwrap().blocker_sent = None;
                     self.emit_blocker_state();
+                    self.emit_extensions(super::extensions::buttons());
                 }
             }
             ChromeCommand::Navigate { input } => self.navigate(&input),
@@ -4438,6 +4593,20 @@ impl Shared {
             }
             ChromeCommand::TogglePanel => self.toggle_panel_from(None, PanelOpener::Balloon),
             ChromeCommand::SummarizeClicked => self.request_summary(false),
+            #[cfg(target_os = "macos")]
+            ChromeCommand::ExtensionClicked { id, rect } => {
+                use wry::WebViewExtMacOS;
+                let toolbar = {
+                    let state = self.0.lock().unwrap();
+                    state.chrome.as_ref().map(|c| c.webview())
+                };
+                if let Some(toolbar) = toolbar {
+                    let toolbar = objc2::rc::Retained::into_super(toolbar);
+                    super::extensions::click(&id, toolbar, rect);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            ChromeCommand::ExtensionClicked { .. } => {}
             ChromeCommand::ToggleBlocker =>
             {
                 #[cfg(target_os = "macos")]
@@ -5027,7 +5196,10 @@ impl Shared {
             }
         }
         #[cfg(target_os = "macos")]
-        self.emit_blocker_state();
+        {
+            self.emit_blocker_state();
+            self.run_extensions();
+        }
         // Progress only while loading: estimatedProgress keeps changing after didFinish and would re-arm stop.
         #[cfg(target_os = "macos")]
         if let Some(id) = self.active_id().filter(|id| {
@@ -5569,42 +5741,82 @@ impl BrowserWindow {
     /// answer arrives on `tx`; the caller applies it on the main loop.
     pub fn confirm_external_access(&self, tx: std::sync::mpsc::Sender<bool>) {
         #[cfg(target_os = "macos")]
-        {
-            use block2::RcBlock;
-            use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
-            use objc2_foundation::NSString;
-            use tao::platform::macos::WindowExtMacOS;
-            let Some(mtm) = objc2::MainThreadMarker::new() else {
-                let _ = tx.send(false);
-                return;
-            };
-            let alert = NSAlert::new(mtm);
-            alert.setMessageText(&NSString::from_str(tr(
-                "Allow external agents to control tabs?",
-            )));
-            alert.setInformativeText(&NSString::from_str(tr(
+        self.sheet(
+            tr("Allow external agents to control tabs?"),
+            tr(
                 "An external agent (for example Claude Code in a terminal) will act \
                  with your own logins across the tabs it creates. Approvals do not \
                  exist yet: the agent can open pages and follow page instructions \
                  without asking you first. A tab becomes yours, and the agent loses \
                  it, when you click, type or navigate in it. Turning this off stops \
                  access immediately.",
-            )));
-            alert.addButtonWithTitle(&NSString::from_str(tr("Allow")));
-            alert.addButtonWithTitle(&NSString::from_str(tr("Cancel")));
-            let ns_window: &NSWindow = unsafe { &*(self.window.ns_window() as *const NSWindow) };
-            let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
-                let _ = tx.send(response == NSAlertFirstButtonReturn);
-            });
-            alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
-            // The sheet retains the alert while presented; forgetting
-            // our handle keeps it unambiguously alive (once per launch).
-            std::mem::forget(alert);
-        }
+            ),
+            &[tr("Allow"), tr("Cancel")],
+            move |yes| {
+                let _ = tx.send(yes);
+            },
+        );
         #[cfg(not(target_os = "macos"))]
         {
             let _ = tx.send(true);
         }
+    }
+
+    /// Ask before an extension is downloaded and turned on.
+    #[cfg(target_os = "macos")]
+    pub fn confirm_extension(&self, id: &'static str, name: &str) {
+        let name = [("name", name)];
+        self.sheet(
+            &trf("Turn on {name}?", &name),
+            &trf(
+                "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",
+                &name,
+            ),
+            &[tr("Turn on"), tr("Cancel")],
+            move |yes| {
+                if yes {
+                    super::extensions::turn_on(id);
+                }
+            },
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn report_extension_failure(&self, name: &str) {
+        self.sheet(
+            &trf("Couldn't turn on {name}", &[("name", name)]),
+            tr("Check your connection and try again."),
+            &["OK"],
+            |_| {},
+        );
+    }
+
+    /// An alert attached to this window; `answer` gets whether the first
+    /// button was pressed.
+    #[cfg(target_os = "macos")]
+    fn sheet(&self, title: &str, text: &str, buttons: &[&str], answer: impl Fn(bool) + 'static) {
+        use block2::RcBlock;
+        use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
+        use objc2_foundation::NSString;
+        use tao::platform::macos::WindowExtMacOS;
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            answer(false);
+            return;
+        };
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(text));
+        for button in buttons {
+            alert.addButtonWithTitle(&NSString::from_str(button));
+        }
+        let ns_window: &NSWindow = unsafe { &*(self.window.ns_window() as *const NSWindow) };
+        // The block keeps the alert alive until it is answered.
+        let shown = alert.clone();
+        let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+            let _ = &shown;
+            answer(response == NSAlertFirstButtonReturn);
+        });
+        alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
     }
 }
 

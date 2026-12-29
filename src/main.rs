@@ -14,6 +14,8 @@ use tao::keyboard::{KeyCode, ModifiersState};
 const MENU_CHEAT_SHEET: &str = "lume-cheat-sheet";
 // muda checkable item id for the D-09 external-access toggle.
 const MENU_EXTERNAL_ACCESS: &str = "lume-external-access";
+// Prefix for Extensions-menu items; the suffix is the extension's id.
+const MENU_EXTENSION_PREFIX: &str = "lume-ext-";
 // Prefix for Tabs-menu items; the suffix is the index into SHORTCUTS.
 const MENU_SHORTCUT_PREFIX: &str = "lume-sc-";
 
@@ -56,7 +58,7 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
 /// Native menu (D-04). The shortcuts table is the single source for key
 /// handling and the cheat-sheet; the Help item carries ⌘/ as its accelerator
 /// and its activation routes through the same toggle path.
-fn build_menu() -> (muda::Menu, muda::CheckMenuItem) {
+fn build_menu() -> (muda::Menu, muda::CheckMenuItem, Vec<muda::CheckMenuItem>) {
     let menu = muda::Menu::new();
 
     // D-09: checkable, process-local, starts unchecked every launch.
@@ -114,6 +116,20 @@ fn build_menu() -> (muda::Menu, muda::CheckMenuItem) {
     }
     let _ = menu.append(&tabs_menu);
 
+    #[allow(unused_mut)]
+    let mut extension_items: Vec<muda::CheckMenuItem> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let extensions = muda::Submenu::new(tr("Extensions"), true);
+        for (id, name) in browser::extensions::KNOWN {
+            let id = format!("{MENU_EXTENSION_PREFIX}{id}");
+            let item = muda::CheckMenuItem::with_id(id, name, false, false, None);
+            let _ = extensions.append(&item);
+            extension_items.push(item);
+        }
+        let _ = menu.append(&extensions);
+    }
+
     let cheat = muda::MenuItem::with_id(
         MENU_CHEAT_SHEET,
         tr("Keyboard Shortcuts"),
@@ -126,7 +142,7 @@ fn build_menu() -> (muda::Menu, muda::CheckMenuItem) {
 
     #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
-    (menu, external)
+    (menu, external, extension_items)
 }
 
 /// Map a tao physical key to the unmodified character `shortcuts::lookup`
@@ -192,7 +208,8 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     i18n::init();
 
-    let (_menu, external_item) = build_menu();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    let (_menu, external_item, extension_items) = build_menu();
     // Sheet answers land here and are applied on the main loop.
     let (confirm_tx, confirm_rx) = std::sync::mpsc::channel::<bool>();
     // Debug-only headless flip: a thread mirrors
@@ -285,6 +302,13 @@ fn main() -> Result<()> {
             set_dock_icon();
             #[cfg(target_os = "macos")]
             browser::adblock::start();
+            #[cfg(target_os = "macos")]
+            {
+                browser::extensions::start();
+                for item in &extension_items {
+                    item.set_enabled(browser::extensions::available());
+                }
+            }
             acp_runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -509,6 +533,28 @@ fn main() -> Result<()> {
                         }
                         continue;
                     }
+                    #[cfg(target_os = "macos")]
+                    if let Some(id) = ev.id.0.strip_prefix(MENU_EXTENSION_PREFIX) {
+                        use browser::extensions;
+                        let Some((id, name)) = extensions::KNOWN.iter().find(|k| k.0 == id) else {
+                            continue;
+                        };
+                        if extensions::is_on(id) {
+                            extensions::turn_off(id);
+                        } else if let Some(win) = windows
+                            .iter()
+                            .find(|w| w.is_focused())
+                            .or_else(|| windows.last())
+                        {
+                            win.confirm_extension(id, name);
+                        }
+                        // The click flipped the mark; show the real state.
+                        for item in &extension_items {
+                            let id = &item.id().0[MENU_EXTENSION_PREFIX.len()..];
+                            item.set_checked(extensions::is_on(id));
+                        }
+                        continue;
+                    }
                     let action = if ev.id.0 == MENU_CHEAT_SHEET {
                         Some(ShortcutAction::ToggleCheatSheet)
                     } else {
@@ -533,6 +579,19 @@ fn main() -> Result<()> {
                         .or_else(|| windows.last())
                     {
                         win.execute_action(action);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if browser::extensions::take_menu_change() {
+                    for item in &extension_items {
+                        let id = &item.id().0[MENU_EXTENSION_PREFIX.len()..];
+                        item.set_checked(browser::extensions::is_on(id));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                for name in browser::extensions::take_failures() {
+                    if let Some(win) = windows.last() {
+                        win.report_extension_failure(name);
                     }
                 }
                 #[cfg(target_os = "macos")]

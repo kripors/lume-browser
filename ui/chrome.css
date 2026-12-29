@@ -125,6 +125,13 @@ body.cheat-open { height: 100vh; }
 #blocker-btn[aria-pressed="true"] .when-off, #blocker-btn[aria-pressed="false"] .when-on,
 #blocker-btn[aria-disabled="true"] .when-off { display: none; }
 #summarize-btn { margin-right: 4px; }
+#extensions { display: flex; gap: 4px; flex: none; }
+.ext-btn { position: relative; }
+.ext-btn img { width: 16px; height: 16px; }
+.ext-badge {
+  position: absolute; right: 0; bottom: 0; padding: 0 3px; border-radius: 6px;
+  background: var(--accent); color: #fff; font-size: 9px; line-height: 12px;
+}
 #waiting-dot {
   position: absolute; top: 2px; right: 2px; width: 8px; height: 8px;
   border-radius: 50%; background: var(--accent);

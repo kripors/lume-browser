@@ -126,6 +126,18 @@ const PT: &[(&str, &str)] = &[
     ("Reset zoom to actual size", "Voltar ao tamanho real"),
     ("Summarize this page", "Resumir esta página"),
     ("Summarize this page (⌘⇧S)", "Resumir esta página (⌘⇧S)"),
+    ("Extensions", "Extensões"),
+    ("Turn on {name}?", "Ligar {name}?"),
+    (
+        "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",
+        "{name} será baixada da Chrome Web Store. Ela pode ler e alterar as páginas que você visita, como no Chrome. Não funciona em janelas privadas nem nas abas do próprio agente, e o agente não a vê. Recarregue as páginas que já estão abertas.",
+    ),
+    ("Turn on", "Ligar"),
+    ("Couldn't turn on {name}", "Não foi possível ligar {name}"),
+    (
+        "Extension pages are not shared with the agent",
+        "Páginas de extensões não são compartilhadas com o agente",
+    ),
     ("Ad blocker", "Bloqueador de anúncios"),
     (
         "Ad blocker: nothing to block here",
