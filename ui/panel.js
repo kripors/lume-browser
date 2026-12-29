@@ -1104,6 +1104,8 @@ function autogrowComposer() {
   inputEl.style.height = "auto";
   inputEl.style.height = Math.min(inputEl.scrollHeight, 120) + "px";
 }
+// The first measure can run before the panel has its width.
+window.addEventListener("resize", autogrowComposer);
 
 // ---- "@" tab mentions (the host lists the tabs and resolves the ids) ----
 const mentionEl = $("mention-list");

@@ -6099,7 +6099,7 @@ impl BrowserWindow {
                 .with_fullsize_content_view(true)
                 .with_title_hidden(true)
                 // Vertically center traffic lights with the 32px tabs (y=8..40, center=24px).
-                .with_traffic_light_inset(tao::dpi::LogicalPosition::new(16.0, 32.0));
+                .with_traffic_light_inset(tao::dpi::LogicalPosition::new(14.0, 26.0));
         }
         let window = Arc::new(builder.build(target)?);
         let theme = window.theme();
