@@ -84,6 +84,16 @@ pub fn build_prompt(user_text: &str, tab: &ActiveTabContext) -> String {
     }
 }
 
+/// Summary prompt (ACP-06): the D-04 block for the active tab plus a
+/// read-only instruction naming the system language. Page content is
+/// never put in the prompt; the agent reads the page with the tools.
+pub fn build_summary_prompt(tab: &ActiveTabContext, system_language: &str) -> String {
+    let context = build_prompt("", tab);
+    format!(
+        "{context}Summarize the page identified above for the user, in the user's system language ({system_language}). Read it with the snapshot/extract tools. Do not change anything on the page. Keep it concise."
+    )
+}
+
 /// Bounded host event channel (T-04-06): capacity is fixed, so memory
 /// stays bounded; delivery applies backpressure — every event (chunks
 /// and terminal events alike) is retried until the host drains space,
@@ -508,7 +518,7 @@ pub struct AcpConfig {
 }
 
 enum ClientCommand {
-    Prompt(String),
+    Prompt { text: String, kind: TurnKind },
     Cancel,
     Shutdown,
 }
@@ -620,12 +630,23 @@ impl AcpClient {
     }
 
     /// Send one prompt text (already built with [`build_prompt`] by the host).
+    #[allow(dead_code)] // test seam; production uses prompt_kind
     pub fn prompt(&self, text: impl Into<String>) -> bool {
+        self.prompt_kind(text, TurnKind::Message)
+    }
+
+    /// Send one prompt with its turn kind. The kind rides through the
+    /// client's queue and the host's relaunch after process death, so
+    /// a summary prompt stays a summary prompt.
+    pub fn prompt_kind(&self, text: impl Into<String>, kind: TurnKind) -> bool {
         if self.is_ended() {
             return false;
         }
         self.commands
-            .send(ClientCommand::Prompt(text.into()))
+            .send(ClientCommand::Prompt {
+                text: text.into(),
+                kind,
+            })
             .is_ok()
     }
 
@@ -822,7 +843,7 @@ async fn run_client_inner(
     // Lazily wait for the first prompt before resolving or spawning anything.
     let first = loop {
         match cmd_rx.recv().await {
-            Some(ClientCommand::Prompt(text)) => break text,
+            Some(ClientCommand::Prompt { text, kind }) => break (text, kind),
             Some(ClientCommand::Cancel) => continue,
             Some(ClientCommand::Shutdown) => return,
             None => return,
@@ -901,7 +922,7 @@ async fn run_client_inner(
     let exited = Arc::new(AtomicBool::new(false));
     let exited_outer = exited.clone();
     let mut first_prompt = Some(first);
-    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut pending: VecDeque<(String, TurnKind)> = VecDeque::new();
     let cancel_escalation = config.cancel_escalation;
 
     let result = Client
@@ -937,7 +958,9 @@ async fn run_client_inner(
                         tokio::select! {
                             res = &mut fut => break res,
                             cmd = cmd_rx.recv() => match cmd {
-                                Some(ClientCommand::Prompt(t)) => pending.push_back(t),
+                                Some(ClientCommand::Prompt { text, kind }) => {
+                                    pending.push_back((text, kind))
+                                }
                                 Some(ClientCommand::Cancel) => pending_cancel = true,
                                 Some(ClientCommand::Shutdown) | None => return Ok(()),
                             }
@@ -994,13 +1017,13 @@ async fn run_client_inner(
                 }
             };
             loop {
-                let text = if let Some(t) = first_prompt.take() {
+                let (text, kind) = if let Some(t) = first_prompt.take() {
                     t
                 } else if let Some(t) = pending.pop_front() {
                     t
                 } else {
                     match cmd_rx.recv().await {
-                        Some(ClientCommand::Prompt(t)) => t,
+                        Some(ClientCommand::Prompt { text, kind }) => (text, kind),
                         // No turn is active between prompts: a Stop that
                         // lands here (pressed twice, or just as the turn
                         // ended) must not cancel the next turn.
@@ -1010,23 +1033,28 @@ async fn run_client_inner(
                     }
                 };
                 let turn = match &turn_hub {
-                    Some((hub, conversation)) => {
-                        match hub.begin_turn(*conversation, TurnKind::Message) {
-                            Ok(n) => Some(n),
-                            Err(_) => {
-                                send_reliable_async(
-                                    &tx_main,
-                                    AcpEvent::AgentError {
-                                        code: AcpError::TurnActive.code().to_string(),
-                                    },
-                                )
-                                .await;
-                                continue;
-                            }
+                    Some((hub, conversation)) => match hub.begin_turn(*conversation, kind) {
+                        Ok(n) => Some(n),
+                        Err(_) => {
+                            send_reliable_async(
+                                &tx_main,
+                                AcpEvent::AgentError {
+                                    code: AcpError::TurnActive.code().to_string(),
+                                },
+                            )
+                            .await;
+                            continue;
                         }
-                    }
+                    },
                     None => None,
                 };
+                if kind == TurnKind::Summary
+                    && let (Some((hub, conversation)), Some(_)) = (&turn_hub, turn)
+                {
+                    // Host-side summary flag: set before the prompt is
+                    // sent, cleared when it resolves (below / Stop).
+                    hub.set_summary_flag(*conversation, true);
+                }
                 let request = PromptRequest::new(
                     session_id.clone(),
                     vec![ContentBlock::Text(TextContent::new(text))],
@@ -1064,6 +1092,7 @@ async fn run_client_inner(
                             // relaunches their texts on a fresh process.
                             if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
                                 hub.end_turn(*conversation, n);
+                                hub.set_summary_flag(*conversation, false);
                             }
                             send_reliable_async(
                                 &tx_main,
@@ -1075,7 +1104,9 @@ async fn run_client_inner(
                         cmd = cmd_rx.recv() => match cmd {
                             // Sent during Stopping: queued, runs as the
                             // next turn only after this prompt resolves.
-                            Some(ClientCommand::Prompt(t)) => pending.push_back(t),
+                            Some(ClientCommand::Prompt { text, kind }) => {
+                                pending.push_back((text, kind))
+                            }
                             Some(ClientCommand::Cancel) => {
                                 if !cancel_req {
                                     cancel_req = true;
@@ -1095,6 +1126,7 @@ async fn run_client_inner(
                             Some(ClientCommand::Shutdown) | None => {
                                 if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
                                     hub.end_turn(*conversation, n);
+                                    hub.set_summary_flag(*conversation, false);
                                 }
                                 return Ok(());
                             }
@@ -1103,6 +1135,7 @@ async fn run_client_inner(
                 };
                 if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
                     hub.end_turn(*conversation, n);
+                    hub.set_summary_flag(*conversation, false);
                 }
                 match response {
                     Ok(resp) => {

@@ -21,7 +21,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::oneshot;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// Bounds the whole bridge round trip including a D-03 gate park.
+/// The host hard deadline is 95 s (20 s queue + 60 s visible + 5 s
+/// admission + 10 s driver), so this only ever expires on a call the
+/// host has already killed.
+const CALL_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// Must match `bridge::bridge_runtime_dir` in the host binary.
 fn bridge_runtime_dir() -> PathBuf {

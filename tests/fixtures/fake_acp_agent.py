@@ -5,6 +5,8 @@ Modes (--mode or FAKE_ACP_MODE):
   stream            emit two agent_message_chunks then end_turn
   nonjson-line      write one plain non-JSON line to stdout first, then stream
   tool-call         call the handed lume MCP server's snapshot tool, then answer
+  gate-user-click   click tab ids 1..6 in order (first user tab parks at the D-03 gate)
+  summary-click     click user tab 1 on every prompt (summary-refusal / gate proofs)
   hostile-permission ask permission for a non-lume tool then a lume tool
   crash             emit one chunk then exit without answering the prompt
   ignore-cancel     emit one chunk and ignore session/cancel
@@ -366,6 +368,27 @@ def handle_prompt(req_id, session_id):
                 {"tab": 1, "ref": "e1"},
             )
         send_chunk(session_id, "tool done")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "gate-user-click":
+        # Live panel checks: click tab ids 1..6 in order; the first
+        # user-owned tab parks at the D-03 gate until answered.
+        if mcp_servers:
+            call_mcp_calls(
+                mcp_servers[0],
+                [("click", {"tab": tab_id, "ref": "e1"}) for tab_id in range(1, 7)],
+            )
+        send_chunk(session_id, "gate click done")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "summary-click":
+        # Click user tab 1 on every prompt: refused summary_read_only
+        # during a Summary turn, parks at the gate during a Message turn.
+        if mcp_servers:
+            call_mcp(
+                mcp_servers[0],
+                "click",
+                {"tab": 1, "ref": "e1"},
+            )
+        send_chunk(session_id, "summary click done")
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "hostile-permission":
         non_lume = request_permission(

@@ -294,6 +294,8 @@ pub enum DriverError {
     NoActiveTurn,
     #[error("user tab is asleep")]
     TabAsleep,
+    #[error("the tab changed while waiting for permission")]
+    GateInvalidated,
 }
 
 impl DriverError {
@@ -315,6 +317,7 @@ impl DriverError {
             Self::Revoked => "revoked",
             Self::NoActiveTurn => "no_active_turn",
             Self::TabAsleep => "tab_asleep",
+            Self::GateInvalidated => "gate_invalidated",
         }
     }
 }

@@ -109,6 +109,9 @@ pub struct BridgeCtx {
     pub access: BridgeAccess,
     /// External sessions reach only tabs they own (D-10, D-11).
     pub external: bool,
+    /// D-03 answer epoch for (conversation, tab) at gate release;
+    /// 0 = ungated. Re-checked at drain time in window.rs.
+    pub gate_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1274,6 +1277,7 @@ mod tests {
             session: 7,
             access: BridgeAccess::PageOps,
             external: false,
+            gate_epoch: 0,
         };
         assert!(shared.bridge_refusal(&ctx).is_none());
         shared.revoke_bridge_session(7);
@@ -1302,6 +1306,7 @@ mod tests {
             session: 9,
             access: BridgeAccess::PageOps,
             external: false,
+            gate_epoch: 0,
         };
         shared.set_bridge_turn(9, 1);
         assert!(shared.bridge_refusal(&ctx).is_none(), "current turn runs");
