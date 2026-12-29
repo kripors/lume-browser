@@ -17,7 +17,8 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelect,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{
@@ -29,6 +30,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use super::agent::{AcpError, AgentDef, PermissionRule, SessionParams, resolve_command};
 use super::markdown::markdown_to_nodes;
 use crate::browser::bridge::{ConversationHub, ConversationId, TurnKind};
+use crate::i18n::trf;
 
 /// Typed start failures at the client boundary (04-06 Task 3). The
 /// host maps these (and only these) to the missing-tool / download /
@@ -67,6 +69,23 @@ impl StartError {
         }
         None
     }
+}
+
+/// One model an agent offers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelItem {
+    /// The agent's own id for it.
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// The models a session offers and the one in use; empty when the agent
+/// has no such choice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Models {
+    pub current: String,
+    pub options: Vec<ModelItem>,
 }
 
 /// Events from the ACP task to the host (std mpsc; the main loop drains).
@@ -119,6 +138,12 @@ pub enum AcpEvent {
     SessionReady {
         seq: u64,
         session_id: String,
+        models: Models,
+    },
+    /// The model in use changed, or a change was refused.
+    ModelsChanged {
+        seq: u64,
+        models: Models,
     },
 }
 
@@ -132,7 +157,8 @@ impl AcpEvent {
             | AcpEvent::AgentExited { seq, .. }
             | AcpEvent::AgentError { seq, .. }
             | AcpEvent::SystemLine { seq, .. }
-            | AcpEvent::SessionReady { seq, .. } => *seq,
+            | AcpEvent::SessionReady { seq, .. }
+            | AcpEvent::ModelsChanged { seq, .. } => *seq,
         }
     }
 
@@ -146,7 +172,8 @@ impl AcpEvent {
             | AcpEvent::AgentExited { seq: s, .. }
             | AcpEvent::AgentError { seq: s, .. }
             | AcpEvent::SystemLine { seq: s, .. }
-            | AcpEvent::SessionReady { seq: s, .. } => *s = seq,
+            | AcpEvent::SessionReady { seq: s, .. }
+            | AcpEvent::ModelsChanged { seq: s, .. } => *s = seq,
         }
     }
 }
@@ -788,6 +815,8 @@ pub struct AcpConfig {
     pub cancel_escalation: Duration,
     /// Agent session to continue instead of starting a new one.
     pub resume: Option<String>,
+    /// Model to use instead of the agent's own default, when offered.
+    pub model: Option<String>,
     /// Test seam: app-data dir override (the Lume app-data dir; the
     /// opencode config dir is `<app_data>/opencode-config`).
     /// `None` = `<data_dir>/lume`.
@@ -795,7 +824,13 @@ pub struct AcpConfig {
 }
 
 enum ClientCommand {
-    Prompt { text: String, kind: TurnKind },
+    /// Start the agent now, without a prompt.
+    Start,
+    SetModel(String),
+    Prompt {
+        text: String,
+        kind: TurnKind,
+    },
     Cancel,
     Shutdown,
 }
@@ -812,6 +847,8 @@ pub struct AcpClient {
     hub: Option<ConversationHub>,
     events: std::sync::mpsc::Receiver<AcpEvent>,
     commands: UnboundedSender<ClientCommand>,
+    /// The agent's session id once known (the host stores it here).
+    pub session_id: Option<String>,
 }
 
 impl Drop for AcpClient {
@@ -874,6 +911,7 @@ impl AcpClient {
             hub,
             events: event_rx,
             commands: cmd_tx,
+            session_id: None,
         }
     }
 
@@ -904,6 +942,16 @@ impl AcpClient {
 
     pub(crate) fn guard_arc(&self) -> Arc<ProcessGroupGuard> {
         self.guard.clone()
+    }
+
+    /// Start the agent before the first prompt, to learn its models.
+    pub fn start(&self) {
+        let _ = self.commands.send(ClientCommand::Start);
+    }
+
+    /// Change the model from the next prompt on; the conversation stays.
+    pub fn set_model(&self, value: String) {
+        let _ = self.commands.send(ClientCommand::SetModel(value));
     }
 
     /// Send one prompt text (already built with [`build_prompt`] by the host).
@@ -1072,32 +1120,56 @@ fn is_model_not_found(error: &agent_client_protocol::Error) -> bool {
             .is_some_and(|data| data.to_string().contains("modelNotFound"))
 }
 
-/// `(current, next)` values of the advertised model select option:
-/// the option whose id is `model` or whose category is `model`, with
-/// a next value different from the current one.
-fn next_model_value(options: &[SessionConfigOption]) -> Option<(String, String)> {
-    let select = options.iter().find(|option| {
+fn select_items(select: &SessionConfigSelect) -> Vec<&SessionConfigSelectOption> {
+    match &select.options {
+        SessionConfigSelectOptions::Ungrouped(list) => list.iter().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|g| &g.options).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The advertised model select option: id or category `model`.
+fn model_option(
+    options: &[SessionConfigOption],
+) -> Option<(&SessionConfigOption, &SessionConfigSelect)> {
+    let option = options.iter().find(|option| {
         &*option.id.0 == "model"
             || matches!(option.category, Some(SessionConfigOptionCategory::Model))
     })?;
-    let SessionConfigKind::Select(select) = &select.kind else {
-        return None;
+    match &option.kind {
+        SessionConfigKind::Select(select) => Some((option, select)),
+        _ => None,
+    }
+}
+
+fn models_of(options: &[SessionConfigOption]) -> Models {
+    let Some((_, select)) = model_option(options) else {
+        return Models::default();
     };
-    let values: Vec<String> = match &select.options {
-        SessionConfigSelectOptions::Ungrouped(list) => {
-            list.iter().map(|o| o.value.0.to_string()).collect()
-        }
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|g| g.options.iter().map(|o| o.value.0.to_string()))
+    Models {
+        current: select.current_value.0.to_string(),
+        options: select_items(select)
+            .into_iter()
+            .map(|o| ModelItem {
+                value: o.value.0.to_string(),
+                name: o.name.clone(),
+                description: o.description.clone(),
+            })
             .collect(),
-        _ => Vec::new(),
-    };
-    let current = select.current_value.0.to_string();
-    values
+    }
+}
+
+/// `(current, next)` values of the model option, with a next value
+/// different from the current one.
+fn next_model_value(options: &[SessionConfigOption]) -> Option<(String, String)> {
+    let (_, select) = model_option(options)?;
+    let current = &select.current_value;
+    select_items(select)
         .into_iter()
-        .find(|value| *value != current)
-        .map(|next| (current, next))
+        .find(|o| o.value != *current)
+        .map(|next| (current.0.to_string(), next.value.0.to_string()))
 }
 
 /// The read-only value of an advertised mode select option, when one
@@ -1110,20 +1182,14 @@ fn read_only_mode_value(options: &[SessionConfigOption]) -> Option<String> {
     let SessionConfigKind::Select(select) = &select.kind else {
         return None;
     };
-    let values: Vec<String> = match &select.options {
-        SessionConfigSelectOptions::Ungrouped(list) => {
-            list.iter().map(|o| o.value.0.to_string()).collect()
-        }
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|g| g.options.iter().map(|o| o.value.0.to_string()))
-            .collect(),
-        _ => Vec::new(),
-    };
-    values.into_iter().find(|value| {
-        value.to_ascii_lowercase().contains("read") && value != &*select.current_value.0
-    })
+    select_items(select)
+        .into_iter()
+        .find(|o| {
+            o.value.0.to_ascii_lowercase().contains("read") && o.value != select.current_value
+        })
+        .map(|o| o.value.0.to_string())
 }
+
 #[allow(clippy::too_many_arguments)] // one Arc per shared client state
 async fn run_client(
     def: AgentDef,
@@ -1166,7 +1232,7 @@ async fn run_client(
 #[allow(clippy::too_many_arguments)] // one Arc per shared client state
 async fn run_client_inner(
     def: AgentDef,
-    config: AcpConfig,
+    mut config: AcpConfig,
     hub: Option<ConversationHub>,
     conversation: Option<ConversationId>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ClientCommand>,
@@ -1191,10 +1257,13 @@ async fn run_client_inner(
             reason: None,
         });
     };
-    // Lazily wait for the first prompt before resolving or spawning anything.
+    // Lazily wait for the first prompt (or a request to start) before
+    // resolving or spawning anything.
     let first = loop {
         match cmd_rx.recv().await {
-            Some(ClientCommand::Prompt { text, kind }) => break (text, kind),
+            Some(ClientCommand::Prompt { text, kind }) => break Some((text, kind)),
+            Some(ClientCommand::Start) => break None,
+            Some(ClientCommand::SetModel(value)) => config.model = Some(value),
             Some(ClientCommand::Cancel) => continue,
             Some(ClientCommand::Shutdown) => return,
             None => return,
@@ -1202,9 +1271,9 @@ async fn run_client_inner(
     };
     events.send_blocking(AcpEvent::StartingPhase {
         seq: 0,
-        text: format!(
-            "Finding {}…",
-            def.command.first().map(String::as_str).unwrap_or("")
+        text: trf(
+            "Finding {name}…",
+            &[("name", def.command.first().map_or("", String::as_str))],
         ),
     });
     let resolved = match resolve_command(&def) {
@@ -1299,7 +1368,7 @@ async fn run_client_inner(
     };
     events.send_blocking(AcpEvent::StartingPhase {
         seq: 0,
-        text: format!("Starting {}…", def.display_name),
+        text: trf("Starting {agent}…", &[("agent", def.display_name)]),
     });
     let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
     let perm_def = def.clone();
@@ -1312,7 +1381,8 @@ async fn run_client_inner(
     let supports_model_fallback = def.supports_model_fallback;
     let exited = Arc::new(AtomicBool::new(false));
     let exited_outer = exited.clone();
-    let mut first_prompt = Some(first);
+    let mut first_prompt = first;
+    let mut wanted_model = config.model.take();
     let mut pending: VecDeque<(String, TurnKind)> = VecDeque::new();
     let cancel_escalation = config.cancel_escalation;
     // Same servers and options as a new session: a resumed one must be
@@ -1385,6 +1455,10 @@ async fn run_client_inner(
                                     pending.push_back((text, kind))
                                 }
                                 Some(ClientCommand::Cancel) => pending_cancel = true,
+                                Some(ClientCommand::SetModel(value)) => {
+                                    wanted_model = Some(value)
+                                }
+                                Some(ClientCommand::Start) => {}
                                 Some(ClientCommand::Shutdown) | None => return Ok(()),
                             }
                         }
@@ -1413,7 +1487,10 @@ async fn run_client_inner(
                 &tx_main,
                 AcpEvent::StartingPhase {
                     seq: 0,
-                    text: format!("Waiting for {display_name_main} to be ready…"),
+                    text: trf(
+                        "Waiting for {agent} to be ready…",
+                        &[("agent", display_name_main)],
+                    ),
                 },
             )
             .await;
@@ -1448,22 +1525,25 @@ async fn run_client_inner(
                             &tx_main,
                             AcpEvent::SystemLine {
                                 seq: 0,
-                                text: format!(
-                                    "{display_name_main} could not reopen this conversation. It does not remember the messages above."
+                                text: trf(
+                                    "{agent} could not reopen this conversation. It does not remember the messages above.",
+                                    &[("agent", display_name_main)],
                                 ),
                             },
                         )
                         .await;
                     }
+                    let config_options = config_options.unwrap_or_default();
                     send_reliable_async(
                         &tx_main,
                         AcpEvent::SessionReady {
                             seq: 0,
                             session_id: session_id.0.to_string(),
+                            models: models_of(&config_options),
                         },
                     )
                     .await;
-                    (session_id, config_options.unwrap_or_default())
+                    (session_id, config_options)
                 }
                 Err(e) => {
                     if is_connection_terminated(&e) || is_incoming_transport_closed(&e) {
@@ -1494,32 +1574,62 @@ async fn run_client_inner(
                     return Ok(());
                 }
             };
-            // Codex mode via advertised configOptions, when present:
-            // keep the user's model as advertised, but move an
-            // advertised mode selector to its read-only value. No
-            // `session/set_mode` call anywhere.
-            if supports_model_fallback
-                && let Some(mode_value) = read_only_mode_value(&session_config_options)
-            {
-                let mode_option = session_config_options
-                    .iter()
-                    .find(|option| {
-                        &*option.id.0 == "mode"
-                            || matches!(
-                                option.category,
-                                Some(SessionConfigOptionCategory::Mode)
-                            )
-                    });
-                if let Some(option) = mode_option {
+            loop {
+                // The user's model, when this agent offers it.
+                if let Some(value) = wanted_model.take()
+                    && let Some((option, select)) = model_option(&session_config_options)
+                    && *select.current_value.0 != *value
+                    && let Some(item) =
+                        select_items(select).into_iter().find(|o| *o.value.0 == *value)
+                {
+                    let name = item.name.clone();
                     let request = SetSessionConfigOptionRequest::new(
                         session_id.clone(),
                         option.id.clone(),
-                        agent_client_protocol::v1::schema::SessionConfigOptionValue::value_id(
-                            mode_value,
-                        ),
+                        SessionConfigOptionValue::value_id(value),
                     );
-                    let applied = await_start!(cx.send_request(request).block_task());
-                    match applied {
+                    match await_start!(cx.send_request(request).block_task()) {
+                        Ok(applied) => session_config_options = applied.config_options,
+                        Err(_) => {
+                            send_reliable_async(
+                                &tx_main,
+                                AcpEvent::SystemLine {
+                                    seq: 0,
+                                    text: trf(
+                                        "{agent} couldn't switch to {model}.",
+                                        &[("agent", display_name_main), ("model", &name)],
+                                    ),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    send_reliable_async(
+                        &tx_main,
+                        AcpEvent::ModelsChanged {
+                            seq: 0,
+                            models: models_of(&session_config_options),
+                        },
+                    )
+                    .await;
+                }
+                // Codex mode via advertised configOptions, when present:
+                // move an advertised mode selector to its read-only
+                // value, again if a model change moved it. No
+                // `session/set_mode` call anywhere.
+                if supports_model_fallback
+                    && let Some(mode_value) = read_only_mode_value(&session_config_options)
+                    && let Some(option) = session_config_options.iter().find(|option| {
+                        &*option.id.0 == "mode"
+                            || matches!(option.category, Some(SessionConfigOptionCategory::Mode))
+                    })
+                {
+                    let request = SetSessionConfigOptionRequest::new(
+                        session_id.clone(),
+                        option.id.clone(),
+                        SessionConfigOptionValue::value_id(mode_value),
+                    );
+                    match await_start!(cx.send_request(request).block_task()) {
                         Ok(applied) => session_config_options = applied.config_options,
                         // Without read-only the agent could write files.
                         Err(e) => {
@@ -1536,8 +1646,10 @@ async fn run_client_inner(
                         }
                     }
                 }
-            }
-            loop {
+                // Picked while the requests above were on their way.
+                if wanted_model.is_some() {
+                    continue;
+                }
                 let (text, kind) = if let Some(t) = first_prompt.take() {
                     t
                 } else if let Some(t) = pending.pop_front() {
@@ -1549,6 +1661,11 @@ async fn run_client_inner(
                         // lands here (pressed twice, or just as the turn
                         // ended) must not cancel the next turn.
                         Some(ClientCommand::Cancel) => continue,
+                        Some(ClientCommand::SetModel(value)) => {
+                            wanted_model = Some(value);
+                            continue;
+                        }
+                        Some(ClientCommand::Start) => continue,
                         Some(ClientCommand::Shutdown) => return Ok(()),
                         None => return Ok(()),
                     }
@@ -1646,6 +1763,8 @@ async fn run_client_inner(
                             Some(ClientCommand::Prompt { text, kind }) => {
                                 pending.push_back((text, kind))
                             }
+                            Some(ClientCommand::SetModel(value)) => wanted_model = Some(value),
+                            Some(ClientCommand::Start) => {}
                             Some(ClientCommand::Cancel) => {
                                 if !cancel_req {
                                     cancel_req = true;
@@ -1699,21 +1818,13 @@ async fn run_client_inner(
                     let Some((current_model, next_model)) = fallback else {
                         break res;
                     };
-                    let Some(model_option) = session_config_options.iter().find(|option| {
-                        &*option.id.0 == "model"
-                            || matches!(
-                                option.category,
-                                Some(SessionConfigOptionCategory::Model)
-                            )
-                    }) else {
+                    let Some((option, _)) = model_option(&session_config_options) else {
                         break res;
                     };
                     let set_request = SetSessionConfigOptionRequest::new(
                         session_id.clone(),
-                        model_option.id.clone(),
-                        agent_client_protocol::v1::schema::SessionConfigOptionValue::value_id(
-                            next_model.clone(),
-                        ),
+                        option.id.clone(),
+                        SessionConfigOptionValue::value_id(next_model.clone()),
                     );
                     let set_fut = cx.send_request(set_request).block_task();
                     tokio::pin!(set_fut);
@@ -1728,6 +1839,10 @@ async fn run_client_inner(
                                     pending.push_back((text, kind))
                                 }
                                 Some(ClientCommand::Cancel) => pending_cancel = true,
+                                Some(ClientCommand::SetModel(value)) => {
+                                    wanted_model = Some(value)
+                                }
+                                Some(ClientCommand::Start) => {}
                                 Some(ClientCommand::Shutdown) | None => {
                                     if let (Some((hub, conversation)), Some(n)) =
                                         (&turn_hub, turn)
@@ -1757,9 +1872,22 @@ async fn run_client_inner(
                                 &tx_main,
                                 AcpEvent::SystemLine {
                                     seq: 0,
-                                    text: format!(
-                                        "{display_name_main} can't use {current_model} with your account. Using {next_model}."
+                                    text: trf(
+                                        "{agent} can't use {current} with your account. Using {next}.",
+                                        &[
+                                            ("agent", display_name_main),
+                                            ("current", &current_model),
+                                            ("next", &next_model),
+                                        ],
                                     ),
+                                },
+                            )
+                            .await;
+                            send_reliable_async(
+                                &tx_main,
+                                AcpEvent::ModelsChanged {
+                                    seq: 0,
+                                    models: models_of(&session_config_options),
                                 },
                             )
                             .await;

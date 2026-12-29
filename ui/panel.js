@@ -17,7 +17,7 @@ let running = false;
 let stopping = false;
 let gateWaiting = false;
 let pendingId = null;
-let chipLabel = "No page attached";
+let chipLabel = tr("No page attached");
 const cardEl = $("permission-card");
 const chipEl = $("context-chip");
 let thinkingEl = null;
@@ -111,13 +111,13 @@ function makeCopyButton(label, getText) {
   btn.type = "button";
   btn.className = "copy-btn";
   btn.setAttribute("aria-label", label);
-  btn.textContent = "Copy";
+  btn.textContent = tr("Copy");
   btn.addEventListener("click", () => {
     const text = getText();
     const done = () => {
-      btn.textContent = "Copied";
+      btn.textContent = tr("Copied");
       setTimeout(() => {
-        btn.textContent = "Copy";
+        btn.textContent = tr("Copy");
       }, 1500);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -170,7 +170,7 @@ function buildNode(node, parent) {
     wrap.className = "code-block";
     const pre = document.createElement("pre");
     pre.textContent = node.text != null ? node.text : plainOf(node);
-    const copy = makeCopyButton("Copy code", () => pre.textContent);
+    const copy = makeCopyButton(tr("Copy code"), () => pre.textContent);
     wrap.appendChild(pre);
     wrap.appendChild(copy);
     parent.appendChild(wrap);
@@ -302,7 +302,7 @@ function renderAssistant(event) {
     const content = document.createElement("div");
     content.className = "agent-content";
     turn.appendChild(content);
-    const copyBtn = makeCopyButton("Copy message", () => plainText(block.nodes));
+    const copyBtn = makeCopyButton(tr("Copy message"), () => plainText(block.nodes));
     turn.appendChild(copyBtn);
     insertBySeq(turn, event.seq);
     block = { turn, content, copyBtn, complete: false, json: "", nodes: [] };
@@ -340,13 +340,14 @@ function appendUserBubble(text, frozenChip) {
   bubble.className = "bubble user";
   bubble.textContent = text;
   turn.appendChild(bubble);
-  if (frozenChip && frozenChip !== "No page attached") {
+  // A saved conversation keeps the chip in the language of its day.
+  if (frozenChip && ![tr("No page attached"), "No page attached"].includes(frozenChip)) {
     const chip = document.createElement("span");
     chip.className = "frozen-chip";
     chip.textContent = frozenChip;
     turn.appendChild(chip);
   }
-  turn.appendChild(makeCopyButton("Copy message", () => bubble.textContent));
+  turn.appendChild(makeCopyButton(tr("Copy message"), () => bubble.textContent));
   messagesEl.appendChild(turn);
   return turn;
 }
@@ -389,16 +390,16 @@ function agentName() {
 }
 
 function restorePlaceholder() {
-  inputEl.placeholder = `Message ${agentName()}…`;
+  inputEl.placeholder = tr("Message {agent}…", { agent: agentName() });
 }
 
 // Empty state + composer placeholder name the picked agent (E3).
 function updateAgentChrome(name) {
   const heading = $("empty-heading");
   const body = $("empty-body");
-  if (heading) heading.textContent = `Chat with ${name}`;
+  if (heading) heading.textContent = tr("Chat with {agent}", { agent: name });
   if (body) {
-    body.textContent = `Ask ${name} to look at or change the page you're viewing. Type @ to mention another open tab. It only starts when you send your first message.`;
+    body.textContent = tr("Ask {agent} to look at or change the page you're viewing. Type @ to mention another open tab. It only starts when you send your first message or open the model list.", { agent: name });
   }
   if (!starting) restorePlaceholder();
 }
@@ -441,10 +442,10 @@ function showSwitchWarning(event) {
   const text = $("switch-bar-text");
   if (text) {
     text.textContent =
-      `Start a new conversation with ${event.to_name || "the picked agent"}? The current conversation will end.`;
+      tr("Start a new conversation with {agent}? The current conversation will end.", { agent: event.to_name });
   }
   const keep = $("switch-keep");
-  if (keep) keep.textContent = `Keep ${event.from_name || ""}`;
+  if (keep) keep.textContent = tr("Keep {agent}", { agent: event.from_name });
   bar.hidden = false;
   switchPendingTo = event.to_id || null;
   const start = $("switch-start");
@@ -468,16 +469,99 @@ window.__lume_switch_bar_present = () => {
 function applyHeaderDisabled() {
   const busy = running || starting;
   if (pickerEl) pickerEl.disabled = busy;
-  const reason = busy ? "Stop the current reply before switching agent" : "";
+  const reason = busy ? tr("Stop the current reply before switching agent") : "";
+  modelBtn.disabled = busy;
+  if (busy) closeModels();
   if (pickerWrapEl) pickerWrapEl.title = reason;
   if (pickerReasonEl) pickerReasonEl.textContent = reason;
   if (newConvBtn) {
     newConvBtn.setAttribute("aria-disabled", busy ? "true" : "false");
     newConvBtn.title = busy
-      ? "New conversation — wait for the current reply to finish"
-      : "New conversation";
+      ? tr("New conversation — wait for the current reply to finish")
+      : tr("New conversation");
   }
 }
+
+// ---- model picker (the agent lists its models; the host asks it) ----
+const modelBtn = $("model-btn");
+const modelMenu = $("model-menu");
+const modelSearch = $("model-search");
+const modelStatus = $("model-status");
+const modelList = $("model-list");
+let models = { current: "", name: "", options: null }; // options: null = not asked yet
+let modelIndex = 0;
+
+function renderModelButton() {
+  const name = tr(models.name);
+  $("model-name").textContent = name || tr("Model");
+  modelBtn.title = name ? tr("Model: {name}", { name }) : tr("Model");
+  modelBtn.setAttribute("aria-label", modelBtn.title);
+}
+
+function renderModelList() {
+  modelList.textContent = "";
+  modelSearch.removeAttribute("aria-activedescendant");
+  const all = models.options || [];
+  const query = foldText(modelSearch.value.trim());
+  const found = all.filter((m) => foldText(`${m.name} ${tr(m.name)} ${m.value}`).includes(query));
+  found.forEach((model, i) => {
+    const option = optionRow(`model-${i}`, tr(model.name), tr(model.description || ""));
+    option.classList.toggle("current", model.value === models.current);
+    option.addEventListener("click", () => pickModel(model));
+    option.model = model;
+    modelList.appendChild(option);
+  });
+  modelStatus.textContent = !models.options
+    ? tr("Loading models…")
+    : !all.length
+      ? tr("This agent does not offer a choice of model")
+      : found.length ? "" : tr("No model found");
+  modelIndex = highlight(modelList, modelSearch, query ? 0 : Math.max(0, found.findIndex((m) => m.value === models.current)));
+}
+
+function openModels() {
+  modelMenu.hidden = false;
+  modelBtn.setAttribute("aria-expanded", "true");
+  modelSearch.value = "";
+  renderModelList();
+  modelSearch.focus();
+  if (!models.options) send({ type: "list_models" });
+}
+
+function closeModels() {
+  if (modelMenu.hidden) return;
+  // A hidden field cannot keep the keyboard.
+  const move = modelMenu.contains(document.activeElement);
+  modelMenu.hidden = true;
+  modelBtn.setAttribute("aria-expanded", "false");
+  if (move) inputEl.focus();
+}
+
+function pickModel(model) {
+  closeModels();
+  if (model.value !== models.current) send({ type: "pick_model", value: model.value });
+}
+
+// Keep the cursor where it is while clicking: leaving the field closes
+// the list.
+modelBtn.addEventListener("mousedown", (e) => e.preventDefault());
+modelMenu.addEventListener("mousedown", (e) => {
+  if (e.target !== modelSearch) e.preventDefault();
+});
+modelBtn.addEventListener("click", () => (modelMenu.hidden ? openModels() : closeModels()));
+modelSearch.addEventListener("input", renderModelList);
+modelSearch.addEventListener("blur", closeModels);
+modelSearch.addEventListener("keydown", (e) => {
+  if (imeActiveNow(e)) return;
+  if (e.key === "ArrowDown") modelIndex = highlight(modelList, modelSearch, modelIndex + 1);
+  else if (e.key === "ArrowUp") modelIndex = highlight(modelList, modelSearch, modelIndex - 1);
+  else if (e.key === "Enter") {
+    if (modelList.children.length) pickModel(modelList.children[modelIndex].model);
+  } else if (e.key === "Escape") closeModels();
+  else return;
+  e.preventDefault();
+  e.stopPropagation(); // Esc closes the list, not the panel
+});
 
 function clearStarting() {
   if (startingEl) {
@@ -493,7 +577,7 @@ function clearStarting() {
 
 function showThinking() {
   clearThinking();
-  thinkingEl = appendStatus("Thinking…", false);
+  thinkingEl = appendStatus(tr("Thinking…"), false);
 }
 
 function removeErrorCard() {
@@ -509,6 +593,7 @@ function renderErrorCard(event) {
   hideEmpty();
   clearThinking();
   clearStarting();
+  closeModels();
   failRunningTools();
   setRunning(false);
   // One card at a time: a new failure replaces the old card node.
@@ -544,7 +629,7 @@ function renderErrorCard(event) {
   buttons.className = "error-card-buttons";
   const primary = document.createElement("button");
   primary.type = "button";
-  primary.textContent = event.primary_label || "Try again";
+  primary.textContent = event.primary_label || tr("Try again");
   primary.addEventListener("click", () => {
     const wasCrash = event.kind === "crash";
     removeErrorCard();
@@ -560,7 +645,7 @@ function renderErrorCard(event) {
   const dismiss = document.createElement("button");
   dismiss.type = "button";
   dismiss.className = "plain";
-  dismiss.textContent = "Dismiss error";
+  dismiss.textContent = tr("Dismiss error");
   dismiss.addEventListener("click", () => {
     removeErrorCard();
     send({ type: "dismiss_error" });
@@ -576,7 +661,7 @@ function renderErrorCard(event) {
 function showStarting(text) {
   clearThinking();
   starting = true;
-  inputEl.placeholder = `Starting ${agentName()}…`;
+  inputEl.placeholder = tr("Starting {agent}…", { agent: agentName() });
   applyHeaderDisabled();
   if (!startingEl) {
     startingEl = appendStatus(text, false);
@@ -603,7 +688,7 @@ function setLineState(entry, state, phrase) {
   if (state === "failed") {
     const span = document.createElement("span");
     span.className = "failed-word";
-    span.textContent = " — failed";
+    span.textContent = tr(" — failed");
     entry.line.appendChild(span);
   }
 }
@@ -662,13 +747,13 @@ function refreshGroup(group) {
   head.textContent = "";
   const icon = toolIcon(anyRunning ? "running" : failed ? "failed" : "done");
   const label = document.createElement("span");
-  label.textContent = `Used ${lines.length} page actions`;
+  label.textContent = tr("Used {n} page actions", { n: lines.length });
   head.appendChild(icon);
   head.appendChild(label);
   if (failed > 0 && !anyRunning) {
     const span = document.createElement("span");
     span.className = "failed-word";
-    span.textContent = ` · ${failed} failed`;
+    span.textContent = tr(" · {n} failed", { n: failed });
     head.appendChild(span);
   }
   const chev = document.createElement("span");
@@ -766,7 +851,7 @@ function updateHome() {
   document.body.classList.toggle("home", homeTab != null);
   document.body.classList.toggle("start", onStart());
   autogrowComposer();
-  const reason = running ? "Stop the current reply first" : "";
+  const reason = running ? tr("Stop the current reply first") : "";
   for (const btn of [homeNewBtn, ...chatListEl.querySelectorAll("button")]) {
     btn.setAttribute("aria-disabled", String(running));
     btn.title = reason || btn.dataset.hint || "";
@@ -792,7 +877,7 @@ function renderChats(event) {
     open.type = "button";
     open.className = "chat-open";
     open.textContent = chat.title;
-    open.dataset.hint = `${chat.title}\n${chat.agent} · ${new Date(chat.updated_at).toLocaleString()}`;
+    open.dataset.hint = `${chat.title}\n${chat.agent} · ${new Date(chat.updated_at).toLocaleString(document.documentElement.lang)}`;
     open.addEventListener("click", () => {
       if (running) return;
       if (current) {
@@ -808,8 +893,8 @@ function renderChats(event) {
     // Deleting cannot be undone: the first press only asks.
     const ask = (sure) => {
       del.classList.toggle("sure", sure);
-      del.textContent = sure ? "Delete?" : "×";
-      del.setAttribute("aria-label", `${sure ? "Confirm: delete" : "Delete"} ${chat.title}`);
+      del.textContent = sure ? tr("Delete?") : "×";
+      del.setAttribute("aria-label", tr(sure ? "Confirm: delete {title}" : "Delete {title}", { title: chat.title }));
     };
     ask(false);
     del.addEventListener("click", () => {
@@ -873,11 +958,8 @@ function setRunning(next) {
   stopIcon.toggleAttribute("hidden", !running);
   sendBtn.classList.toggle("running", running);
   sendBtn.classList.toggle("stopping", stopping);
-  sendBtn.title = stopping ? "Stopping…" : running ? "Stop reply" : errorCardPresent ? "Try again (Enter)" : "Send (Enter)";
-  sendBtn.setAttribute(
-    "aria-label",
-    stopping ? "Stopping…" : running ? "Stop reply" : "Send"
-  );
+  sendBtn.title = tr(stopping ? "Stopping…" : running ? "Stop reply" : errorCardPresent ? "Try again (Enter)" : "Send (Enter)");
+  sendBtn.setAttribute("aria-label", tr(stopping ? "Stopping…" : running ? "Stop reply" : "Send"));
   applyHeaderDisabled();
   updateHome();
 }
@@ -890,12 +972,12 @@ function applyGateWaiting() {
       "aria-disabled",
       gateWaiting || !inputEl.value.trim() ? "true" : "false"
     );
-    sendBtn.title = gateWaiting
+    sendBtn.title = tr(gateWaiting
       ? "Answer the question above first"
       : errorCardPresent
         ? "Try again (Enter)"
-        : "Send (Enter)";
-    sendBtn.setAttribute("aria-label", gateWaiting ? "Answer the question above first" : "Send");
+        : "Send (Enter)");
+    sendBtn.setAttribute("aria-label", tr(gateWaiting ? "Answer the question above first" : "Send"));
   }
 }
 
@@ -914,11 +996,17 @@ let announcedCardId = null;
 
 function showCard(event) {
   pendingId = event.pending_id;
-  const heading = `Let ${event.agent} change this tab?`;
+  const heading = tr("Let {agent} change this tab?", { agent: event.agent });
   const host = cleanCardText(event.host, 40);
-  const body =
-    `${event.agent} wants to ${event.verb} in “${cleanCardText(event.tab_title, 40)}”${host ? ` (${host})` : ""}. ` +
-    `Allow changes to this tab for this conversation?`;
+  const body = tr(
+    "{agent} wants to {verb} in “{title}”{host}. Allow changes to this tab for this conversation?",
+    {
+      agent: event.agent,
+      verb: event.verb,
+      title: cleanCardText(event.tab_title, 40),
+      host: host && ` (${host})`,
+    }
+  );
   $("permission-heading").textContent = heading;
   $("permission-body").textContent = body;
   cardEl.hidden = false;
@@ -999,6 +1087,34 @@ let mentionStart = -1; // where that "@" is; -1 when there is none
 let mentionDismissed = -1; // an "@" the user closed with Esc
 let mentionIndex = 0;
 
+// ---- option lists under a text field ("@" tabs, models) ----
+
+function optionRow(id, title, detail) {
+  const option = document.createElement("div");
+  option.className = "mention-option";
+  option.id = id;
+  option.setAttribute("role", "option");
+  for (const [cls, text] of [["mention-title", title], ["mention-host", detail]]) {
+    if (!text) continue;
+    const line = document.createElement("div");
+    line.className = cls;
+    line.textContent = text;
+    option.appendChild(line);
+  }
+  return option;
+}
+
+// Mark option `index` (wrapping around) and return where it landed.
+function highlight(list, field, index) {
+  const options = [...list.children];
+  if (!options.length) return 0;
+  const at = (index + options.length) % options.length;
+  options.forEach((o, i) => o.setAttribute("aria-selected", String(i === at)));
+  options[at].scrollIntoView({ block: "nearest" });
+  field.setAttribute("aria-activedescendant", options[at].id);
+  return at;
+}
+
 const foldText = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 
 // The "@…" being typed at the cursor, or null.
@@ -1039,16 +1155,7 @@ function renderMentions(token) {
   hideMentions();
   const found = (mentionTabs || []).filter((t) => foldText(`${t.label} ${t.host}`).includes(token.query));
   for (const tab of found) {
-    const option = document.createElement("div");
-    option.className = "mention-option";
-    option.id = `mention-${tab.id}`;
-    option.setAttribute("role", "option");
-    for (const [cls, text] of [["mention-title", tab.label], ["mention-host", tab.host]]) {
-      const line = document.createElement("div");
-      line.className = cls;
-      line.textContent = text;
-      option.appendChild(line);
-    }
+    const option = optionRow(`mention-${tab.id}`, tab.label, tab.host);
     // Keep the cursor in the composer while clicking.
     option.addEventListener("mousedown", (e) => e.preventDefault());
     option.addEventListener("click", () => pickMention(tab));
@@ -1060,11 +1167,7 @@ function renderMentions(token) {
 }
 
 function selectMention(step) {
-  const options = [...mentionEl.children];
-  mentionIndex = (mentionIndex + step + options.length) % options.length;
-  options.forEach((o, i) => o.setAttribute("aria-selected", String(i === mentionIndex)));
-  options[mentionIndex].scrollIntoView({ block: "nearest" });
-  inputEl.setAttribute("aria-activedescendant", options[mentionIndex].id);
+  mentionIndex = highlight(mentionEl, inputEl, mentionIndex + step);
 }
 
 function pickMention(tab) {
@@ -1135,8 +1238,6 @@ function stopReply() {
   stopping = true;
   clearThinking();
   setRunning(true);
-  sendBtn.title = "Stopping…";
-  sendBtn.setAttribute("aria-label", "Stopping…");
   send({ type: "stop" });
 }
 
@@ -1159,10 +1260,10 @@ window.__lume_receive = (event) => {
       clearStarting();
       failRunningTools();
       setRunning(false);
-      appendStatus("You stopped this reply.", false);
+      appendStatus(tr("You stopped this reply."), false);
       break;
     case "new_conversation_started":
-      appendStatus("New conversation started.", false);
+      appendStatus(tr("New conversation started."), false);
       break;
     case "starting_phase":
       if (event.text) {
@@ -1208,7 +1309,7 @@ window.__lume_receive = (event) => {
       appendUserBubble(event.text, event.chip);
       break;
     case "chip_state":
-      chipLabel = event.label || "No page attached";
+      chipLabel = event.label || tr("No page attached");
       if (chipEl) chipEl.textContent = chipLabel;
       break;
     case "mention_tabs": {
@@ -1236,7 +1337,7 @@ window.__lume_receive = (event) => {
         btn.type = "button";
         btn.className = "allow-this-tab-btn";
         btn.dataset.allowLine = String(event.allow_line_id);
-        btn.textContent = "Allow this tab";
+        btn.textContent = tr("Allow this tab");
         btn.addEventListener("click", () => {
           send({ type: "allow_tab_by_line", line_id: event.allow_line_id });
         });
@@ -1247,11 +1348,16 @@ window.__lume_receive = (event) => {
     case "agent_list":
       renderAgentList(event);
       break;
+    case "models":
+      models = event;
+      renderModelButton();
+      if (!modelMenu.hidden) renderModelList();
+      break;
     case "switch_warning":
       showSwitchWarning(event);
       break;
     case "summary_requested":
-      appendUserBubble("Summarize this page", event.chip_label || chipLabel);
+      appendUserBubble(tr("Summarize this page"), event.chip_label || chipLabel);
       setStuck(true);
       setRunning(true);
       showThinking();

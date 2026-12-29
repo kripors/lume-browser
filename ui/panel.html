@@ -7,8 +7,23 @@
 <link rel="stylesheet" href="lume://chrome/panel.css">
 </head>
 <body>
+  <svg class="visually-hidden" aria-hidden="true">
+    <defs>
+      <linearGradient id="leaf-up" gradientUnits="userSpaceOnUse" x1="250" y1="740" x2="470" y2="260">
+        <stop offset="0" stop-color="#B43CF0"/><stop offset=".4" stop-color="#2B5BFF"/><stop offset="1" stop-color="#3FD9F5"/>
+      </linearGradient>
+      <linearGradient id="leaf-side" gradientUnits="userSpaceOnUse" x1="300" y1="775" x2="790" y2="580">
+        <stop offset="0" stop-color="#B43CF0"/><stop offset=".4" stop-color="#2B5BFF"/><stop offset="1" stop-color="#3FD9F5"/>
+      </linearGradient>
+    </defs>
+    <symbol id="lume-logo" viewBox="222 212 620 572">
+      <path fill="url(#leaf-up)" d="M491 220C330 300 228 410 227 560c0 80 13 140 47 178L445 567c30-30 42-65 42-117 0-80-2-150 4-230z"/>
+      <path fill="url(#leaf-side)" d="M835 565c-85-2-145-7-225-8-65 0-110 20-160 60L291 755c29 20 59 24 99 24h170c80 0 130-34 180-89 35-40 60-80 95-125z"/>
+    </symbol>
+  </svg>
   <div id="resize-handle" aria-hidden="true"></div>
   <nav id="home-side" aria-label="Conversations">
+    <div id="home-brand"><svg width="18" height="17" aria-hidden="true"><use href="#lume-logo"/></svg><span>Lume</span></div>
     <button id="home-new" type="button">New conversation</button>
     <div id="home-side-title">Conversations</div>
     <div id="chat-list" role="list"></div>
@@ -22,6 +37,15 @@
       </select>
     </span>
     <span id="agent-picker-reason" class="visually-hidden"></span>
+    <button id="model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-describedby="agent-picker-reason">
+      <span id="model-name">Model</span>
+      <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true"><path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <div id="model-menu" hidden>
+      <input id="model-search" type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="model-list" placeholder="Search models" aria-label="Search models" autocomplete="off" spellcheck="false">
+      <div id="model-status" role="status"></div>
+      <div id="model-list" role="listbox" aria-label="Models"></div>
+    </div>
     <span class="head-spacer"></span>
     <button class="icon-btn" id="new-conversation-btn" aria-label="New conversation" title="New conversation">
       <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
@@ -36,6 +60,7 @@
     <button id="switch-keep" type="button">Keep Claude Code</button>
   </div>
   <div id="home-hero">
+    <svg width="52" height="48" aria-hidden="true"><use href="#lume-logo"/></svg>
     <h1>What can I help with?</h1>
     <p>To visit a site instead, type its address above.</p>
   </div>
@@ -67,6 +92,7 @@
   </div>
   <div id="live-polite" class="visually-hidden" role="status"></div>
   <div id="card-live" class="visually-hidden" aria-live="assertive"></div>
+  <script src="lume://chrome/i18n.js"></script>
   <script src="lume://chrome/panel.js"></script>
 </body>
 </html>

@@ -40,6 +40,7 @@ use super::sleep::{
 };
 use super::tabs::{TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
+use crate::i18n::{tr, trf};
 
 pub const CHROME_HEIGHT: u32 = 80;
 
@@ -198,6 +199,13 @@ fn escape_html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// A built-in page with these texts in the interface language.
+fn translate_page(html: &str, texts: &[&str]) -> String {
+    texts
+        .iter()
+        .fold(html.to_string(), |html, text| html.replace(text, tr(text)))
 }
 
 const NEW_TAB_HTML: &str = r##"<!doctype html>
@@ -566,6 +574,10 @@ struct State {
     /// keeps naming that agent, never a newly picked one.
     acp_client_agent: Option<(&'static str, &'static str)>,
     agent_picker: AgentPickerState,
+    /// What each agent offers and uses, by agent id, once it was asked.
+    models: HashMap<String, crate::acp::client::Models>,
+    /// The model the user picked for each agent (saved).
+    picked_models: HashMap<String, crate::acp::client::ModelItem>,
     acp_runs: AcpRunTracker,
     /// Last prompt that failed to launch (retry-and-send source).
     last_failed_prompt: Option<(String, super::bridge::TurnKind)>,
@@ -667,7 +679,8 @@ impl AcpRunTracker {
 
 /// Picker/switch bookkeeping (host-owned; the panel select is only a
 /// mirror). Silent switch only with a really empty conversation: no
-/// messages (a failed first message counts) and no live session.
+/// messages (a failed first message counts). An agent started only to
+/// list its models does not count as a conversation.
 #[derive(Clone, PartialEq, Eq)]
 struct AgentPickerState {
     active_id: String,
@@ -693,13 +706,7 @@ impl AgentPickerState {
         }
     }
 
-    fn pick(
-        &mut self,
-        target: &str,
-        known: bool,
-        live_session: bool,
-        running: bool,
-    ) -> PickOutcome {
+    fn pick(&mut self, target: &str, known: bool, running: bool) -> PickOutcome {
         if !known {
             return PickOutcome::Unknown;
         }
@@ -710,7 +717,7 @@ impl AgentPickerState {
             self.pending_id = None;
             return PickOutcome::RejectRunning;
         }
-        if !self.has_messages && !live_session {
+        if !self.has_messages {
             self.active_id = target.to_string();
             self.pending_id = None;
             return PickOutcome::Silent(target.to_string());
@@ -770,18 +777,18 @@ fn summarize_reason_for(
     running: bool,
 ) -> Option<String> {
     if private {
-        return Some("Summarize is not available in a private window".into());
+        return Some(tr("Summarize is not available in a private window").into());
     }
     if running {
-        return Some("Wait for the current reply to finish".into());
+        return Some(tr("Wait for the current reply to finish").into());
     }
     match tab_url {
-        None => Some("Nothing to summarize on a new tab".into()),
+        None => Some(tr("Nothing to summarize on a new tab").into()),
         Some(url) if url.is_empty() || url == "about:blank" => {
-            Some("Nothing to summarize on a new tab".into())
+            Some(tr("Nothing to summarize on a new tab").into())
         }
-        Some(_) if loading => Some("Wait for the page to finish loading".into()),
-        Some(_) if failed => Some("Nothing to summarize on an error page".into()),
+        Some(_) if loading => Some(tr("Wait for the page to finish loading").into()),
+        Some(_) if failed => Some(tr("Nothing to summarize on an error page").into()),
         Some(_) => None,
     }
 }
@@ -820,33 +827,35 @@ fn chip_label_for(private: bool, tab: Option<(&str, &str, Option<&str>)>) -> Opt
     if private {
         return None;
     }
-    Some(match tab {
-        None => "No page attached".into(),
-        Some((_, url, _)) if url.is_empty() || url == "about:blank" => "No page attached".into(),
+    let page = match tab {
+        None => return Some(tr("No page attached").into()),
+        Some((_, url, _)) if url.is_empty() || url == "about:blank" => {
+            return Some(tr("No page attached").into());
+        }
         Some((_, _, Some(failed_url))) if !failed_url.is_empty() => {
-            format!("For: {}", super::bridge::card_host(failed_url))
+            super::bridge::card_host(failed_url)
         }
         Some((title, url, _)) => {
             let clean = super::bridge::clean_title(title, 32);
             if clean.is_empty() {
-                format!("For: {}", super::bridge::card_host(url))
+                super::bridge::card_host(url)
             } else {
-                format!("For: {clean}")
+                clean
             }
         }
-    })
+    };
+    Some(format!("{}{page}", tr("For: ")))
 }
 
 /// Plain verb for the D-03 card body (UI-SPEC template).
 fn gate_verb(tool: &str) -> String {
-    match tool {
-        "click" => "click".into(),
-        "type" => "type".into(),
-        "navigate" => "open a page".into(),
-        "back" => "go back".into(),
-        "forward" => "go forward".into(),
-        other => other.to_string(),
-    }
+    tr(match tool {
+        "navigate" => "open a page",
+        "back" => "go back",
+        "forward" => "go forward",
+        other => other,
+    })
+    .to_string()
 }
 
 fn system_language() -> String {
@@ -881,14 +890,15 @@ struct ErrorCardData {
 }
 
 fn crash_card_data(agent: &str) -> ErrorCardData {
+    let named = |text| trf(text, &[("agent", agent)]);
     ErrorCardData {
         kind: "crash",
-        heading: format!("{agent} stopped unexpectedly."),
-        body: format!(
-            "Your page work so far is unchanged. Restart {agent} to keep chatting — the conversation will start over."
+        heading: named("{agent} stopped unexpectedly."),
+        body: named(
+            "Your page work so far is unchanged. Restart {agent} to keep chatting — the conversation will start over.",
         ),
         reason: None,
-        primary_label: format!("Restart {agent}"),
+        primary_label: named("Restart {agent}"),
         link: None,
     }
 }
@@ -911,18 +921,19 @@ fn error_card_data(
     agent_id: &str,
 ) -> Option<ErrorCardData> {
     use crate::acp::client::StartError;
+    let named = |text| trf(text, &[("agent", agent)]);
     let def =
         crate::acp::agent::agent_def_by_id(agent_id).unwrap_or_else(crate::acp::agent::claude_code);
     match StartError::classify(&def, code, reason.as_deref()) {
         Some(StartError::MissingNode) => {
             return Some(ErrorCardData {
                 kind: "retry",
-                heading: format!("Node.js is needed by {agent}."),
-                body: format!(
-                    "Lume couldn't find Node.js, which {agent} runs on. Install Node 22 or later, then try again. Check in Terminal: `node --version`"
+                heading: named("Node.js is needed by {agent}."),
+                body: named(
+                    "Lume couldn't find Node.js, which {agent} runs on. Install Node 22 or later, then try again. Check in Terminal: `node --version`",
                 ),
                 reason: None,
-                primary_label: "Try again".into(),
+                primary_label: tr("Try again").into(),
                 link: Some(("https://nodejs.org", "https://nodejs.org")),
             });
         }
@@ -931,42 +942,44 @@ fn error_card_data(
                 .then_some(("https://opencode.ai/docs/", "https://opencode.ai/docs/"));
             return Some(ErrorCardData {
                 kind: "retry",
-                heading: format!("Lume couldn't find {name}."),
-                body: format!(
-                    "Install {agent}, then try again. Check in Terminal: `{name} --version`"
+                heading: trf("Lume couldn't find {name}.", &[("name", &name)]),
+                body: trf(
+                    "Install {agent}, then try again. Check in Terminal: `{name} --version`",
+                    &[("agent", agent), ("name", &name)],
                 ),
                 reason: None,
-                primary_label: "Try again".into(),
+                primary_label: tr("Try again").into(),
                 link,
             });
         }
         Some(StartError::DownloadFailed) => {
             return Some(ErrorCardData {
                 kind: "retry",
-                heading: format!("Lume couldn't download the {agent} connector."),
-                body: "Check your connection, then try again.".into(),
+                heading: named("Lume couldn't download the {agent} connector."),
+                body: tr("Check your connection, then try again.").into(),
                 reason: None,
-                primary_label: "Try again".into(),
+                primary_label: tr("Try again").into(),
                 link: None,
             });
         }
         Some(StartError::NotSignedIn) => {
             let cmd = sign_in_command(agent_id);
             let body = if cmd.is_empty() {
-                format!(
-                    "Sign in with {agent}'s own command in Terminal, then try again. Lume never asks for your password or key."
+                named(
+                    "Sign in with {agent}'s own command in Terminal, then try again. Lume never asks for your password or key.",
                 )
             } else {
-                format!(
-                    "Sign in with {agent}'s own command in Terminal ({cmd}), then try again. Lume never asks for your password or key."
+                trf(
+                    "Sign in with {agent}'s own command in Terminal ({cmd}), then try again. Lume never asks for your password or key.",
+                    &[("agent", agent), ("cmd", cmd)],
                 )
             };
             return Some(ErrorCardData {
                 kind: "retry",
-                heading: format!("{agent} is not signed in."),
+                heading: named("{agent} is not signed in."),
                 body,
                 reason: None,
-                primary_label: "Try again".into(),
+                primary_label: tr("Try again").into(),
                 link: None,
             });
         }
@@ -981,10 +994,10 @@ fn error_card_data(
     if let Some(reason) = reason.filter(|r| !r.is_empty()) {
         return Some(ErrorCardData {
             kind: "retry",
-            heading: format!("{agent} couldn't do that."),
-            body: "You can try again later, or pick another agent above.".into(),
+            heading: named("{agent} couldn't do that."),
+            body: tr("You can try again later, or pick another agent above.").into(),
             reason: Some(reason),
-            primary_label: "Try again".into(),
+            primary_label: tr("Try again").into(),
             link: None,
         });
     }
@@ -1019,15 +1032,20 @@ impl Shared {
         runtime: Option<tokio::runtime::Handle>,
     ) -> Self {
         let (driver_tx, driver_rx) = std::sync::mpsc::channel();
+        let chats = (kind == WindowKind::Normal)
+            .then(super::chats::default_db_path)
+            .flatten()
+            .map(super::chats::ChatStore::spawn);
+        let picked_models = chats
+            .as_ref()
+            .map(|c| c.models().into_iter().collect())
+            .unwrap_or_default();
         Self(Arc::new(Mutex::new(State {
             chrome: None,
             panel: None,
             panel_open: false,
             home: None,
-            chats: (kind == WindowKind::Normal)
-                .then(super::chats::default_db_path)
-                .flatten()
-                .map(super::chats::ChatStore::spawn),
+            chats,
             chat: None,
             resume_chat: false,
             panel_opener: PanelOpener::None,
@@ -1038,6 +1056,8 @@ impl Shared {
             acp_client: None,
             acp_client_agent: None,
             agent_picker: AgentPickerState::new(),
+            models: HashMap::new(),
+            picked_models,
             acp_runs: AcpRunTracker::default(),
             last_failed_prompt: None,
             runtime,
@@ -1336,7 +1356,10 @@ impl Shared {
     fn record_chat(&self, event: &super::panel_ipc::PanelEvent, begin: bool) {
         let mut state = self.0.lock().unwrap();
         if begin && state.chat.is_none() {
-            state.chat = Some(super::chats::Chat::new(&state.agent_picker.active_id));
+            let mut chat = super::chats::Chat::new(&state.agent_picker.active_id);
+            // Already known when the agent was started to list its models.
+            chat.session_id = state.acp_client.as_ref().and_then(|c| c.session_id.clone());
+            state.chat = Some(chat);
         }
         if let Some(chat) = &mut state.chat {
             chat.record(event);
@@ -2057,7 +2080,13 @@ impl Shared {
             }
         };
         let builder = if blank {
-            builder.with_html(NEW_TAB_HTML)
+            builder.with_html(translate_page(
+                NEW_TAB_HTML,
+                &[
+                    "New Tab",
+                    "Search or enter an address to get started. Press ⌘L to jump to the address bar.",
+                ],
+            ))
         } else {
             builder
         };
@@ -2514,7 +2543,7 @@ impl Shared {
                 return;
             };
             tab.loading = false;
-            tab.title = "Can't reach this page".into();
+            tab.title = tr("Can't reach this page").into();
             tab.secure = false;
             tab.favicon = None;
             tab.can_go_back = false;
@@ -2532,7 +2561,16 @@ impl Shared {
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_else(|| failed.clone());
-        let html = ERROR_HTML.replace("__LUME_HOST__", &escape_html(&host));
+        let html = translate_page(
+            ERROR_HTML,
+            &[
+                "Can't reach this page",
+                "Lume couldn't load",
+                "Check your connection and try again.",
+                "Try again",
+            ],
+        )
+        .replace("__LUME_HOST__", &escape_html(&host));
         self.with_page(id, |view| {
             let _ = view.load_html(&html);
         });
@@ -2988,8 +3026,9 @@ impl Shared {
                 link_label: card.link.map(|(_url, label)| label.to_string()),
             }),
             None => self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
-                text: format!(
-                    "{agent_name} refused this request. Try again later, or pick another agent above."
+                text: trf(
+                    "{agent} refused this request. Try again later, or pick another agent above.",
+                    &[("agent", agent_name)],
                 ),
                 allow_line_id: None,
             }),
@@ -3026,6 +3065,106 @@ impl Shared {
             })
             .collect();
         self.emit_panel(&super::panel_ipc::PanelEvent::AgentList { options, active_id });
+        self.emit_models();
+    }
+
+    fn emit_models(&self) {
+        let event = {
+            let state = self.0.lock().unwrap();
+            let id = &state.agent_picker.active_id;
+            let known = state.models.get(id);
+            let picked = state.picked_models.get(id);
+            let current = known
+                .map(|m| m.current.clone())
+                .or_else(|| picked.map(|p| p.value.clone()))
+                .unwrap_or_default();
+            let name = known
+                .and_then(|m| m.options.iter().find(|o| o.value == current))
+                .or(picked)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            super::panel_ipc::PanelEvent::Models {
+                current,
+                name,
+                options: known.map(|m| m.options.clone()),
+            }
+        };
+        self.emit_panel(&event);
+    }
+
+    /// Start the agent without a prompt: only a running session can say
+    /// which models it offers. The first message then uses this session.
+    fn load_models(&self) {
+        self.drain_acp_events();
+        let (hub, socket, runtime) = {
+            let state = self.0.lock().unwrap();
+            if state.acp_client.is_some() || state.kind == WindowKind::Private {
+                return;
+            }
+            (
+                state.bridge_hub.clone(),
+                state.bridge_socket.clone(),
+                state.runtime.clone(),
+            )
+        };
+        let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
+            self.emit_error("bridge_unavailable", None);
+            return;
+        };
+        let Some(client) = self.make_acp_client(&hub, &socket, &runtime) else {
+            self.emit_error("connection_lost", None);
+            return;
+        };
+        if let Some(conversation) = client.conversation() {
+            hub.register_gate_wake(conversation, Arc::new(wake_loop));
+        }
+        client.start();
+        self.0.lock().unwrap().acp_client = Some(client);
+    }
+
+    /// The model is kept for this agent's later conversations too. The
+    /// panel turns the list off during a reply; so does the host.
+    fn pick_model(&self, value: String) {
+        {
+            let mut state = self.0.lock().unwrap();
+            let state = &mut *state;
+            let id = &state.agent_picker.active_id;
+            if !state.acp_runs.running()
+                && let Some(models) = state.models.get_mut(id)
+                && let Some(item) = models.options.iter().find(|o| o.value == value)
+            {
+                models.current = value.clone();
+                state.picked_models.insert(id.clone(), item.clone());
+                if let Some(chats) = &state.chats {
+                    chats.save_model(id.clone(), item.clone());
+                }
+                if let Some(client) = &state.acp_client {
+                    client.set_model(value);
+                }
+            }
+        }
+        self.emit_models();
+    }
+
+    /// The live agent said which models it offers. After a `changed` the
+    /// one in use replaces the user's pick, which may have been refused.
+    fn on_models(&self, models: crate::acp::client::Models, changed: bool) {
+        {
+            let mut state = self.0.lock().unwrap();
+            let state = &mut *state;
+            let Some((id, _)) = state.acp_client_agent else {
+                return;
+            };
+            if changed && let Some(item) = models.options.iter().find(|o| o.value == models.current)
+            {
+                state.picked_models.insert(id.to_string(), item.clone());
+                if let Some(chats) = &state.chats {
+                    chats.save_model(id.to_string(), item.clone());
+                }
+            }
+            state.models.insert(id.to_string(), models);
+        }
+        self.emit_models();
     }
 
     /// Picker change: host re-checks running state (the disabled
@@ -3035,14 +3174,15 @@ impl Shared {
         let known = crate::acp::agent::agent_def_by_id(&id).is_some();
         let outcome = {
             let mut state = self.0.lock().unwrap();
-            let live_session = state
-                .acp_client
-                .as_ref()
-                .is_some_and(|client| !client.is_ended());
             let running = state.acp_runs.running();
-            state.agent_picker.pick(&id, known, live_session, running)
+            state.agent_picker.pick(&id, known, running)
         };
         match outcome {
+            PickOutcome::Silent(_) => {
+                // The old agent may be up from listing its models.
+                self.end_conversation();
+                self.emit_agent_list();
+            }
             PickOutcome::Warn { .. } if fresh => self.confirm_agent_switch(),
             PickOutcome::Warn { from, to } => {
                 let name_of = |agent_id: &str| {
@@ -3058,8 +3198,7 @@ impl Shared {
                 });
                 self.emit_agent_list();
             }
-            // Silent applied (or rejected/same/unknown): the list
-            // event reverts/confirms the select host-side.
+            // Rejected/same/unknown: the list event reverts the select.
             _ => self.emit_agent_list(),
         }
     }
@@ -3351,6 +3490,8 @@ impl Shared {
             PanelCommand::PickAgent { id, fresh } => self.pick_agent(id, fresh),
             PanelCommand::ConfirmSwitch => self.confirm_agent_switch(),
             PanelCommand::CancelSwitch => self.cancel_agent_switch(),
+            PanelCommand::ListModels => self.load_models(),
+            PanelCommand::PickModel { value } => self.pick_model(value),
             PanelCommand::AnswerPermission { pending_id, allow } => {
                 let (hub, conversation) = {
                     let state = self.0.lock().unwrap();
@@ -3390,9 +3531,9 @@ impl Shared {
                             line_id,
                         });
                         self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
-                            text: format!(
-                                "You allowed {} to change “{title}” in this conversation.",
-                                self.current_agent().1
+                            text: trf(
+                                "You allowed {agent} to change “{title}” in this conversation.",
+                                &[("agent", self.current_agent().1), ("title", &title)],
                             ),
                             allow_line_id: None,
                         });
@@ -3404,7 +3545,13 @@ impl Shared {
                 mentions,
                 fresh,
             } => {
-                if fresh && !self.0.lock().unwrap().acp_runs.running() {
+                let old_conversation = {
+                    let state = self.0.lock().unwrap();
+                    // Without messages the agent is only up from listing
+                    // its models: the new conversation uses it.
+                    state.agent_picker.has_messages && !state.acp_runs.running()
+                };
+                if fresh && old_conversation {
                     self.end_conversation();
                 }
                 self.panel_send_message(text, mentions);
@@ -3484,6 +3631,8 @@ impl Shared {
             self.emit_panel(&super::panel_ipc::PanelEvent::TurnFinished {
                 stop_reason: "nothing_to_retry".into(),
             });
+            // Without a prompt, what failed was listing the models.
+            self.load_models();
             return;
         };
         let (hub, socket, runtime) = {
@@ -3760,7 +3909,7 @@ impl Shared {
         let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
             return;
         };
-        let chip_label = chip.unwrap_or_else(|| "No page attached".into());
+        let chip_label = chip.unwrap_or_else(|| tr("No page attached").into());
         self.0.lock().unwrap().agent_picker.has_messages = true;
         let prompt_text = build_summary_prompt(tab, &context, &system_language());
         let was_open = self.0.lock().unwrap().panel_open;
@@ -3802,14 +3951,16 @@ impl Shared {
         let workdir = crate::acp::agent::lume_workdir().ok()?;
         let wake: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(wake_loop));
         let def = self.active_agent_def();
-        let resume = {
+        let (resume, model) = {
             let mut state = self.0.lock().unwrap();
             state.acp_client_agent = Some((def.id, def.display_name));
-            state
+            let resume = state
                 .chat
                 .as_ref()
                 .filter(|_| state.resume_chat)
-                .and_then(|c| c.session_id.clone())
+                .and_then(|c| c.session_id.clone());
+            let model = state.picked_models.get(def.id).map(|m| m.value.clone());
+            (resume, model)
         };
         Some(crate::acp::client::AcpClient::new(
             runtime,
@@ -3823,6 +3974,7 @@ impl Shared {
                 wake,
                 cancel_escalation: Duration::from_secs(5),
                 resume,
+                model,
                 app_data_dir: None,
             },
         ))
@@ -3902,14 +4054,32 @@ impl Shared {
                 continue;
             }
             let Item::Acp(ev) = item else { unreachable!() };
-            if let AcpEvent::SessionReady { session_id, .. } = ev {
+            if let AcpEvent::SessionReady {
+                session_id, models, ..
+            } = ev
+            {
                 let mut state = self.0.lock().unwrap();
                 state.resume_chat = false;
+                if let Some(client) = &mut state.acp_client {
+                    client.session_id = Some(session_id.clone());
+                }
                 if let Some(chat) = &mut state.chat {
                     chat.session_id = Some(session_id);
                 }
                 drop(state);
                 self.save_chat();
+                self.on_models(models, false);
+                continue;
+            }
+            if let AcpEvent::ModelsChanged { models, .. } = ev {
+                self.on_models(models, true);
+                continue;
+            }
+            // No reply is waited for: the agent starts to list its models,
+            // and the list itself shows that.
+            if matches!(ev, AcpEvent::StartingPhase { .. })
+                && !self.0.lock().unwrap().acp_runs.running()
+            {
                 continue;
             }
             let ev_seq = ev.seq();
@@ -3977,7 +4147,10 @@ impl Shared {
             {
                 let plain = crate::acp::markdown::plain_text_of(nodes);
                 let collapsed: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-                Some(format!("{} replied. {}", self.current_agent().1, collapsed))
+                Some(trf(
+                    "{agent} replied. {text}",
+                    &[("agent", self.current_agent().1), ("text", &collapsed)],
+                ))
             } else {
                 None
             };
@@ -4008,7 +4181,8 @@ impl Shared {
                 },
                 AcpEvent::AgentError { .. }
                 | AcpEvent::AgentExited { .. }
-                | AcpEvent::SessionReady { .. } => {
+                | AcpEvent::SessionReady { .. }
+                | AcpEvent::ModelsChanged { .. } => {
                     unreachable!("handled above")
                 }
             };
@@ -4135,7 +4309,7 @@ impl Shared {
                 }
                 super::bridge::GateNotification::TabClosed => {
                     self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
-                        text: "That tab was closed, so nothing changed.".into(),
+                        text: tr("That tab was closed, so nothing changed.").into(),
                         allow_line_id: None,
                     });
                 }
@@ -4146,12 +4320,11 @@ impl Shared {
                     ..
                 } => {
                     let text = if expired {
-                        format!(
-                            "{agent} didn't change “{title}” because there was no answer in time."
-                        )
+                        "{agent} didn't change “{title}” because there was no answer in time."
                     } else {
-                        format!("You didn't allow {agent} to change “{title}”.")
+                        "You didn't allow {agent} to change “{title}”."
                     };
+                    let text = trf(text, &[("agent", &agent), ("title", &title)]);
                     self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
                         text,
                         allow_line_id: Some(line_id),
@@ -4924,6 +5097,12 @@ fn build_child(builder: WebViewBuilder, window: &Window, bounds: Rect) -> Result
 
 fn chrome_protocol(_id: wry::WebViewId, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let path = request.uri().path();
+    if path.ends_with("i18n.js") {
+        return Response::builder()
+            .header("Content-Type", "text/javascript")
+            .body(Cow::Owned(crate::i18n::page_script().into_bytes()))
+            .expect("static response headers are valid");
+    }
     // Panel assets matched BEFORE the chrome fallback (plan Task 4).
     let (body, mime) = if path.ends_with("panel.css") {
         (PANEL_CSS, "text/css")
@@ -4974,8 +5153,9 @@ fn restore_plan(snapshot: &SessionSnapshot) -> (Vec<super::tabs::TabState>, Opti
         }
         let mut tab = super::tabs::TabState::new(TabId(row.tab_id));
         tab.url = row.url.clone();
-        tab.title = if row.title.is_empty() {
-            "New Tab".into()
+        // A new tab is saved with its title in the language of that day.
+        tab.title = if row.title.is_empty() || row.url.is_empty() {
+            tr("New Tab").into()
         } else {
             row.title.clone()
         };
@@ -5116,7 +5296,7 @@ impl BrowserWindow {
     ) -> Result<Self> {
         let title = match kind {
             WindowKind::Normal => "Lume",
-            WindowKind::Private => "Lume — Private",
+            WindowKind::Private => tr("Lume — Private"),
         };
         let window = Arc::new(
             WindowBuilder::new()
@@ -5343,19 +5523,19 @@ impl BrowserWindow {
                 return;
             };
             let alert = NSAlert::new(mtm);
-            alert.setMessageText(&NSString::from_str(
+            alert.setMessageText(&NSString::from_str(tr(
                 "Allow external agents to control tabs?",
-            ));
-            alert.setInformativeText(&NSString::from_str(
+            )));
+            alert.setInformativeText(&NSString::from_str(tr(
                 "An external agent (for example Claude Code in a terminal) will act \
                  with your own logins across the tabs it creates. Approvals do not \
                  exist yet: the agent can open pages and follow page instructions \
                  without asking you first. A tab becomes yours, and the agent loses \
                  it, when you click, type or navigate in it. Turning this off stops \
                  access immediately.",
-            ));
-            alert.addButtonWithTitle(&NSString::from_str("Allow"));
-            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+            )));
+            alert.addButtonWithTitle(&NSString::from_str(tr("Allow")));
+            alert.addButtonWithTitle(&NSString::from_str(tr("Cancel")));
             let ns_window: &NSWindow = unsafe { &*(self.window.ns_window() as *const NSWindow) };
             let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
                 let _ = tx.send(response == NSAlertFirstButtonReturn);
@@ -5484,14 +5664,11 @@ mod tests {
         let mut picker = AgentPickerState::new();
         assert_eq!(picker.active_id, "claude");
         // Unknown id and same-id never switch.
+        assert_eq!(picker.pick("agy", false, false), PickOutcome::Unknown);
+        assert_eq!(picker.pick("claude", true, false), PickOutcome::Same);
+        // Silent: empty conversation.
         assert_eq!(
-            picker.pick("agy", false, false, false),
-            PickOutcome::Unknown
-        );
-        assert_eq!(picker.pick("claude", true, false, false), PickOutcome::Same);
-        // Silent: empty conversation, no live session.
-        assert_eq!(
-            picker.pick("codex", true, false, false),
+            picker.pick("codex", true, false),
             PickOutcome::Silent("codex".into())
         );
         assert_eq!(picker.active_id, "codex");
@@ -5499,7 +5676,7 @@ mod tests {
         // With messages: warning, active unchanged until confirm.
         picker.has_messages = true;
         assert_eq!(
-            picker.pick("opencode", true, true, false),
+            picker.pick("opencode", true, false),
             PickOutcome::Warn {
                 from: "codex".into(),
                 to: "opencode".into()
@@ -5510,10 +5687,8 @@ mod tests {
         assert!(picker.cancel_pending());
         assert_eq!(picker.active_id, "codex");
         assert!(picker.has_messages);
-        // A live session alone (no messages) still warns.
-        picker.has_messages = false;
         assert!(matches!(
-            picker.pick("opencode", true, true, false),
+            picker.pick("opencode", true, false),
             PickOutcome::Warn { .. }
         ));
         assert_eq!(picker.confirm(), Some("opencode".to_string()));
@@ -5522,7 +5697,7 @@ mod tests {
         // Mid-turn picks are rejected host-side and clear any pending.
         picker.has_messages = true;
         assert_eq!(
-            picker.pick("claude", true, true, true),
+            picker.pick("claude", true, true),
             PickOutcome::RejectRunning
         );
         assert_eq!(picker.active_id, "opencode");

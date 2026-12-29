@@ -1,9 +1,11 @@
 mod acp;
 mod browser;
+mod i18n;
 
 use anyhow::Result;
 use browser::shortcuts::{SHORTCUTS, ShortcutAction, lookup};
 use browser::window::{BrowserWindow, open_private_window};
+use i18n::{tr, trf};
 use tao::event::{ElementState, Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::keyboard::{KeyCode, ModifiersState};
@@ -60,7 +62,7 @@ fn build_menu() -> (muda::Menu, muda::CheckMenuItem) {
     // D-09: checkable, process-local, starts unchecked every launch.
     let external = muda::CheckMenuItem::with_id(
         MENU_EXTERNAL_ACCESS,
-        "Allow external agents to control tabs",
+        tr("Allow external agents to control tabs"),
         true,
         false,
         None,
@@ -69,38 +71,38 @@ fn build_menu() -> (muda::Menu, muda::CheckMenuItem) {
         "Lume",
         true,
         &[
-            &muda::PredefinedMenuItem::about(Some("About Lume"), None),
+            &muda::PredefinedMenuItem::about(Some(tr("About Lume")), None),
             &muda::PredefinedMenuItem::separator(),
             &external,
             &muda::PredefinedMenuItem::separator(),
-            &muda::PredefinedMenuItem::quit(Some("Quit Lume")),
+            &muda::PredefinedMenuItem::quit(Some(tr("Quit Lume"))),
         ],
     )
     .expect("app submenu items are valid");
     let _ = menu.append(&app);
 
     let edit = muda::Submenu::with_items(
-        "Edit",
+        tr("Edit"),
         true,
         &[
-            &muda::PredefinedMenuItem::undo(None),
-            &muda::PredefinedMenuItem::redo(None),
+            &muda::PredefinedMenuItem::undo(Some(tr("Undo"))),
+            &muda::PredefinedMenuItem::redo(Some(tr("Redo"))),
             &muda::PredefinedMenuItem::separator(),
-            &muda::PredefinedMenuItem::cut(None),
-            &muda::PredefinedMenuItem::copy(None),
-            &muda::PredefinedMenuItem::paste(None),
-            &muda::PredefinedMenuItem::select_all(None),
+            &muda::PredefinedMenuItem::cut(Some(tr("Cut"))),
+            &muda::PredefinedMenuItem::copy(Some(tr("Copy"))),
+            &muda::PredefinedMenuItem::paste(Some(tr("Paste"))),
+            &muda::PredefinedMenuItem::select_all(Some(tr("Select All"))),
         ],
     )
     .expect("edit submenu items are valid");
     let _ = menu.append(&edit);
 
-    let tabs_menu = muda::Submenu::new("Tabs", true);
+    let tabs_menu = muda::Submenu::new(tr("Tabs"), true);
     for (i, sc) in SHORTCUTS.iter().enumerate() {
         let label = match sc.action {
             ShortcutAction::ToggleCheatSheet => continue, // lives under Help
-            ShortcutAction::SwitchToTab(n) => format!("Tab {n}"),
-            _ => sc.label.to_string(),
+            ShortcutAction::SwitchToTab(n) => trf("Tab {n}", &[("n", &n.to_string())]),
+            _ => tr(sc.label).to_string(),
         };
         let item = muda::MenuItem::with_id(
             format!("{MENU_SHORTCUT_PREFIX}{i}"),
@@ -114,12 +116,12 @@ fn build_menu() -> (muda::Menu, muda::CheckMenuItem) {
 
     let cheat = muda::MenuItem::with_id(
         MENU_CHEAT_SHEET,
-        "Keyboard Shortcuts",
+        tr("Keyboard Shortcuts"),
         true,
         Some(accelerator(ShortcutAction::ToggleCheatSheet)),
     );
-    let help =
-        muda::Submenu::with_items("Help", true, &[&cheat]).expect("help submenu items are valid");
+    let help = muda::Submenu::with_items(tr("Help"), true, &[&cheat])
+        .expect("help submenu items are valid");
     let _ = menu.append(&help);
 
     #[cfg(target_os = "macos")]
@@ -188,6 +190,7 @@ fn set_dock_icon() {}
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
+    i18n::init();
 
     let (_menu, external_item) = build_menu();
     // Sheet answers land here and are applied on the main loop.

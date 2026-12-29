@@ -11,7 +11,8 @@ Modes (--mode or FAKE_ACP_MODE):
   codex-shape      modelNotFound on prompt 1; after
                     set_config_option, permission shapes, then success
   codex-shape-slow codex-shape with a delayed set_config_option reply
-  codex-model-fail modelNotFound on every prompt (fallback gives up)
+  codex-model-fail  modelNotFound on every prompt (fallback gives up)
+  codex-model-resets-mode a model change leaves read-only mode
   opencode-shape   claude-shaped name cancelled, lume_ name allowed
   auth-new-error   session/new fails -32000 Authentication required
   exit-init        exit(1) on initialize without answering
@@ -348,6 +349,8 @@ def main():
                 time.sleep(1.2)
             if params.get("configId") == "model":
                 config_state["model"] = params.get("value") or config_state["model"]
+                if MODE == "codex-model-resets-mode":
+                    config_state["mode"] = "full-access"
             elif params.get("configId") == "mode":
                 config_state["mode"] = params.get("value") or config_state["mode"]
             send_result(req_id, {"configOptions": codex_config_options()})

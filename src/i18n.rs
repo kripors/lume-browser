@@ -1,0 +1,455 @@
+//! Interface language. English text is its own key; a Mac set to
+//! Portuguese gets the table below, any other language gets English.
+//! The chrome and panel pages receive the same table (`ui/i18n.js`).
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Set once by `init`. Unset (tests) means English.
+static STRINGS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+
+/// Read the system language. Call once, before any window or menu.
+pub fn init() {
+    let table = if prefers_portuguese() { PT } else { &[] };
+    let _ = STRINGS.set(table.iter().copied().collect());
+}
+
+fn prefers_portuguese() -> bool {
+    #[cfg(target_os = "macos")]
+    let language = objc2_foundation::NSLocale::preferredLanguages()
+        .firstObject()
+        .map(|l| l.to_string());
+    #[cfg(not(target_os = "macos"))]
+    let language = std::env::var("LANG").ok();
+    language.is_some_and(|l| l.starts_with("pt"))
+}
+
+/// `text` in the interface language; text without a translation is kept.
+pub fn tr(text: &str) -> &str {
+    STRINGS.get().and_then(|s| s.get(text)).unwrap_or(&text)
+}
+
+/// `tr`, then each `{name}` replaced by its value.
+pub fn trf(text: &str, values: &[(&str, &str)]) -> String {
+    fill(tr(text), values)
+}
+
+/// One pass, so a value that itself contains `{name}` (a page title) is
+/// never expanded.
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find('}').map_or(rest.len(), |e| e + 1);
+        let name = rest[..end].trim_matches(['{', '}']);
+        match values.iter().find(|(n, _)| *n == name) {
+            Some((_, value)) => out.push_str(value),
+            None => out.push_str(&rest[..end]),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The script that translates the chrome and panel pages.
+pub fn page_script() -> String {
+    let strings = STRINGS.get().cloned().unwrap_or_default();
+    let lang = if strings.is_empty() { "en" } else { "pt-BR" };
+    let json = serde_json::to_string(&strings).unwrap_or_else(|_| "{}".into());
+    include_str!("../ui/i18n.js")
+        .replace("__LUME_LANG__", lang)
+        .replace("__LUME_STRINGS__", &json)
+}
+
+const PT: &[(&str, &str)] = &[
+    // Menus and shortcuts
+    ("About Lume", "Sobre o Lume"),
+    ("Quit Lume", "Encerrar o Lume"),
+    (
+        "Allow external agents to control tabs",
+        "Permitir que agentes externos controlem abas",
+    ),
+    ("Edit", "Editar"),
+    ("Undo", "Desfazer"),
+    ("Redo", "Refazer"),
+    ("Cut", "Recortar"),
+    ("Copy", "Copiar"),
+    ("Paste", "Colar"),
+    ("Select All", "Selecionar Tudo"),
+    ("Tabs", "Abas"),
+    ("Tab {n}", "Aba {n}"),
+    ("Tab 1–9", "Aba 1–9"),
+    ("Help", "Ajuda"),
+    ("Keyboard Shortcuts", "Atalhos de Teclado"),
+    ("Close keyboard shortcuts", "Fechar atalhos de teclado"),
+    ("New Tab", "Nova Aba"),
+    ("Close Tab", "Fechar Aba"),
+    ("Address Bar", "Barra de Endereço"),
+    ("Reload", "Recarregar"),
+    ("Previous Tab", "Aba Anterior"),
+    ("Next Tab", "Próxima Aba"),
+    ("Zoom In", "Aumentar Zoom"),
+    ("Zoom Out", "Diminuir Zoom"),
+    ("Actual Size", "Tamanho Real"),
+    ("New Private Window", "Nova Janela Privada"),
+    ("Summarize This Page", "Resumir Esta Página"),
+    ("Agent Chat", "Chat com o Agente"),
+    // Toolbar and tabs
+    ("Lume — Private", "Lume — Privada"),
+    ("Private", "Privada"),
+    (
+        "External agent access on",
+        "Acesso de agentes externos ligado",
+    ),
+    ("New tab", "Nova aba"),
+    ("New tab (⌘T)", "Nova aba (⌘T)"),
+    ("Close tab", "Fechar aba"),
+    ("Agent tab: {title}", "Aba do agente: {title}"),
+    ("Back", "Voltar"),
+    ("Forward", "Avançar"),
+    ("Stop", "Parar"),
+    ("Secure connection", "Conexão segura"),
+    ("Not secure", "Não seguro"),
+    ("Search or enter address", "Pesquise ou digite um endereço"),
+    ("Address and search bar", "Barra de endereço e pesquisa"),
+    ("Reset zoom to actual size", "Voltar ao tamanho real"),
+    ("Summarize this page", "Resumir esta página"),
+    ("Summarize this page (⌘⇧S)", "Resumir esta página (⌘⇧S)"),
+    ("Agent chat", "Chat com o agente"),
+    ("Agent chat (⌘⇧A)", "Chat com o agente (⌘⇧A)"),
+    (
+        "Agent chat: waiting for your answer",
+        "Chat com o agente: esperando sua resposta",
+    ),
+    (
+        "Agent chat: waiting for your answer (⌘⇧A)",
+        "Chat com o agente: esperando sua resposta (⌘⇧A)",
+    ),
+    (
+        "Agent chat is not available in a private window",
+        "O chat com o agente não está disponível em janela privada",
+    ),
+    (
+        "Summarize is not available in a private window",
+        "O resumo não está disponível em janela privada",
+    ),
+    (
+        "Wait for the current reply to finish",
+        "Espere a resposta atual terminar",
+    ),
+    (
+        "Nothing to summarize on a new tab",
+        "Não há o que resumir em uma nova aba",
+    ),
+    (
+        "Wait for the page to finish loading",
+        "Espere a página terminar de carregar",
+    ),
+    (
+        "Nothing to summarize on an error page",
+        "Não há o que resumir em uma página de erro",
+    ),
+    // Built-in pages
+    (
+        "Search or enter an address to get started. Press ⌘L to jump to the address bar.",
+        "Pesquise ou digite um endereço para começar. Use ⌘L para ir à barra de endereço.",
+    ),
+    (
+        "Can't reach this page",
+        "Não foi possível abrir esta página",
+    ),
+    ("Lume couldn't load", "O Lume não conseguiu carregar"),
+    (
+        "Check your connection and try again.",
+        "Verifique sua conexão e tente de novo.",
+    ),
+    ("Try again", "Tentar de novo"),
+    // External access question
+    (
+        "Allow external agents to control tabs?",
+        "Permitir que agentes externos controlem abas?",
+    ),
+    (
+        "An external agent (for example Claude Code in a terminal) will act with your own logins across the tabs it creates. Approvals do not exist yet: the agent can open pages and follow page instructions without asking you first. A tab becomes yours, and the agent loses it, when you click, type or navigate in it. Turning this off stops access immediately.",
+        "Um agente externo (por exemplo, o Claude Code em um terminal) vai agir com os seus logins nas abas que ele criar. Ainda não existem aprovações: o agente pode abrir páginas e seguir instruções delas sem perguntar antes. Uma aba passa a ser sua, e o agente a perde, quando você clica, digita ou navega nela. Desligar esta opção interrompe o acesso na hora.",
+    ),
+    ("Allow", "Permitir"),
+    ("Cancel", "Cancelar"),
+    // Chat: start view and saved conversations
+    ("Conversations", "Conversas"),
+    ("New conversation", "Nova conversa"),
+    (
+        "Your conversations will appear here.",
+        "Suas conversas vão aparecer aqui.",
+    ),
+    ("What can I help with?", "O que você quer saber?"),
+    (
+        "To visit a site instead, type its address above.",
+        "Para abrir um site, digite o endereço acima.",
+    ),
+    ("Delete?", "Excluir?"),
+    ("Delete {title}", "Excluir {title}"),
+    ("Confirm: delete {title}", "Confirmar: excluir {title}"),
+    (
+        "Stop the current reply first",
+        "Pare a resposta atual primeiro",
+    ),
+    // Chat: agent and model
+    ("Agent", "Agente"),
+    ("Model", "Modelo"),
+    ("Model: {name}", "Modelo: {name}"),
+    ("Search models", "Buscar modelos"),
+    ("Models", "Modelos"),
+    ("Loading models…", "Carregando modelos…"),
+    ("No model found", "Nenhum modelo encontrado"),
+    (
+        "This agent does not offer a choice of model",
+        "Este agente não oferece escolha de modelo",
+    ),
+    (
+        "{agent} couldn't switch to {model}.",
+        "{agent} não conseguiu mudar para {model}.",
+    ),
+    // Names and descriptions Claude Code gives its models.
+    ("Default (recommended)", "Padrão (recomendado)"),
+    (
+        "For complex work and everyday tasks",
+        "Para trabalhos complexos e tarefas do dia a dia",
+    ),
+    (
+        "Most efficient for simpler tasks",
+        "Mais eficiente para tarefas simples",
+    ),
+    (
+        "For your toughest challenges",
+        "Para os desafios mais difíceis",
+    ),
+    (
+        "Fastest for quick answers",
+        "O mais rápido para respostas curtas",
+    ),
+    (
+        "Fast and affordable model for easier tasks.",
+        "Modelo rápido e econômico para tarefas mais fáceis.",
+    ),
+    (
+        "Legacy fast model for simpler tasks.",
+        "Modelo rápido antigo para tarefas simples.",
+    ),
+    (
+        "Stop the current reply before switching agent",
+        "Pare a resposta atual antes de trocar de agente",
+    ),
+    (
+        "New conversation — wait for the current reply to finish",
+        "Nova conversa: espere a resposta atual terminar",
+    ),
+    ("Close agent chat", "Fechar chat com o agente"),
+    ("Close agent chat (Esc)", "Fechar chat com o agente (Esc)"),
+    (
+        "Start a new conversation with {agent}? The current conversation will end.",
+        "Começar uma nova conversa com {agent}? A conversa atual será encerrada.",
+    ),
+    ("Start new conversation", "Começar nova conversa"),
+    ("Keep {agent}", "Continuar com {agent}"),
+    // Chat: messages
+    ("Conversation", "Conversa"),
+    ("Chat with {agent}", "Converse com {agent}"),
+    (
+        "Ask {agent} to look at or change the page you're viewing. Type @ to mention another open tab. It only starts when you send your first message or open the model list.",
+        "Peça para {agent} ler ou mexer na página que você está vendo. Digite @ para citar outra aba aberta. Ele só inicia quando você envia a primeira mensagem ou abre a lista de modelos.",
+    ),
+    ("Jump to latest", "Ir para o fim"),
+    ("Message {agent}…", "Mensagem para {agent}…"),
+    ("Message the agent", "Mensagem para o agente"),
+    ("Open tabs", "Abas abertas"),
+    ("Send", "Enviar"),
+    ("Send (Enter)", "Enviar (Enter)"),
+    ("Try again (Enter)", "Tentar de novo (Enter)"),
+    ("Stop reply", "Parar resposta"),
+    ("Stopping…", "Parando…"),
+    ("Thinking…", "Pensando…"),
+    ("Copied", "Copiado"),
+    ("Copy code", "Copiar código"),
+    ("Copy message", "Copiar mensagem"),
+    ("No page attached", "Nenhuma página anexada"),
+    ("For: ", "Página: "),
+    ("You stopped this reply.", "Você parou esta resposta."),
+    ("New conversation started.", "Nova conversa iniciada."),
+    ("Dismiss error", "Dispensar erro"),
+    ("{agent} replied. {text}", "{agent} respondeu. {text}"),
+    // Chat: agent start
+    ("Finding {name}…", "Procurando {name}…"),
+    ("Starting {agent}…", "Iniciando {agent}…"),
+    (
+        "Waiting for {agent} to be ready…",
+        "Esperando {agent} ficar pronto…",
+    ),
+    (
+        "{agent} could not reopen this conversation. It does not remember the messages above.",
+        "{agent} não conseguiu reabrir esta conversa. Ele não se lembra das mensagens acima.",
+    ),
+    (
+        "{agent} can't use {current} with your account. Using {next}.",
+        "{agent} não pode usar {current} com a sua conta. Usando {next}.",
+    ),
+    // Chat: page actions
+    (" — failed", " — falhou"),
+    (" · {n} failed", " · {n} com falha"),
+    ("Used {n} page actions", "{n} ações em páginas"),
+    ("this tab", "esta aba"),
+    ("Agent tab · {title}", "Aba do agente · {title}"),
+    ("Untitled page", "Página sem título"),
+    ("Looking at {tab}", "Lendo {tab}"),
+    ("Looked at {tab}", "Leu {tab}"),
+    ("Clicking in {tab}", "Clicando em {tab}"),
+    ("Clicked in {tab}", "Clicou em {tab}"),
+    ("Typing in {tab}", "Digitando em {tab}"),
+    ("Typed in {tab}", "Digitou em {tab}"),
+    ("Opening {host} in {tab}", "Abrindo {host} em {tab}"),
+    ("Opened {host} in {tab}", "Abriu {host} em {tab}"),
+    ("Going back in {tab}", "Voltando em {tab}"),
+    ("Went back in {tab}", "Voltou em {tab}"),
+    ("Going forward in {tab}", "Avançando em {tab}"),
+    ("Went forward in {tab}", "Avançou em {tab}"),
+    ("Scrolling in {tab}", "Rolando {tab}"),
+    ("Scrolled in {tab}", "Rolou {tab}"),
+    ("Waiting in {tab}", "Esperando em {tab}"),
+    ("Waited in {tab}", "Esperou em {tab}"),
+    ("Listing tabs", "Listando abas"),
+    ("Listed tabs", "Listou as abas"),
+    ("Opening a new tab", "Abrindo uma nova aba"),
+    ("Opened a new tab", "Abriu uma nova aba"),
+    ("Selecting a tab", "Selecionando uma aba"),
+    ("Selected a tab", "Selecionou uma aba"),
+    ("Closing a tab", "Fechando uma aba"),
+    ("Closed a tab", "Fechou uma aba"),
+    // Chat: permission question
+    (
+        "Let {agent} change this tab?",
+        "Deixar {agent} mexer nesta aba?",
+    ),
+    (
+        "{agent} wants to {verb} in “{title}”{host}. Allow changes to this tab for this conversation?",
+        "{agent} quer {verb} em “{title}”{host}. Permitir mudanças nesta aba durante esta conversa?",
+    ),
+    ("click", "clicar"),
+    ("type", "digitar"),
+    ("open a page", "abrir uma página"),
+    ("go back", "voltar"),
+    ("go forward", "avançar"),
+    ("Allow in this conversation", "Permitir nesta conversa"),
+    ("Don't allow", "Não permitir"),
+    (
+        "Answer the question above first",
+        "Responda à pergunta acima primeiro",
+    ),
+    ("Allow this tab", "Permitir esta aba"),
+    (
+        "You allowed {agent} to change “{title}” in this conversation.",
+        "Você permitiu que {agent} mexa em “{title}” nesta conversa.",
+    ),
+    (
+        "That tab was closed, so nothing changed.",
+        "Essa aba foi fechada, então nada mudou.",
+    ),
+    (
+        "{agent} didn't change “{title}” because there was no answer in time.",
+        "{agent} não mexeu em “{title}” porque não houve resposta a tempo.",
+    ),
+    (
+        "You didn't allow {agent} to change “{title}”.",
+        "Você não permitiu que {agent} mexa em “{title}”.",
+    ),
+    // Chat: errors
+    (
+        "{agent} refused this request. Try again later, or pick another agent above.",
+        "{agent} recusou este pedido. Tente mais tarde ou escolha outro agente acima.",
+    ),
+    (
+        "{agent} stopped unexpectedly.",
+        "{agent} parou inesperadamente.",
+    ),
+    (
+        "Your page work so far is unchanged. Restart {agent} to keep chatting — the conversation will start over.",
+        "O que já foi feito nas páginas continua lá. Reinicie {agent} para continuar; a conversa vai recomeçar.",
+    ),
+    ("Restart {agent}", "Reiniciar {agent}"),
+    (
+        "Node.js is needed by {agent}.",
+        "{agent} precisa do Node.js.",
+    ),
+    (
+        "Lume couldn't find Node.js, which {agent} runs on. Install Node 22 or later, then try again. Check in Terminal: `node --version`",
+        "O Lume não encontrou o Node.js, que {agent} usa para funcionar. Instale o Node 22 ou mais novo e tente de novo. Para conferir no Terminal: `node --version`",
+    ),
+    ("Lume couldn't find {name}.", "O Lume não encontrou {name}."),
+    (
+        "Install {agent}, then try again. Check in Terminal: `{name} --version`",
+        "Instale {agent} e tente de novo. Para conferir no Terminal: `{name} --version`",
+    ),
+    (
+        "Lume couldn't download the {agent} connector.",
+        "O Lume não conseguiu baixar o conector de {agent}.",
+    ),
+    (
+        "Check your connection, then try again.",
+        "Verifique sua conexão e tente de novo.",
+    ),
+    (
+        "Sign in with {agent}'s own command in Terminal, then try again. Lume never asks for your password or key.",
+        "Entre na sua conta com o comando próprio de {agent} no Terminal e tente de novo. O Lume nunca pede sua senha ou chave.",
+    ),
+    (
+        "Sign in with {agent}'s own command in Terminal ({cmd}), then try again. Lume never asks for your password or key.",
+        "Entre na sua conta com o comando próprio de {agent} no Terminal ({cmd}) e tente de novo. O Lume nunca pede sua senha ou chave.",
+    ),
+    (
+        "{agent} is not signed in.",
+        "{agent} não está conectado à sua conta.",
+    ),
+    (
+        "{agent} couldn't do that.",
+        "{agent} não conseguiu fazer isso.",
+    ),
+    (
+        "You can try again later, or pick another agent above.",
+        "Você pode tentar mais tarde ou escolher outro agente acima.",
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(text: &str) -> std::collections::BTreeSet<&str> {
+        text.split('{')
+            .skip(1)
+            .filter_map(|s| Some(s.split_once('}')?.0))
+            .collect()
+    }
+
+    #[test]
+    fn translations_keep_every_value_and_have_no_duplicate_key() {
+        let mut seen = std::collections::HashSet::new();
+        for (en, pt) in PT {
+            assert!(seen.insert(en), "duplicate key: {en}");
+            assert_eq!(names(en), names(pt), "{en}");
+        }
+    }
+
+    #[test]
+    fn fill_replaces_once_and_never_expands_a_value() {
+        assert_eq!(
+            fill(
+                "{agent} em “{title}” {x}",
+                &[("agent", "A"), ("title", "{agent}")]
+            ),
+            "A em “{agent}” {x}"
+        );
+        assert_eq!(fill("sem fim {agent", &[("agent", "A")]), "sem fim A");
+    }
+}

@@ -11,6 +11,8 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::panel_ipc::PanelEvent;
+use crate::acp::client::ModelItem;
+use crate::i18n::tr;
 
 const SCHEMA_V1: &str = "\
 CREATE TABLE IF NOT EXISTS chats (
@@ -20,6 +22,11 @@ CREATE TABLE IF NOT EXISTS chats (
     title TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     events TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS models (
+    agent_id TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    name TEXT NOT NULL
 );";
 
 /// shortcut: older conversations stay saved but are not listed; add
@@ -63,9 +70,9 @@ impl Chat {
                 self.events.push(event.clone());
             }
             PanelEvent::SummaryRequested { chip_label } => {
-                self.set_title(chip_label.strip_prefix("For: ").unwrap_or(chip_label));
+                self.set_title(chip_label.strip_prefix(tr("For: ")).unwrap_or(chip_label));
                 self.events.push(PanelEvent::UserMessage {
-                    text: "Summarize this page".into(),
+                    text: tr("Summarize this page").into(),
                     chip: chip_label.clone(),
                 });
             }
@@ -131,6 +138,8 @@ enum Job {
     Delete(String),
     List(mpsc::Sender<Vec<ChatInfo>>),
     Load(String, mpsc::Sender<Option<Chat>>),
+    SaveModel(String, ModelItem),
+    Models(mpsc::Sender<Vec<(String, ModelItem)>>),
 }
 
 /// Jobs run in order, so a list or load sees every earlier save. Dropping
@@ -197,6 +206,18 @@ impl ChatStore {
         let (tx, rx) = mpsc::channel();
         self.send(Job::Load(id, tx));
         rx.recv().ok().flatten()
+    }
+
+    /// Remember the model the user picked for an agent.
+    pub fn save_model(&self, agent_id: String, model: ModelItem) {
+        self.send(Job::SaveModel(agent_id, model));
+    }
+
+    /// The picked model of each agent, by agent id.
+    pub fn models(&self) -> Vec<(String, ModelItem)> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Job::Models(tx));
+        rx.recv().unwrap_or_default()
     }
 }
 
@@ -284,6 +305,26 @@ fn run(conn: &Connection, job: Job) -> Result<()> {
             });
             let _ = reply.send(chat);
         }
+        Job::SaveModel(agent_id, model) => {
+            conn.execute(
+                "INSERT OR REPLACE INTO models (agent_id, value, name) VALUES (?1, ?2, ?3)",
+                [agent_id, model.value, model.name],
+            )?;
+        }
+        Job::Models(reply) => {
+            let mut stmt = conn.prepare("SELECT agent_id, value, name FROM models")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    ModelItem {
+                        value: r.get(1)?,
+                        name: r.get(2)?,
+                        description: None,
+                    },
+                ))
+            })?;
+            let _ = reply.send(rows.filter_map(Result::ok).collect());
+        }
     }
     Ok(())
 }
@@ -336,8 +377,16 @@ mod tests {
 
         let store = ChatStore::spawn(path.clone());
         store.save(chat.clone());
+        let model = |value: &str| ModelItem {
+            value: value.into(),
+            name: value.to_uppercase(),
+            description: None,
+        };
+        store.save_model("codex".into(), model("old"));
+        store.save_model("codex".into(), model("new"));
         drop(store); // quitting right after a save must not lose it
         let store = ChatStore::spawn(path);
+        assert_eq!(store.models(), vec![("codex".to_string(), model("new"))]);
         assert_eq!(store.load(chat.id.clone()), Some(chat.clone()));
         let listed = store.list();
         assert_eq!(listed.len(), 1);

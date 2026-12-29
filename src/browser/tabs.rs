@@ -77,7 +77,7 @@ impl TabState {
         Self {
             id,
             url: String::new(),
-            title: "New Tab".into(),
+            title: crate::i18n::tr("New Tab").into(),
             favicon: None,
             loading: false,
             secure: false,

@@ -86,14 +86,14 @@ pub fn cheat_sheet_rows() -> Vec<CheatSheetRow> {
         if matches!(sc.action, ShortcutAction::SwitchToTab(1)) {
             rows.push(CheatSheetRow {
                 glyph: "⌘1…⌘9".into(),
-                label: sc.label.into(),
+                label: crate::i18n::tr(sc.label).into(),
             });
         } else if matches!(sc.action, ShortcutAction::SwitchToTab(n) if n > 1) {
             continue;
         } else {
             rows.push(CheatSheetRow {
                 glyph: sc.glyph.into(),
-                label: sc.label.into(),
+                label: crate::i18n::tr(sc.label).into(),
             });
         }
     }

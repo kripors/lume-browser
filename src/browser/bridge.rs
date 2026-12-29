@@ -27,6 +27,7 @@ use super::driver::{
     navigation_url_allowed,
 };
 use super::tabs::{TabId, TabOwner};
+use crate::i18n::{tr, trf};
 use uuid::Uuid;
 
 pub const MAX_CONNECTIONS: usize = 8;
@@ -734,30 +735,22 @@ pub enum ToolLineState {
 /// `{tab}` is the resolved tab label, `{host}` a bare hostname.
 pub fn tool_phrase(tool: &str, done: bool, tab: &str, host: &str) -> Option<String> {
     let (running, finished) = match tool {
-        "snapshot" | "extract" => (format!("Looking at {tab}"), format!("Looked at {tab}")),
-        "click" => (format!("Clicking in {tab}"), format!("Clicked in {tab}")),
-        "type" => (format!("Typing in {tab}"), format!("Typed in {tab}")),
-        "navigate" => (
-            format!("Opening {host} in {tab}"),
-            format!("Opened {host} in {tab}"),
-        ),
-        "back" => (
-            format!("Going back in {tab}"),
-            format!("Went back in {tab}"),
-        ),
-        "forward" => (
-            format!("Going forward in {tab}"),
-            format!("Went forward in {tab}"),
-        ),
-        "scroll" => (format!("Scrolling in {tab}"), format!("Scrolled in {tab}")),
-        "wait" => (format!("Waiting in {tab}"), format!("Waited in {tab}")),
-        "list_tabs" => ("Listing tabs".into(), "Listed tabs".into()),
-        "create_tab" => ("Opening a new tab".into(), "Opened a new tab".into()),
-        "select_tab" => ("Selecting a tab".into(), "Selected a tab".into()),
-        "close_tab" => ("Closing a tab".into(), "Closed a tab".into()),
+        "snapshot" | "extract" => ("Looking at {tab}", "Looked at {tab}"),
+        "click" => ("Clicking in {tab}", "Clicked in {tab}"),
+        "type" => ("Typing in {tab}", "Typed in {tab}"),
+        "navigate" => ("Opening {host} in {tab}", "Opened {host} in {tab}"),
+        "back" => ("Going back in {tab}", "Went back in {tab}"),
+        "forward" => ("Going forward in {tab}", "Went forward in {tab}"),
+        "scroll" => ("Scrolling in {tab}", "Scrolled in {tab}"),
+        "wait" => ("Waiting in {tab}", "Waited in {tab}"),
+        "list_tabs" => ("Listing tabs", "Listed tabs"),
+        "create_tab" => ("Opening a new tab", "Opened a new tab"),
+        "select_tab" => ("Selecting a tab", "Selected a tab"),
+        "close_tab" => ("Closing a tab", "Closed a tab"),
         _ => return None,
     };
-    Some(if done { finished } else { running })
+    let phrase = if done { finished } else { running };
+    Some(trf(phrase, &[("tab", tab), ("host", host)]))
 }
 
 /// Tab label for a tool line: cleaned title (24 chars), else bare
@@ -770,12 +763,12 @@ fn tool_tab_label(info: &BridgeTabInfo) -> String {
         clean
     };
     if base.is_empty() {
-        base = "this tab".into();
+        base = tr("this tab").into();
     }
     if info.owner.is_user() {
         base
     } else {
-        format!("Agent tab · {base}")
+        trf("Agent tab · {title}", &[("title", &base)])
     }
 }
 
@@ -1405,7 +1398,7 @@ impl ConversationHub {
                 tool: tool.to_string(),
                 title: Some(sanitize_card_title(&info.title))
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| "Untitled page".into()),
+                    .unwrap_or_else(|| tr("Untitled page").into()),
                 host: card_host(&info.url),
                 arrived,
                 visible_since: None,
@@ -5040,6 +5033,7 @@ mod tests {
                     wake: None,
                     cancel_escalation: Duration::from_secs(5),
                     resume: None,
+                    model: None,
                     app_data_dir: Some(dir.join("appdata")),
                 },
             );
@@ -5119,6 +5113,7 @@ mod tests {
                 wake: None,
                 cancel_escalation,
                 resume: None,
+                model: None,
                 app_data_dir: Some(dir.join("appdata")),
             },
         );

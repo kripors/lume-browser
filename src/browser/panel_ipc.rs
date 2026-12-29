@@ -66,6 +66,13 @@ pub enum PanelCommand {
         #[serde(default)]
         fresh: bool,
     },
+    /// The model list was opened and nothing is known yet: the host
+    /// starts the agent to ask it and answers with `Models`.
+    ListModels,
+    /// Use this model from now on (host-issued value only).
+    PickModel {
+        value: String,
+    },
     /// Warning-bar confirmation: end the current agent process
     /// group and start the picked agent's conversation.
     ConfirmSwitch,
@@ -221,6 +228,13 @@ pub enum PanelEvent {
     AgentList {
         options: Vec<AgentOption>,
         active_id: String,
+    },
+    /// The picked agent's models. `options` is None until it was asked;
+    /// `name` is the one in use, empty when unknown.
+    Models {
+        current: String,
+        name: String,
+        options: Option<Vec<crate::acp::client::ModelItem>>,
     },
     /// Inline switch warning: the conversation has messages, so the
     /// switch needs confirmation before anything ends.

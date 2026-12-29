@@ -30,15 +30,15 @@ function applySummarizeState(enabled, reason) {
     summarizeBtn.title = reason;
     if (summarizeReason) summarizeReason.textContent = reason;
   } else {
-    summarizeBtn.title = "Summarize this page (⌘⇧S)";
+    summarizeBtn.title = tr("Summarize this page (⌘⇧S)");
     if (summarizeReason) summarizeReason.textContent = "";
   }
 }
 function applyPanelWaiting() {
   if (waitingDot) waitingDot.hidden = !(panelWaiting && !panelOpen);
   if (chatBtn && chatBtn.getAttribute("aria-disabled") !== "true") {
-    chatBtn.setAttribute("aria-label", panelWaiting ? "Agent chat: waiting for your answer" : "Agent chat");
-    chatBtn.title = panelWaiting ? "Agent chat: waiting for your answer (⌘⇧A)" : "Agent chat (⌘⇧A)";
+    chatBtn.setAttribute("aria-label", tr(panelWaiting ? "Agent chat: waiting for your answer" : "Agent chat"));
+    chatBtn.title = tr(panelWaiting ? "Agent chat: waiting for your answer (⌘⇧A)" : "Agent chat (⌘⇧A)");
   }
 }
 function applyPrivate(isPrivate) {
@@ -47,8 +47,8 @@ function applyPrivate(isPrivate) {
   if (summarizeBtn) {
     summarizeBtn.setAttribute("aria-disabled", isPrivate ? "true" : "false");
     if (isPrivate) {
-      summarizeBtn.title = "Summarize is not available in a private window";
-      if (summarizeReason) summarizeReason.textContent = "Summarize is not available in a private window";
+      summarizeBtn.title = tr("Summarize is not available in a private window");
+      if (summarizeReason) summarizeReason.textContent = summarizeBtn.title;
     }
   }
   if (chatBtn) {
@@ -56,11 +56,11 @@ function applyPrivate(isPrivate) {
     chatBtn.setAttribute("aria-disabled", isPrivate ? "true" : "false");
     if (isPrivate) {
       chatBtn.setAttribute("aria-pressed", "false");
-      chatBtn.title = "Agent chat is not available in a private window";
-      if (chatReason) chatReason.textContent = "Agent chat is not available in a private window";
-    } else if (!chatBtn.title || chatBtn.title.startsWith("Agent chat is not")) {
-      chatBtn.title = "Agent chat (⌘⇧A)";
+      chatBtn.title = tr("Agent chat is not available in a private window");
+      if (chatReason) chatReason.textContent = chatBtn.title;
+    } else {
       if (chatReason) chatReason.textContent = "";
+      applyPanelWaiting();
     }
   }
 }
@@ -114,7 +114,7 @@ function renderAddress() {
   // SVGElement has no `hidden` IDL property; toggle the attribute.
   lockIcon.toggleAttribute("hidden", !isHttps);
   notSecure.hidden = !(isHttp && url);
-  lockIcon.setAttribute("aria-label", "Secure connection");
+  lockIcon.setAttribute("aria-label", tr("Secure connection"));
   const zoom = tab ? tab.zoom : 100;
   zoomBtn.hidden = !(zoom && zoom !== 100);
   zoomBtn.textContent = zoomBtn.hidden ? "" : Math.round(zoom) + "%";
@@ -128,8 +128,8 @@ function renderProgress() {
   }
   reloadIcon.toggleAttribute("hidden", loading);
   stopIcon.toggleAttribute("hidden", !loading);
-  reloadStopBtn.setAttribute("aria-label", loading ? "Stop" : "Reload");
-  reloadStopBtn.title = loading ? "Stop" : "Reload";
+  reloadStopBtn.title = tr(loading ? "Stop" : "Reload");
+  reloadStopBtn.setAttribute("aria-label", reloadStopBtn.title);
 }
 
 function faviconNode(tab) {
@@ -151,7 +151,7 @@ function faviconNode(tab) {
     return wrap;
   }
   // Fallback chain: globe (new-tab/error) -> first-letter tile (real page).
-  if (!tab.url || tab.title === "Can't reach this page") {
+  if (!tab.url || tab.title === tr("Can't reach this page")) {
     wrap.appendChild(globeNode());
   } else {
     const host = displayOf(tab.url).split("/")[0] || tab.title || "?";
@@ -208,7 +208,7 @@ function renderTabs() {
     el.className = "tab" + (tab.id === activeId ? " active" : "") + (tab.sleeping ? " sleeping" : "") + (isAgent ? " agent" : "");
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", tab.id === activeId ? "true" : "false");
-    if (isAgent) el.setAttribute("aria-label", "Agent tab: " + (tab.title || "New Tab"));
+    if (isAgent) el.setAttribute("aria-label", tr("Agent tab: {title}", { title: tab.title || tr("New Tab") }));
     el.draggable = true;
     el.dataset.tabId = String(tab.id);
     el.title = (tab.title || "") + (tab.sleeping ? " (sleeping)" : "") + (isAgent ? " (agent)" : "");
@@ -216,14 +216,14 @@ function renderTabs() {
     el.appendChild(faviconNode(tab));
     const t = document.createElement("span");
     t.className = "tab-title";
-    t.textContent = tab.title || "New Tab";
+    t.textContent = tab.title || tr("New Tab");
     el.appendChild(t);
     // Mouse only, and not a <button>: pressing a tab with VoiceOver
     // activates the first button inside it. Cmd+W closes from the keyboard.
     const close = document.createElement("span");
     close.className = "tab-close";
     close.setAttribute("aria-hidden", "true");
-    close.title = "Close tab";
+    close.title = tr("Close tab");
     const x = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     x.setAttribute("viewBox", "0 0 16 16"); x.setAttribute("width", "10"); x.setAttribute("height", "10");
     const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
@@ -325,7 +325,7 @@ window.__lume_receive = (event) => {
       break;
     case "title_changed": {
       const tab = activeTab();
-      if (tab) { tab.title = event.title || "New Tab"; renderTabs(); }
+      if (tab) { tab.title = event.title || tr("New Tab"); renderTabs(); }
       break;
     }
     case "url_changed": {

@@ -79,6 +79,7 @@ fn test_config(dir: &Path) -> AcpConfig {
         wake: None,
         cancel_escalation: Duration::from_secs(5),
         resume: None,
+        model: None,
         // Tests never read the real ~/.codex/config.toml or write the
         // real app-data dir; per-test overrides replace these.
         app_data_dir: Some(dir.join("appdata")),
@@ -269,6 +270,50 @@ fn acp_resume_continues_the_session_or_says_it_is_forgotten() {
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The model list comes from a session without a prompt; a pick changes
+/// that same session, which must be read-only again before it is used.
+#[test]
+fn models_are_listed_without_a_prompt_and_a_pick_keeps_read_only() {
+    let dir = short_dir("models");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let mut config = test_config(&dir);
+    config.model = Some("not-offered".to_string());
+    let def = fake_def_with("codex-model-resets-mode", &log, codex());
+    let client = AcpClient::new(rt.handle(), def, config);
+    let next_models = || loop {
+        match client.recv_timeout(Duration::from_secs(20)).unwrap() {
+            AcpEvent::SessionReady { models, .. } | AcpEvent::ModelsChanged { models, .. } => {
+                return models;
+            }
+            AcpEvent::StartingPhase { .. } => {}
+            other => panic!("unexpected event {other:?}"),
+        }
+    };
+    client.start();
+    let models = next_models();
+    assert_eq!(models.current, "gpt-bad");
+    let names: Vec<_> = models.options.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Bad", "Good"]);
+
+    client.set_model("gpt-good".to_string());
+    assert_eq!(next_models().current, "gpt-good");
+    assert!(client.prompt("go on"));
+    wait_for(&client, Duration::from_secs(20));
+    let sets: Vec<String> = log_events(&log, "method")
+        .iter()
+        .filter(|m| m["method"] == "session/set_config_option")
+        .map(|m| m["params"]["value"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(sets, ["read-only", "gpt-good", "read-only"]);
+    let calls = methods(&log);
+    assert_eq!(calls.iter().filter(|m| *m == "session/new").count(), 1);
+    assert_eq!(calls.last().unwrap(), "session/prompt");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Codex comes back from a resume able to write files: it must be made
@@ -1631,6 +1676,7 @@ fn isolation_probe() {
             wake: None,
             cancel_escalation: Duration::from_secs(5),
             resume: None,
+            model: None,
             app_data_dir: Some(outside.join("appdata")),
         },
     );
@@ -1918,7 +1964,7 @@ fn fake_codex_model_fallback_gives_up_after_one_retry() {
                 assert!(code.starts_with("agent_error_"), "{code}");
                 break;
             }
-            Ok(AcpEvent::SystemLine { .. }) => continue,
+            Ok(AcpEvent::SystemLine { .. } | AcpEvent::ModelsChanged { .. }) => continue,
             Ok(AcpEvent::StartingPhase { .. } | AcpEvent::SessionReady { .. }) => continue,
             // The second refusal stays visible: it says why.
             Ok(AcpEvent::AssistantMarkdown { .. }) => continue,
