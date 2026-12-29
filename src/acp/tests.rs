@@ -1836,3 +1836,43 @@ fn fake_opencode_shape_permissions_and_env() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn switch_confirm_kills_old_group_and_next_prompt_uses_new_definition() {
+    let dir = short_dir("switchseq");
+    let log1 = dir.join("fake1.log");
+    let log2 = dir.join("fake2.log");
+    let rt = runtime();
+    // Old agent (claude-shaped fake) completes a turn and stays live.
+    let old = AcpClient::new(rt.handle(), fake_def("stream", &log1, 0), test_config(&dir));
+    assert!(old.prompt("hello"));
+    wait_for(&old, Duration::from_secs(15));
+    let old_pid = old.pid().expect("old agent spawned");
+    assert!(!pid_dead(old_pid), "old agent live before switch");
+    // Confirm path (window.rs): graceful shutdown, then drop.
+    old.shutdown();
+    drop(old);
+    wait_pid_dead(old_pid, "old agent after confirmed switch");
+    // Next prompt spawns the new definition: different argv is logged.
+    let new = AcpClient::new(
+        rt.handle(),
+        fake_def_with("opencode-shape", &log2, opencode()),
+        test_config(&dir),
+    );
+    assert!(new.prompt("hello again"));
+    let events = wait_for(&new, Duration::from_secs(15));
+    assert_eq!(final_md_text(&events), "opencode ok");
+    let spawns = log_events(&log2, "spawn");
+    assert_eq!(spawns.len(), 1);
+    let argv: Vec<String> = spawns[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(argv.iter().any(|a| a == "opencode-shape"), "{argv:?}");
+    assert!(spawns[0]["pid"].as_u64().unwrap() != old_pid as u64);
+    drop(new);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}

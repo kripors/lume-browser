@@ -392,6 +392,74 @@ function restorePlaceholder() {
   inputEl.placeholder = `Message ${agentName()}…`;
 }
 
+// Empty state + composer placeholder name the picked agent (E3).
+function updateAgentChrome(name) {
+  const heading = $("empty-heading");
+  const body = $("empty-body");
+  if (heading) heading.textContent = `Chat with ${name}`;
+  if (body) {
+    body.textContent = `Ask ${name} to look at or change the page you're viewing. It only starts when you send your first message.`;
+  }
+  if (!starting) restorePlaceholder();
+}
+
+// Picker options render from the host's AgentDef registry list, so
+// options and definitions cannot drift. The host owns the active id:
+// an AgentList for a different agent than a pending switch is the
+// revert render (bar stays); for the pending target it is the
+// confirmation render (bar hides).
+let switchPendingTo = null;
+function renderAgentList(event) {
+  if (!pickerEl) return;
+  while (pickerEl.firstChild) pickerEl.removeChild(pickerEl.firstChild);
+  for (const opt of event.options || []) {
+    const el = document.createElement("option");
+    el.value = opt.id;
+    el.textContent = opt.name;
+    pickerEl.appendChild(el);
+  }
+  pickerEl.value = event.active_id || "";
+  const opt = pickerEl.selectedOptions && pickerEl.selectedOptions[0];
+  if (opt) updateAgentChrome(opt.textContent);
+  if (switchPendingTo && event.active_id === switchPendingTo) {
+    hideSwitchBar();
+  }
+  applyHeaderDisabled();
+}
+
+function hideSwitchBar() {
+  const bar = $("switch-bar");
+  if (bar) bar.hidden = true;
+  switchPendingTo = null;
+}
+
+function showSwitchWarning(event) {
+  const bar = $("switch-bar");
+  if (!bar) return;
+  const text = $("switch-bar-text");
+  if (text) {
+    text.textContent =
+      "Start a new conversation with the picked agent? The current conversation will end.";
+  }
+  const keep = $("switch-keep");
+  if (keep) keep.textContent = `Keep ${event.from_name || ""}`;
+  bar.hidden = false;
+  switchPendingTo = event.to_id || null;
+  const start = $("switch-start");
+  if (start) start.focus();
+}
+
+function cancelSwitch() {
+  hideSwitchBar();
+  send({ type: "cancel_switch" });
+  if (pickerEl) pickerEl.focus();
+}
+
+window.__lume_switch_bar_present = () => {
+  const bar = $("switch-bar");
+  return !!(bar && !bar.hidden);
+};
+
 // Header states: while starting/running the picker carries the real
 // disabled attribute (reason on wrapper title + describedby span)
 // and new-conversation goes aria-disabled with appended tooltip.
@@ -768,15 +836,15 @@ function imeActiveNow(e) {
 }
 
 // Esc priority (UI-SPEC): IME composition first (Esc belongs to the
-// input method), then the agent-switch bar (04-06 — present bar means
-// Esc cancels the switch, never closes), then the card only when
-// focus is inside it (handled above), else close the panel. Esc
-// never stops a running reply.
+// input method), then the agent-switch bar (present bar: Esc cancels
+// the switch back to the picker and never closes), then the card
+// only when focus is inside it (handled above), else close the
+// panel. Esc never stops a running reply.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || imeActiveNow(e)) return;
   if (typeof dragState !== "undefined" && dragState) return;
-  const bar = document.getElementById("switch-bar");
-  if ((bar && !bar.hidden) || (window.__lume_switch_bar_present && window.__lume_switch_bar_present())) {
+  if (window.__lume_switch_bar_present && window.__lume_switch_bar_present()) {
+    cancelSwitch();
     return;
   }
   if (cardEl.contains(document.activeElement)) return;
@@ -895,6 +963,12 @@ window.__lume_receive = (event) => {
       }
       break;
     }
+    case "agent_list":
+      renderAgentList(event);
+      break;
+    case "switch_warning":
+      showSwitchWarning(event);
+      break;
     case "summary_requested":
       appendUserBubble("Summarize this page", event.chip_label || chipLabel);
       setStuck(true);
@@ -943,10 +1017,23 @@ if (closePanelBtn) {
   });
 }
 if (pickerEl) {
-  // Switching agents lands in 04-06; until then the single option
-  // cannot change, and the picker is disabled while busy anyway.
+  // The host decides silent switch vs warning bar and owns the
+  // active id; it answers with AgentList (revert or confirm).
   pickerEl.addEventListener("change", () => {
-    pickerEl.selectedIndex = 0;
+    send({ type: "pick_agent", id: pickerEl.value });
+  });
+}
+const switchStartBtn = $("switch-start");
+if (switchStartBtn) {
+  switchStartBtn.addEventListener("click", () => {
+    hideSwitchBar();
+    send({ type: "confirm_switch" });
+  });
+}
+const switchKeepBtn = $("switch-keep");
+if (switchKeepBtn) {
+  switchKeepBtn.addEventListener("click", () => {
+    cancelSwitch();
   });
 }
 inputEl.addEventListener("compositionstart", () => { composing = true; });

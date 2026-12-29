@@ -55,6 +55,21 @@ body {
   color: var(--text); font: inherit; padding: 0 4px;
 }
 #new-conversation-btn[aria-disabled="true"] { opacity: 0.35; }
+#switch-bar {
+  flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: var(--secondary); border-bottom: 1px solid var(--separator);
+  padding: 8px 16px;
+}
+#switch-bar[hidden] { display: none; }
+#switch-bar-text { flex: 1 1 140px; }
+#switch-start {
+  height: 28px; border-radius: 6px; border: 1px solid var(--separator);
+  background: var(--secondary); color: var(--text); font: inherit; padding: 0 10px;
+}
+#switch-keep {
+  height: 28px; border-radius: 6px; border: none; background: none;
+  color: var(--text); font: inherit; padding: 0 6px;
+}
 .icon-btn {
   width: 28px; height: 28px; flex: none;
   display: flex; align-items: center; justify-content: center;

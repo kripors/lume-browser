@@ -501,6 +501,11 @@ struct State {
     panel_early: Vec<String>,
     panel_width: f64,
     acp_client: Option<crate::acp::client::AcpClient>,
+    /// (id, display name) of the agent the live `acp_client` was
+    /// spawned with: text emitted for that client's in-flight events
+    /// keeps naming that agent, never a newly picked one.
+    acp_client_agent: Option<(&'static str, &'static str)>,
+    agent_picker: AgentPickerState,
     acp_runs: AcpRunTracker,
     /// Last prompt that failed to launch (retry-and-send source).
     last_failed_prompt: Option<(String, super::bridge::TurnKind)>,
@@ -597,6 +602,78 @@ impl AcpRunTracker {
         self.sent = 0;
         self.done = 0;
         leftovers
+    }
+}
+
+/// Picker/switch bookkeeping (host-owned; the panel select is only a
+/// mirror). Silent switch only with a really empty conversation: no
+/// messages (a failed first message counts) and no live session.
+#[derive(Clone, PartialEq, Eq)]
+struct AgentPickerState {
+    active_id: String,
+    pending_id: Option<String>,
+    has_messages: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PickOutcome {
+    Silent(String),
+    Warn { from: String, to: String },
+    RejectRunning,
+    Same,
+    Unknown,
+}
+
+impl AgentPickerState {
+    fn new() -> Self {
+        Self {
+            active_id: "claude".to_string(),
+            pending_id: None,
+            has_messages: false,
+        }
+    }
+
+    fn pick(
+        &mut self,
+        target: &str,
+        known: bool,
+        live_session: bool,
+        running: bool,
+    ) -> PickOutcome {
+        if !known {
+            return PickOutcome::Unknown;
+        }
+        if target == self.active_id {
+            return PickOutcome::Same;
+        }
+        if running {
+            self.pending_id = None;
+            return PickOutcome::RejectRunning;
+        }
+        if !self.has_messages && !live_session {
+            self.active_id = target.to_string();
+            self.pending_id = None;
+            return PickOutcome::Silent(target.to_string());
+        }
+        self.pending_id = Some(target.to_string());
+        PickOutcome::Warn {
+            from: self.active_id.clone(),
+            to: target.to_string(),
+        }
+    }
+
+    /// Confirm the warning bar: the picked agent becomes active and
+    /// the old conversation's bookkeeping is dropped. Returns the
+    /// new active id when a switch was pending.
+    fn confirm(&mut self) -> Option<String> {
+        let to = self.pending_id.take()?;
+        self.active_id = to.clone();
+        self.has_messages = false;
+        Some(to)
+    }
+
+    fn cancel_pending(&mut self) -> bool {
+        self.pending_id.take().is_some()
     }
 }
 
@@ -794,15 +871,20 @@ fn error_card_data(
     None
 }
 
-fn agent_def_for_window() -> crate::acp::agent::AgentDef {
+/// The definition for a picker id (registry row), with the debug
+/// fake command substituted when LUME_ACP_FAKE is set: the picked
+/// agent's recipe/rule/name stay, only the command is the fixture.
+fn agent_def_for_id(id: &str) -> crate::acp::agent::AgentDef {
+    let base =
+        crate::acp::agent::agent_def_by_id(id).unwrap_or_else(crate::acp::agent::claude_code);
     #[cfg(debug_assertions)]
     if let Ok(path) = std::env::var("LUME_ACP_FAKE")
         && std::path::Path::new(&path).is_absolute()
     {
-        return crate::acp::agent::env_fake_agent_def(&path, &crate::acp::agent::claude_code());
+        return crate::acp::agent::env_fake_agent_def(&path, &base);
     }
     #[allow(unreachable_code)]
-    crate::acp::agent::claude_code()
+    base
 }
 
 impl Shared {
@@ -827,6 +909,8 @@ impl Shared {
             panel_early: Vec::new(),
             panel_width: PANEL_DEFAULT_WIDTH,
             acp_client: None,
+            acp_client_agent: None,
+            agent_picker: AgentPickerState::new(),
             acp_runs: AcpRunTracker::default(),
             last_failed_prompt: None,
             runtime,
@@ -2574,8 +2658,8 @@ impl Shared {
     /// Emit the host-built error surface for a failure code: a card
     /// when the mapping has one, else the inline refusal line.
     fn emit_error(&self, code: &str, reason: Option<String>) {
-        let def = agent_def_for_window();
-        match error_card_data(code, reason, def.display_name, def.id) {
+        let (agent_id, agent_name) = self.current_agent();
+        match error_card_data(code, reason, agent_name, agent_id) {
             Some(card) => self.emit_panel(&super::panel_ipc::PanelEvent::ErrorCard {
                 kind: card.kind.to_string(),
                 heading: card.heading,
@@ -2585,12 +2669,114 @@ impl Shared {
             }),
             None => self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
                 text: format!(
-                    "{} refused this request. Try again later, or pick another agent above.",
-                    def.display_name
+                    "{agent_name} refused this request. Try again later, or pick another agent above."
                 ),
                 allow_line_id: None,
             }),
         }
+    }
+
+    /// (id, name) for text emitted now: the live client's agent when
+    /// one exists (its in-flight events keep its name), else the
+    /// picked agent.
+    fn current_agent(&self) -> (&'static str, &'static str) {
+        let state = self.0.lock().unwrap();
+        if let Some(agent) = state.acp_client_agent {
+            return agent;
+        }
+        let def = crate::acp::agent::agent_def_by_id(&state.agent_picker.active_id)
+            .unwrap_or_else(crate::acp::agent::claude_code);
+        (def.id, def.display_name)
+    }
+
+    /// Definition to spawn next: the picked agent (fake-wrapped in
+    /// debug when LUME_ACP_FAKE is set).
+    fn active_agent_def(&self) -> crate::acp::agent::AgentDef {
+        let id = self.0.lock().unwrap().agent_picker.active_id.clone();
+        agent_def_for_id(&id)
+    }
+
+    fn emit_agent_list(&self) {
+        let active_id = self.0.lock().unwrap().agent_picker.active_id.clone();
+        let options = crate::acp::agent::agent_registry()
+            .iter()
+            .map(|def| super::panel_ipc::AgentOption {
+                id: def.id.to_string(),
+                name: def.display_name.to_string(),
+            })
+            .collect();
+        self.emit_panel(&super::panel_ipc::PanelEvent::AgentList { options, active_id });
+    }
+
+    /// Picker change: host re-checks running state (the disabled
+    /// picker is UI only). Silent when the conversation is really
+    /// empty, warning bar otherwise; mid-turn picks are rejected.
+    fn pick_agent(&self, id: String) {
+        let known = crate::acp::agent::agent_def_by_id(&id).is_some();
+        let outcome = {
+            let mut state = self.0.lock().unwrap();
+            let live_session = state
+                .acp_client
+                .as_ref()
+                .is_some_and(|client| !client.is_ended());
+            let running = state.acp_runs.running();
+            state.agent_picker.pick(&id, known, live_session, running)
+        };
+        match outcome {
+            PickOutcome::Warn { from, to } => {
+                let name_of = |agent_id: &str| {
+                    crate::acp::agent::agent_def_by_id(agent_id)
+                        .map(|def| def.display_name.to_string())
+                        .unwrap_or_default()
+                };
+                self.emit_panel(&super::panel_ipc::PanelEvent::SwitchWarning {
+                    from_name: name_of(&from),
+                    to_name: name_of(&to),
+                    from_id: from,
+                    to_id: to,
+                });
+                self.emit_agent_list();
+            }
+            // Silent applied (or rejected/same/unknown): the list
+            // event reverts/confirms the select host-side.
+            _ => self.emit_agent_list(),
+        }
+    }
+
+    /// Warning-bar confirmation: end the old process group (04-02
+    /// shutdown), clear the run tracker, the queued retry prompt and
+    /// D-03 answers (the client drop revokes its conversation), show
+    /// the new agent's empty state. No process starts until the
+    /// next message. The composer draft is panel-side and untouched.
+    fn confirm_agent_switch(&self) {
+        let confirmed = {
+            let mut state = self.0.lock().unwrap();
+            state.agent_picker.confirm()
+        };
+        let Some(_to) = confirmed else {
+            self.emit_agent_list();
+            return;
+        };
+        let client = {
+            let mut state = self.0.lock().unwrap();
+            state.acp_runs.reset();
+            state.last_failed_prompt = None;
+            state.acp_client_agent = None;
+            state.acp_client.take()
+        };
+        if let Some(client) = client {
+            client.shutdown();
+            drop(client);
+        }
+        self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
+        self.emit_agent_list();
+        self.emit_gate_waiting(false);
+        self.emit_summarize_state();
+    }
+
+    fn cancel_agent_switch(&self) {
+        let _ = self.0.lock().unwrap().agent_picker.cancel_pending();
+        self.emit_agent_list();
     }
 
     fn emit_panel(&self, event: &super::panel_ipc::PanelEvent) {
@@ -2760,6 +2946,7 @@ impl Shared {
                 window.makeFirstResponder(Some(wv));
             }
             self.emit_panel(&super::panel_ipc::PanelEvent::PanelOpened);
+            self.emit_agent_list();
             // Reopen restarts the card/line 500 ms guard and re-shows
             // any pending card (60 s clock keeps running).
             self.restart_my_gate_guards();
@@ -2833,7 +3020,11 @@ impl Shared {
                 }
                 self.emit_chip();
                 self.emit_gate_state();
+                self.emit_agent_list();
             }
+            PanelCommand::PickAgent { id } => self.pick_agent(id),
+            PanelCommand::ConfirmSwitch => self.confirm_agent_switch(),
+            PanelCommand::CancelSwitch => self.cancel_agent_switch(),
             PanelCommand::AnswerPermission { pending_id, allow } => {
                 let (hub, conversation) = {
                     let state = self.0.lock().unwrap();
@@ -2875,7 +3066,7 @@ impl Shared {
                         self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
                             text: format!(
                                 "You allowed {} to change “{title}” in this conversation.",
-                                agent_def_for_window().display_name
+                                self.current_agent().1
                             ),
                             allow_line_id: None,
                         });
@@ -2894,6 +3085,9 @@ impl Shared {
                     let mut state = self.0.lock().unwrap();
                     state.acp_runs.reset();
                     state.last_failed_prompt = None;
+                    state.agent_picker.has_messages = false;
+                    state.agent_picker.pending_id = None;
+                    state.acp_client_agent = None;
                     state.acp_client.take()
                 };
                 // Graceful group shutdown on the client task (stdin
@@ -2949,6 +3143,9 @@ impl Shared {
             let mut state = self.0.lock().unwrap();
             state.acp_runs.reset();
             state.last_failed_prompt = None;
+            // Transcript stays visible on restart: messages remain.
+            state.agent_picker.pending_id = None;
+            state.acp_client_agent = None;
             state.acp_client.take()
         };
         if let Some(client) = client {
@@ -3014,6 +3211,9 @@ impl Shared {
         if private {
             return;
         }
+        // The panel already shows the user bubble: from here on the
+        // conversation has messages (even if this launch fails).
+        self.0.lock().unwrap().agent_picker.has_messages = true;
         let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
             self.emit_error("bridge_unavailable", None);
             return;
@@ -3066,6 +3266,7 @@ impl Shared {
             match state.acp_client.take() {
                 Some(existing) if !existing.is_ended() => Some(existing),
                 other => {
+                    state.acp_client_agent = None;
                     drop(other);
                     None
                 }
@@ -3204,6 +3405,7 @@ impl Shared {
             return;
         };
         let chip_label = chip.unwrap_or_else(|| "No page attached".into());
+        self.0.lock().unwrap().agent_picker.has_messages = true;
         let prompt_text = build_summary_prompt(&context, &system_language());
         let was_open = self.0.lock().unwrap().panel_open;
         if !was_open {
@@ -3243,9 +3445,14 @@ impl Shared {
         let workdir = crate::acp::agent::lume_workdir().ok()?;
         let wake: Option<Arc<dyn Fn() + Send + Sync>> =
             window_arc.map(|w| Arc::new(move || w.request_redraw()) as Arc<dyn Fn() + Send + Sync>);
+        let def = self.active_agent_def();
+        {
+            let mut state = self.0.lock().unwrap();
+            state.acp_client_agent = Some((def.id, def.display_name));
+        }
         Some(crate::acp::client::AcpClient::new(
             runtime,
-            agent_def_for_window(),
+            def,
             AcpConfig {
                 workdir,
                 bridge_socket: socket.to_path_buf(),
@@ -3380,8 +3587,7 @@ impl Shared {
                 continue;
             }
             if let AcpEvent::AgentExited { .. } = &ev {
-                let def = agent_def_for_window();
-                let card = crash_card_data(def.display_name);
+                let card = crash_card_data(self.current_agent().1);
                 self.emit_panel(&super::panel_ipc::PanelEvent::ErrorCard {
                     kind: card.kind.to_string(),
                     heading: card.heading,
@@ -3399,11 +3605,7 @@ impl Shared {
             {
                 let plain = crate::acp::markdown::plain_text_of(nodes);
                 let collapsed: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-                Some(format!(
-                    "{} replied. {}",
-                    agent_def_for_window().display_name,
-                    collapsed
-                ))
+                Some(format!("{} replied. {}", self.current_agent().1, collapsed))
             } else {
                 None
             };
@@ -3448,6 +3650,7 @@ impl Shared {
             let (client, leftovers) = {
                 let mut state = self.0.lock().unwrap();
                 let leftovers = state.acp_runs.take_leftovers_reset();
+                state.acp_client_agent = None;
                 (state.acp_client.take(), leftovers)
             };
             if let Some(client) = client {
@@ -3507,7 +3710,7 @@ impl Shared {
         {
             self.emit_panel(&super::panel_ipc::PanelEvent::PermissionAsked {
                 pending_id,
-                agent: agent_def_for_window().display_name.to_string(),
+                agent: self.current_agent().1.to_string(),
                 verb: gate_verb(&tool),
                 tab_title: title,
                 host,
@@ -3532,7 +3735,7 @@ impl Shared {
         if notifications.is_empty() {
             return;
         }
-        let agent = agent_def_for_window().display_name.to_string();
+        let agent = self.current_agent().1.to_string();
         for n in notifications {
             match n {
                 super::bridge::GateNotification::Asked {
@@ -4858,6 +5061,56 @@ mod tests {
         assert!(tracker.new_line_pending, "caller keeps the fresh-line flag");
         // Idle terminal (no outstanding prompt) is never suppressed.
         assert!(!tracker.on_terminal());
+    }
+
+    #[test]
+    fn picker_silent_warn_cancel_confirm_and_running_reject() {
+        let mut picker = AgentPickerState::new();
+        assert_eq!(picker.active_id, "claude");
+        // Unknown id and same-id never switch.
+        assert_eq!(
+            picker.pick("agy", false, false, false),
+            PickOutcome::Unknown
+        );
+        assert_eq!(picker.pick("claude", true, false, false), PickOutcome::Same);
+        // Silent: empty conversation, no live session.
+        assert_eq!(
+            picker.pick("codex", true, false, false),
+            PickOutcome::Silent("codex".into())
+        );
+        assert_eq!(picker.active_id, "codex");
+        assert_eq!(picker.confirm(), None, "nothing pending after silent");
+        // With messages: warning, active unchanged until confirm.
+        picker.has_messages = true;
+        assert_eq!(
+            picker.pick("opencode", true, true, false),
+            PickOutcome::Warn {
+                from: "codex".into(),
+                to: "opencode".into()
+            }
+        );
+        assert_eq!(picker.active_id, "codex");
+        // Cancel keeps the session and drops the pending switch.
+        assert!(picker.cancel_pending());
+        assert_eq!(picker.active_id, "codex");
+        assert!(picker.has_messages);
+        // A live session alone (no messages) still warns.
+        picker.has_messages = false;
+        assert!(matches!(
+            picker.pick("opencode", true, true, false),
+            PickOutcome::Warn { .. }
+        ));
+        assert_eq!(picker.confirm(), Some("opencode".to_string()));
+        assert_eq!(picker.active_id, "opencode");
+        assert!(!picker.has_messages, "confirm clears the old conversation");
+        // Mid-turn picks are rejected host-side and clear any pending.
+        picker.has_messages = true;
+        assert_eq!(
+            picker.pick("claude", true, true, true),
+            PickOutcome::RejectRunning
+        );
+        assert_eq!(picker.active_id, "opencode");
+        assert_eq!(picker.pending_id, None);
     }
 
     #[test]

@@ -43,6 +43,23 @@ pub enum PanelCommand {
     ResizePanel {
         width: f64,
     },
+    /// Agent picker changed (host decides silent switch vs the
+    /// switch warning bar; the picker is not authoritative).
+    PickAgent {
+        id: String,
+    },
+    /// Warning-bar confirmation: end the current agent process
+    /// group and start the picked agent's conversation.
+    ConfirmSwitch,
+    /// Warning-bar cancel (Keep button or Esc): keep the conversation.
+    CancelSwitch,
+}
+
+/// One picker option, rendered from the host's AgentDef registry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentOption {
+    pub id: String,
+    pub name: String,
 }
 
 /// Host -> panel events, pushed via `evaluate_script`.
@@ -129,6 +146,20 @@ pub enum PanelEvent {
     /// moves focus to the message list.
     SummaryRequested {
         chip_label: String,
+    },
+    /// Picker options + the active agent (panel open, after any
+    /// pick/confirm/cancel). The select renders from this list.
+    AgentList {
+        options: Vec<AgentOption>,
+        active_id: String,
+    },
+    /// Inline switch warning: the conversation has messages, so the
+    /// switch needs confirmation before anything ends.
+    SwitchWarning {
+        from_id: String,
+        to_id: String,
+        from_name: String,
+        to_name: String,
     },
 }
 
