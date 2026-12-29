@@ -20,6 +20,15 @@ let pendingId = null;
 let chipLabel = tr("No page attached");
 const cardEl = $("permission-card");
 const chipEl = $("context-chip");
+const readonlyBtn = $("readonly-toggle");
+const activityBtn = $("activity-btn");
+const statusEl = $("agent-status");
+const auditView = $("audit-view");
+let readOnly = false;
+let controlKnown = false;
+let agentState = "hidden";
+let auditOpen = false;
+let auditEntries = [];
 let thinkingEl = null;
 let startingEl = null;
 let composing = false;
@@ -1020,19 +1029,77 @@ function cleanCardText(s, limit) {
 
 let announcedCardId = null;
 
+// Non-tab card wordings. Keys are the action kind from the host contract;
+// each value holds English i18n keys so tr() translates them in place.
+const CARD_KINDS = {
+  wake: {
+    heading: "Let {agent} open a sleeping tab?",
+    body: "{agent} wants to open a sleeping tab: “{title}”{host}.",
+    allow: "Open the tab",
+    deny: "Don't open",
+  },
+  submit: {
+    heading: "Let {agent} submit this form?",
+    body: "{agent} wants to submit a form in “{title}”{host}.",
+    allow: "Allow once",
+    deny: "Don't allow",
+  },
+  pay: {
+    heading: "Let {agent} pay?",
+    body: "{agent} wants to pay in “{title}”{host}.",
+    allow: "Allow once",
+    deny: "Don't allow",
+  },
+  delete: {
+    heading: "Let {agent} delete?",
+    body: "{agent} wants to delete something in “{title}”{host}.",
+    allow: "Allow once",
+    deny: "Don't allow",
+  },
+  send: {
+    heading: "Let {agent} send this?",
+    body: "{agent} wants to send something in “{title}”{host}.",
+    allow: "Allow once",
+    deny: "Don't allow",
+  },
+};
+
 function showCard(event) {
   pendingId = event.pending_id;
-  const heading = tr("Let {agent} change this tab?", { agent: event.agent });
-  const host = cleanCardText(event.host, 40);
-  const body = tr(
-    "{agent} wants to {verb} in “{title}”{host}. Allow changes to this tab for this conversation?",
-    {
-      agent: event.agent,
-      verb: event.verb,
-      title: cleanCardText(event.tab_title, 40),
-      host: host && ` (${host})`,
-    }
-  );
+  const kind = Object.prototype.hasOwnProperty.call(CARD_KINDS, event.kind) ? event.kind : "tab";
+  const agent = cleanCardText(event.agent, 40);
+  const title = cleanCardText(event.tab_title, 40);
+  const hostName = cleanCardText(event.host, 40);
+  const host = hostName && ` (${hostName})`;
+  let heading;
+  let body;
+  let allowLabel;
+  let denyLabel;
+  if (kind === "tab") {
+    heading = tr("Let {agent} change this tab?", { agent });
+    body = tr(
+      "{agent} wants to {verb} in “{title}”{host}. Allow changes to this tab for this conversation?",
+      { agent, verb: event.verb, title, host }
+    );
+    allowLabel = tr("Allow in this conversation");
+    denyLabel = tr("Don't allow");
+  } else {
+    const words = CARD_KINDS[kind];
+    heading = tr(words.heading, { agent });
+    body = tr(words.body, { agent, title, host });
+    // The element's label comes from the page, so keep it quoted on its
+    // own line: it must never read like Lume's own sentence.
+    const target = cleanCardText(event.target, 60);
+    if (target) body += `\n“${target}”`;
+    allowLabel = tr(words.allow);
+    denyLabel = tr(words.deny);
+  }
+  const rememberBtn = $("permission-remember");
+  const showRemember = !!(event.can_remember && kind !== "tab" && kind !== "wake");
+  rememberBtn.hidden = !showRemember;
+  rememberBtn.textContent = tr("Allow until this task ends");
+  $("permission-allow").textContent = allowLabel;
+  $("permission-deny").textContent = denyLabel;
   $("permission-heading").textContent = heading;
   $("permission-body").textContent = body;
   cardEl.hidden = false;
@@ -1061,20 +1128,21 @@ function hideCard() {
   if (move) inputEl.focus();
 }
 
-function answerCard(allow, ev) {
+function answerCard(allow, ev, remember) {
   if (pendingId == null) return;
   const keyboard = !ev || ev.detail === 0;
   focusComposerAfterAnswer = keyboard && cardEl.contains(document.activeElement);
-  send({ type: "answer_permission", pending_id: pendingId, allow });
+  send({ type: "answer_permission", pending_id: pendingId, allow, remember: !!remember });
 }
 
-$("permission-allow").addEventListener("click", (e) => answerCard(true, e));
-$("permission-deny").addEventListener("click", (e) => answerCard(false, e));
+$("permission-allow").addEventListener("click", (e) => answerCard(true, e, false));
+$("permission-remember").addEventListener("click", (e) => answerCard(true, e, true));
+$("permission-deny").addEventListener("click", (e) => answerCard(false, e, false));
 cardEl.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && pendingId != null && !imeActiveNow(e)) {
     e.preventDefault();
     focusComposerAfterAnswer = true;
-    send({ type: "answer_permission", pending_id: pendingId, allow: false });
+    send({ type: "answer_permission", pending_id: pendingId, allow: false, remember: false });
   }
 });
 
@@ -1095,6 +1163,11 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (cardEl.contains(document.activeElement)) return;
+  if (auditOpen) {
+    e.preventDefault();
+    closeAudit(true);
+    return;
+  }
   if (homeTab == null) send({ type: "close_panel" });
 });
 document.addEventListener("compositionstart", () => { composing = true; });
@@ -1318,6 +1391,22 @@ window.__lume_receive = (event) => {
     case "permission_resolved":
       hideCard();
       break;
+    case "read_only_state":
+      if (!controlKnown) {
+        controlKnown = true;
+        readonlyBtn.hidden = false;
+        activityBtn.hidden = false;
+      }
+      readOnly = !!event.on;
+      applyReadOnly();
+      break;
+    case "agent_status":
+      onAgentStatus(event);
+      break;
+    case "audit_log":
+      auditEntries = Array.isArray(event.entries) ? event.entries : [];
+      renderAudit();
+      break;
     case "gate_waiting":
       gateWaiting = !!event.waiting;
       if (!gateWaiting) hideCard();
@@ -1456,6 +1545,181 @@ inputEl.addEventListener("input", () => {
   updateMentions();
 });
 inputEl.addEventListener("blur", hideMentions);
+
+// ---- read-only, agent status, activity log (05-02) ----
+
+function applyReadOnly() {
+  readonlyBtn.setAttribute("aria-pressed", String(readOnly));
+}
+
+function setStatusButton(btn, visible) {
+  btn.hidden = !visible;
+}
+
+function onAgentStatus(event) {
+  const next = event.state === "working" || event.state === "paused" ? event.state : "hidden";
+  const changed = next !== agentState;
+  agentState = next;
+  if (next === "hidden") {
+    statusEl.hidden = true;
+    return;
+  }
+  statusEl.hidden = false;
+  const working = next === "working";
+  const tabEl = $("agent-status-tab");
+  const stepEl = $("agent-status-step");
+  if (working) {
+    const tab = cleanCardText(event.tab, 60);
+    tabEl.textContent = tab ? tr("Working in {tab}", { tab }) : tr("Agent is working");
+    const step = cleanCardText(event.step, 80);
+    stepEl.textContent = step;
+    stepEl.hidden = !step;
+  } else {
+    tabEl.textContent = tr("Paused. You are in control.");
+    stepEl.textContent = "";
+    stepEl.hidden = true;
+  }
+  setStatusButton($("status-pause"), working);
+  setStatusButton($("status-takeover"), working);
+  setStatusButton($("status-continue"), !working);
+  // State changes are announced politely; step text changes are not.
+  if (changed) {
+    announcePolite(tr(working ? "Agent is working" : "Paused. You are in control."));
+  }
+}
+
+function auditActionText(action, target) {
+  const what = cleanCardText(target, 60);
+  const map = {
+    click: ["clicked {target}", "clicked an element"],
+    type: ["typed in {target}", "typed text"],
+    navigate: ["opened a page"],
+    back: ["went back"],
+    forward: ["went forward"],
+    create_tab: ["opened a new tab"],
+    close_tab: ["closed a tab"],
+    submit: ["submitted {target}", "submitted a form"],
+    pay: ["tried to pay {target}", "tried to pay"],
+    delete: ["deleted {target}", "deleted something"],
+    send: ["sent {target}", "sent a message"],
+    wake: ["woke a sleeping tab"],
+  };
+  const hit = Object.prototype.hasOwnProperty.call(map, action) ? map[action] : null;
+  if (!hit) return tr("did something on the page");
+  if (hit.length > 1 && what) return tr(hit[0], { target: `“${what}”` });
+  return tr(hit[hit.length - 1]);
+}
+
+function auditDecisionText(decision) {
+  if (!decision || decision === "none") return "";
+  const map = {
+    allowed_once: "You allowed it once",
+    allowed_task: "You allowed it until this task ends",
+    allowed_tab: "You allowed this tab",
+    denied: "You said no",
+    expired: "You did not answer in time",
+    cancelled: "Cancelled",
+    refused: "Refused",
+  };
+  return tr(Object.prototype.hasOwnProperty.call(map, decision) ? map[decision] : "No decision recorded");
+}
+
+function auditOutcomeText(outcome) {
+  if (!outcome) return "";
+  const map = { ok: "It worked", failed: "It failed", unfinished: "It did not finish" };
+  return tr(Object.prototype.hasOwnProperty.call(map, outcome) ? map[outcome] : "Ending not recorded");
+}
+
+function auditPlaceText(tab, host) {
+  const t = cleanCardText(tab, 40);
+  const h = cleanCardText(host, 40);
+  if (t && h) return tr("in “{tab}” on {host}", { tab: t, host: h });
+  if (t) return tr("in “{tab}”", { tab: t });
+  if (h) return tr("on {host}", { host: h });
+  return tr("in a tab");
+}
+
+function renderAudit() {
+  const list = $("audit-list");
+  list.textContent = "";
+  let lastDay = null;
+  for (const entry of auditEntries) {
+    const ms = Number(entry.time_ms);
+    const hasTime = Number.isFinite(ms) && ms > 0;
+    if (hasTime) {
+      const day = dayLabel(ms);
+      if (day && day !== lastDay) {
+        lastDay = day;
+        const label = document.createElement("div");
+        label.className = "audit-day-label";
+        label.textContent = day;
+        list.appendChild(label);
+      }
+    }
+    const row = document.createElement("div");
+    row.className = "audit-entry";
+    const top = document.createElement("div");
+    top.className = "audit-entry-top";
+    const agent = document.createElement("span");
+    agent.className = "audit-agent";
+    agent.textContent = cleanCardText(entry.agent, 40) || tr("Agent");
+    const time = document.createElement("span");
+    time.textContent = hasTime
+      ? new Date(ms).toLocaleTimeString(document.documentElement.lang, {
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : "";
+    top.appendChild(agent);
+    top.appendChild(time);
+    const action = document.createElement("div");
+    action.className = "audit-action";
+    action.textContent = auditActionText(entry.action, entry.target);
+    const place = document.createElement("div");
+    place.className = "audit-place";
+    place.textContent = auditPlaceText(entry.tab, entry.host);
+    row.appendChild(top);
+    row.appendChild(action);
+    row.appendChild(place);
+    const resultLines = [auditDecisionText(entry.decision), auditOutcomeText(entry.outcome)].filter(Boolean);
+    if (resultLines.length) {
+      const result = document.createElement("div");
+      result.className = "audit-result";
+      result.textContent = resultLines.join(" · ");
+      row.appendChild(result);
+    }
+    list.appendChild(row);
+  }
+  $("audit-empty").hidden = auditEntries.length > 0;
+}
+
+function openAudit() {
+  if (auditOpen) return;
+  auditOpen = true;
+  auditView.hidden = false;
+  renderAudit();
+  send({ type: "open_audit" });
+  $("audit-close").focus();
+}
+
+function closeAudit(returnFocus) {
+  if (!auditOpen) return;
+  auditOpen = false;
+  auditView.hidden = true;
+  send({ type: "close_audit" });
+  if (returnFocus) activityBtn.focus();
+}
+
+applyReadOnly();
+readonlyBtn.addEventListener("click", () => {
+  send({ type: "set_read_only", on: !readOnly });
+});
+activityBtn.addEventListener("click", openAudit);
+$("audit-close").addEventListener("click", () => closeAudit(true));
+$("status-pause").addEventListener("click", () => send({ type: "pause_agent" }));
+$("status-takeover").addEventListener("click", () => send({ type: "take_over_agent" }));
+$("status-continue").addEventListener("click", () => send({ type: "resume_agent" }));
+$("status-stop").addEventListener("click", () => send({ type: "stop" }));
 
 // ---- drag-resize (host owns stored width + clamp; panel only reports) ----
 // Pointer capture keeps move/up coming to the handle; blur/pointercancel
