@@ -9,9 +9,19 @@
 <body>
   <div id="resize-handle" aria-hidden="true"></div>
   <div id="panel-head">
-    <span id="panel-title">Agent chat</span>
+    <span id="agent-picker-wrap">
+      <label class="visually-hidden" for="agent-picker">Agent</label>
+      <select id="agent-picker" aria-describedby="agent-picker-reason">
+        <option value="claude" selected>Claude Code</option>
+      </select>
+    </span>
+    <span id="agent-picker-reason" class="visually-hidden"></span>
+    <span class="head-spacer"></span>
     <button class="icon-btn" id="new-conversation-btn" aria-label="New conversation" title="New conversation">
       <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    </button>
+    <button class="icon-btn" id="close-panel-btn" aria-label="Close agent chat" title="Close agent chat (Esc)">
+      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 3l10 10M13 3L3 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
     </button>
   </div>
   <div id="messages-wrap">
@@ -23,7 +33,7 @@
     </div>
     <button id="jump-latest" type="button" hidden>Jump to latest</button>
   </div>
-  <div id="permission-card" hidden aria-live="assertive">
+  <div id="permission-card" hidden role="group" aria-labelledby="permission-heading">
     <div id="permission-heading"></div>
     <div id="permission-body"></div>
     <div id="permission-buttons">
@@ -40,6 +50,7 @@
     </button>
   </div>
   <div id="live-polite" class="visually-hidden" role="status"></div>
+  <div id="card-live" class="visually-hidden" aria-live="assertive"></div>
   <script src="lume://chrome/panel.js"></script>
 </body>
 </html>

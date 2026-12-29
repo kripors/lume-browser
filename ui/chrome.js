@@ -18,6 +18,7 @@ const externalPill = $("external-pill");
 const chatBtn = $("chat-btn");
 const summarizeBtn = $("summarize-btn");
 const summarizeReason = $("summarize-reason");
+const chatReason = $("chat-reason");
 const waitingDot = $("waiting-dot");
 let panelOpen = false;
 let panelWaiting = false;
@@ -56,8 +57,10 @@ function applyPrivate(isPrivate) {
     if (isPrivate) {
       chatBtn.setAttribute("aria-pressed", "false");
       chatBtn.title = "Agent chat is not available in a private window";
+      if (chatReason) chatReason.textContent = "Agent chat is not available in a private window";
     } else if (!chatBtn.title || chatBtn.title.startsWith("Agent chat is not")) {
       chatBtn.title = "Agent chat (⌘⇧A)";
+      if (chatReason) chatReason.textContent = "";
     }
   }
 }

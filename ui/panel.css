@@ -44,10 +44,17 @@ body {
   clip: rect(0 0 0 0); white-space: nowrap;
 }
 #panel-head {
-  flex: none; display: flex; align-items: center; justify-content: space-between;
+  flex: none; display: flex; align-items: center; gap: 4px;
   padding: 8px 16px; border-bottom: 1px solid var(--separator); min-height: 44px;
 }
-#panel-title { font-size: 13px; font-weight: 600; }
+.head-spacer { flex: 1; min-width: 4px; }
+#agent-picker-wrap { min-width: 0; }
+#agent-picker {
+  height: 28px; max-width: 100%; border-radius: 6px;
+  border: 1px solid var(--separator); background: var(--secondary);
+  color: var(--text); font: inherit; padding: 0 4px;
+}
+#new-conversation-btn[aria-disabled="true"] { opacity: 0.35; }
 .icon-btn {
   width: 28px; height: 28px; flex: none;
   display: flex; align-items: center; justify-content: center;
@@ -151,6 +158,8 @@ body {
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
   .tool-line svg.spin, .tool-group-head svg.spin { animation: none; }
+  .stream-caret { animation: none; }
+  * { transition: none !important; scroll-behavior: auto !important; }
 }
 svg.destructive { color: var(--destructive); }
 .failed-word { color: var(--destructive); }
@@ -160,7 +169,7 @@ svg.destructive { color: var(--destructive); }
   border-top: 1px solid var(--separator);
 }
 #composer-input {
-  flex: 1; min-width: 0; max-height: 120px; min-height: 36px; resize: none;
+  flex: 1; min-width: 0; max-height: 120px; min-height: 36px; overflow-y: auto; resize: none;
   background: var(--secondary); color: var(--text);
   border: 1px solid var(--separator); border-radius: 6px;
   padding: 8px; font: inherit;

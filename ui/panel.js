@@ -351,13 +351,21 @@ function appendUserBubble(text, frozenChip) {
   return turn;
 }
 
+function announcePolite(text) {
+  const live = $("live-polite");
+  if (live && text) live.textContent = text;
+}
+
+// Thread lines carry no live role of their own: the message list is
+// aria-live=off and the single polite region above announces status
+// and system lines exactly once (no double announcement).
 function appendStatus(text, isError) {
   hideEmpty();
   const el = document.createElement("div");
   el.className = "status-line" + (isError ? " error" : "");
-  el.setAttribute("role", "status");
   el.textContent = text;
   messagesEl.appendChild(el);
+  announcePolite(text);
   afterAppend();
   return el;
 }
@@ -369,10 +377,47 @@ function clearThinking() {
   }
 }
 
+const pickerEl = $("agent-picker");
+const pickerWrapEl = $("agent-picker-wrap");
+const pickerReasonEl = $("agent-picker-reason");
+const newConvBtn = $("new-conversation-btn");
+let starting = false;
+
+function agentName() {
+  const opt = pickerEl && pickerEl.selectedOptions && pickerEl.selectedOptions[0];
+  return opt ? opt.textContent : "Claude Code";
+}
+
+function restorePlaceholder() {
+  inputEl.placeholder = `Message ${agentName()}…`;
+}
+
+// Header states: while starting/running the picker carries the real
+// disabled attribute (reason on wrapper title + describedby span)
+// and new-conversation goes aria-disabled with appended tooltip.
+function applyHeaderDisabled() {
+  const busy = running || starting;
+  if (pickerEl) pickerEl.disabled = busy;
+  const reason = busy ? "Stop the current reply before switching agent" : "";
+  if (pickerWrapEl) pickerWrapEl.title = reason;
+  if (pickerReasonEl) pickerReasonEl.textContent = reason;
+  if (newConvBtn) {
+    newConvBtn.setAttribute("aria-disabled", busy ? "true" : "false");
+    newConvBtn.title = busy
+      ? "New conversation — wait for the current reply to finish"
+      : "New conversation";
+  }
+}
+
 function clearStarting() {
   if (startingEl) {
     startingEl.remove();
     startingEl = null;
+  }
+  if (starting) {
+    starting = false;
+    restorePlaceholder();
+    applyHeaderDisabled();
   }
 }
 
@@ -445,10 +490,14 @@ function renderErrorCard(event) {
 
 function showStarting(text) {
   clearThinking();
+  starting = true;
+  inputEl.placeholder = `Starting ${agentName()}…`;
+  applyHeaderDisabled();
   if (!startingEl) {
     startingEl = appendStatus(text, false);
   } else {
     startingEl.textContent = text;
+    announcePolite(text);
   }
   afterAppend();
 }
@@ -630,6 +679,7 @@ function setRunning(next) {
     "aria-label",
     stopping ? "Stopping…" : running ? "Stop reply" : "Send"
   );
+  applyHeaderDisabled();
 }
 
 let errorCardPresent = false;
@@ -649,13 +699,36 @@ function applyGateWaiting() {
   }
 }
 
+// Defence in depth over the host snapshot: strip control/bidi
+// characters, collapse whitespace, cut at 40 chars + ellipsis.
+function cleanCardText(s, limit) {
+  const cleaned = String(s == null ? "" : s)
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = [...cleaned];
+  return chars.length > limit ? chars.slice(0, limit).join("") + "…" : cleaned;
+}
+
+let announcedCardId = null;
+
 function showCard(event) {
   pendingId = event.pending_id;
-  $("permission-heading").textContent = `Let ${event.agent} change this tab?`;
-  $("permission-body").textContent =
-    `${event.agent} wants to ${event.verb} in “${event.tab_title}” (${event.host}). ` +
+  const heading = `Let ${event.agent} change this tab?`;
+  const body =
+    `${event.agent} wants to ${event.verb} in “${cleanCardText(event.tab_title, 40)}” (${cleanCardText(event.host, 40)}). ` +
     `Allow changes to this tab for this conversation?`;
+  $("permission-heading").textContent = heading;
+  $("permission-body").textContent = body;
   cardEl.hidden = false;
+  // Assertive announcement once per appearance; re-shows of the
+  // same pending question (reopen/cheat-close/window-key) do not
+  // re-announce. Focus never moves here.
+  if (announcedCardId !== event.pending_id) {
+    announcedCardId = event.pending_id;
+    const live = $("card-live");
+    if (live) live.textContent = `${heading} ${body}`;
+  }
   afterAppend();
 }
 
@@ -668,6 +741,7 @@ function hideCard() {
   focusComposerAfterAnswer = false;
   cardEl.hidden = true;
   pendingId = null;
+  announcedCardId = null;
   if (move) inputEl.focus();
 }
 
@@ -710,6 +784,11 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("compositionstart", () => { composing = true; });
 document.addEventListener("compositionend", () => { composing = false; });
 
+function autogrowComposer() {
+  inputEl.style.height = "auto";
+  inputEl.style.height = Math.min(inputEl.scrollHeight, 120) + "px";
+}
+
 function sendMessage() {
   const text = inputEl.value;
   if (!text.trim()) return;
@@ -717,6 +796,7 @@ function sendMessage() {
   removeErrorCard();
   appendUserBubble(text, chipLabel);
   inputEl.value = "";
+  autogrowComposer();
   setStuck(true);
   setRunning(true);
   showThinking();
@@ -849,9 +929,25 @@ sendBtn.addEventListener("click", () => {
   else sendMessage();
   inputEl.focus();
 });
-$("new-conversation-btn").addEventListener("click", () => {
-  send({ type: "new_conversation" });
-});
+if (newConvBtn) {
+  newConvBtn.addEventListener("click", () => {
+    if (newConvBtn.getAttribute("aria-disabled") === "true") return;
+    send({ type: "new_conversation" });
+  });
+}
+const closePanelBtn = $("close-panel-btn");
+if (closePanelBtn) {
+  closePanelBtn.addEventListener("click", () => {
+    send({ type: "close_panel" });
+  });
+}
+if (pickerEl) {
+  // Switching agents lands in 04-06; until then the single option
+  // cannot change, and the picker is disabled while busy anyway.
+  pickerEl.addEventListener("change", () => {
+    pickerEl.selectedIndex = 0;
+  });
+}
 inputEl.addEventListener("compositionstart", () => { composing = true; });
 inputEl.addEventListener("compositionend", () => { composing = false; });
 inputEl.addEventListener("keydown", (e) => {
@@ -866,6 +962,7 @@ inputEl.addEventListener("keydown", (e) => {
   // (IME → switch bar → card → close), draft kept either way.
 });
 inputEl.addEventListener("input", () => {
+  autogrowComposer();
   applyGateWaiting();
 });
 
