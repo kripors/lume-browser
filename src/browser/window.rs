@@ -1019,6 +1019,15 @@ struct State {
     /// Per-conversation read-only switch held before the first AcpClient
     /// is spawned, and synced into the new conversation on spawn (S-06).
     pending_read_only: bool,
+    /// Last `agent_status` emitted to the panel (deduplicated; re-sent on Ready).
+    last_agent_status: Option<super::bridge::AgentStatus>,
+    /// Audit drawer state (S-10): refreshes at most once per second while open.
+    audit_open: bool,
+    audit_last_sent_version: u64,
+    audit_last_sent_at: Option<Instant>,
+    audit_in_flight: bool,
+    audit_tx: std::sync::mpsc::Sender<(u64, Vec<super::audit::AuditEntry>)>,
+    audit_rx: std::sync::mpsc::Receiver<(u64, Vec<super::audit::AuditEntry>)>,
     acp_client: Option<crate::acp::client::AcpClient>,
     /// (id, display name) of the agent the live `acp_client` was
     /// spawned with: text emitted for that client's in-flight events
@@ -1499,6 +1508,7 @@ impl Shared {
         runtime: Option<tokio::runtime::Handle>,
     ) -> Self {
         let (driver_tx, driver_rx) = std::sync::mpsc::channel();
+        let (audit_tx, audit_rx) = std::sync::mpsc::channel();
         let chats = (kind == WindowKind::Normal)
             .then(super::chats::default_db_path)
             .flatten()
@@ -1521,6 +1531,13 @@ impl Shared {
             panel_early: Vec::new(),
             panel_width: PANEL_DEFAULT_WIDTH,
             pending_read_only: false,
+            last_agent_status: None,
+            audit_open: false,
+            audit_last_sent_version: 0,
+            audit_last_sent_at: None,
+            audit_in_flight: false,
+            audit_tx,
+            audit_rx,
             acp_client: None,
             acp_client_agent: None,
             agent_picker: AgentPickerState::new(),
@@ -1872,6 +1889,7 @@ impl Shared {
         self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
         self.emit_gate_waiting(false);
         self.emit_read_only_state(false);
+        self.emit_agent_status_if_changed(false);
         self.emit_summarize_state();
         self.emit_chats();
     }
@@ -1908,6 +1926,7 @@ impl Shared {
         self.emit_panel(&super::panel_ipc::PanelEvent::ChatOpened { events });
         self.emit_gate_waiting(false);
         self.emit_read_only_state(false);
+        self.emit_agent_status_if_changed(false);
         self.emit_summarize_state();
         self.emit_chats();
     }
@@ -2286,11 +2305,11 @@ impl Shared {
         }
     }
 
-    /// Next park deadline across stacked agent tabs. A driven tab gets a
-    /// fresh one: nothing else wakes the loop when its last call ends.
+    /// Next park deadline across stacked agent tabs, plus any throttled
+    /// audit-drawer refresh waiting for its 1 s window.
     fn next_park_deadline(&self) -> Option<Instant> {
         let state = self.0.lock().unwrap();
-        state
+        let park = state
             .model
             .tabs()
             .iter()
@@ -2305,7 +2324,27 @@ impl Shared {
                 }
                 page.bridge_last.map(|t0| t0 + AGENT_PARK_IDLE)
             })
-            .min()
+            .min();
+        let audit_due = if state.audit_open && !state.audit_in_flight {
+            let cur_ver = state
+                .bridge_hub
+                .as_ref()
+                .map(|h| h.audit_version())
+                .unwrap_or(0);
+            if cur_ver != state.audit_last_sent_version {
+                state
+                    .audit_last_sent_at
+                    .map(|t0| t0 + Duration::from_secs(1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match (park, audit_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn active_id(&self) -> Option<TabId> {
@@ -3129,66 +3168,145 @@ impl Shared {
         None
     }
 
-    /// The tab a real click or key press is about to reach, if any.
+    /// Handle one app-local NSEvent for this window (called from the single
+    /// app-wide monitor). Never holds `State` across any AppKit/WebKit call
+    /// and does no heap allocation on the hot path.
     #[cfg(target_os = "macos")]
-    fn tab_of_event(&self, event: &objc2_app_kit::NSEvent) -> Option<TabId> {
+    fn handle_app_input_event(
+        &self,
+        ev: &objc2_app_kit::NSEvent,
+        window: &objc2_app_kit::NSWindow,
+    ) {
         use objc2_app_kit::{NSEventModifierFlags, NSEventType, NSView};
-        let window = event.window(objc2::MainThreadMarker::new()?)?;
-        let view = if event.r#type() == NSEventType::KeyDown {
-            let flags = event.modifierFlags();
-            let key = event
-                .charactersIgnoringModifiers()
-                .and_then(|s| s.to_string().chars().next());
-            if !super::shortcuts::key_acts_on_page(
-                event.keyCode(),
-                key,
-                flags.contains(NSEventModifierFlags::Command),
-                flags.contains(NSEventModifierFlags::Shift),
-            ) {
-                return None;
-            }
-            window.firstResponder()?.downcast::<NSView>().ok()?
-        } else {
-            let content = window.contentView()?;
-            let parent = unsafe { content.superview() }?;
-            content.hitTest(parent.convertPoint_fromView(event.locationInWindow(), None))?
-        };
-        self.tab_of_view(view)
-    }
+        use wry::WebViewExtMacOS;
 
-    /// Sees only events the app dequeues, so real user input: agent
-    /// input goes straight to the webview (driver/trusted.rs), and a
-    /// page cannot forge one.
-    /// shortcut: misses input with no click or key in the page (file
-    /// drop, Edit > Paste by mouse, dictation); add when Phase 5 gates land.
-    #[cfg(target_os = "macos")]
-    fn watch_user_input(&self) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
-        use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
-        let shared = self.clone();
-        let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
-            let ev = unsafe { event.as_ref() };
-            if ev.r#type() == NSEventType::LeftMouseDown {
-                shared.record_mouse_down(ev);
+        let ev_type = ev.r#type();
+        if ev_type == NSEventType::LeftMouseDown {
+            self.record_mouse_down(ev);
+        }
+        if self.0.lock().unwrap().kind != WindowKind::Normal {
+            return;
+        }
+        let is_key = ev_type == NSEventType::KeyDown;
+        let view: Option<objc2::rc::Retained<NSView>> = if is_key {
+            window
+                .firstResponder()
+                .and_then(|r| r.downcast::<NSView>().ok())
+        } else {
+            window.contentView().and_then(|content| {
+                let parent = unsafe { content.superview() }?;
+                content.hitTest(parent.convertPoint_fromView(ev.locationInWindow(), None))
+            })
+        };
+        let Some(view) = view else { return };
+
+        // Walk the superview chain outside any State lock into a fixed stack
+        // buffer (zero heap allocation per event).
+        let mut ptrs = [0usize; 32];
+        let mut count = 0usize;
+        let mut next = Some(view);
+        while let Some(v) = next {
+            if count < ptrs.len() {
+                ptrs[count] = (&*v as *const NSView) as usize;
+                count += 1;
             }
-            if shared.0.lock().unwrap().kind == WindowKind::Normal
-                && let Some(id) = shared.tab_of_event(ev)
-            {
-                if let Some(page) = shared.0.lock().unwrap().pages.get_mut(&id) {
+            next = unsafe { v.superview() };
+        }
+
+        // Single brief State lock: classify which surface the event hit,
+        // stamp `user_last` on page hits, and snapshot hub/conversation.
+        let (surface, tab_hit, hub, conversation) = {
+            let mut state = self.0.lock().unwrap();
+            let page_tab = state.pages.iter().find_map(|(id, page)| {
+                let wv = page.view.as_ref()?;
+                let addr = std::ptr::from_ref(&*wv.webview()) as usize;
+                ptrs[..count].contains(&addr).then_some(*id)
+            });
+            let (surface, tab_hit) = if let Some(id) = page_tab {
+                if let Some(page) = state.pages.get_mut(&id) {
                     page.user_last = Some(Instant::now());
                 }
-                shared.take_over(id);
-            }
-            event.as_ptr()
-        });
-        unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                NSEventMask::LeftMouseDown
-                    | NSEventMask::RightMouseDown
-                    | NSEventMask::OtherMouseDown
-                    | NSEventMask::KeyDown,
-                &handler,
+                if let Some(tab) = state.model.get(id) {
+                    (
+                        InputSurface::PageTab {
+                            owner: tab.owner,
+                            external_tab: tab.external,
+                        },
+                        Some((id, tab.owner, tab.external)),
+                    )
+                } else {
+                    (InputSurface::MenuOrOther, None)
+                }
+            } else if state.chrome.as_ref().is_some_and(|c| {
+                let addr = std::ptr::from_ref(&*c.webview()) as usize;
+                ptrs[..count].contains(&addr)
+            }) {
+                (InputSurface::Chrome, None)
+            } else if state.panel.as_ref().is_some_and(|p| {
+                let addr = std::ptr::from_ref(&*p.webview()) as usize;
+                ptrs[..count].contains(&addr)
+            }) {
+                (InputSurface::Panel, None)
+            } else {
+                (InputSurface::MenuOrOther, None)
+            };
+            (
+                surface,
+                tab_hit,
+                state.bridge_hub.clone(),
+                state.acp_client.as_ref().and_then(|c| c.conversation()),
             )
+        };
+
+        let input_kind = if is_key {
+            let flags = ev.modifierFlags();
+            let command_held = flags.contains(NSEventModifierFlags::Command);
+            let shift = flags.contains(NSEventModifierFlags::Shift);
+            if let Some((id, _, true)) = tab_hit {
+                let key = ev
+                    .charactersIgnoringModifiers()
+                    .and_then(|s| s.to_string().chars().next());
+                if super::shortcuts::key_acts_on_page(ev.keyCode(), key, command_held, shift) {
+                    self.take_over(id);
+                }
+            }
+            UserInputKind::KeyDown { command_held }
+        } else {
+            if let Some((id, _, true)) = tab_hit {
+                self.take_over(id);
+            }
+            UserInputKind::MouseDown
+        };
+
+        if let (Some(hub), Some(conv)) = (hub, conversation) {
+            let turn_active = hub.active_turn(conv).is_some();
+            let launched_owner_matches = matches!(
+                tab_hit,
+                Some((_, super::tabs::TabOwner::Agent(sess), false))
+                    if hub.conversation_for(sess) == Some(conv)
+            );
+            if should_pause_on_user_input(surface, input_kind, turn_active, launched_owner_matches)
+            {
+                hub.pause_agent(conv);
+            }
         }
+    }
+
+    /// Register this window with the single app-wide NSEvent monitor
+    /// (installed once, removed never; S-09 + D-11).
+    #[cfg(target_os = "macos")]
+    fn register_for_input_monitor(&self, window: &Window) {
+        use tao::platform::macos::WindowExtMacOS;
+        let ptr = window.ns_window() as usize;
+        if ptr == 0 {
+            return;
+        }
+        INPUT_WINDOWS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            list.retain(|(_, w)| w.strong_count() > 0);
+            list.push((ptr, Arc::downgrade(&self.0)));
+        });
+        ensure_app_input_monitor();
     }
 
     fn navigate(&self, input: &str) {
@@ -4329,6 +4447,62 @@ impl Shared {
                 }
                 self.emit_read_only_state(on);
             }
+            PanelCommand::PauseAgent => {
+                let (hub, conversation) = {
+                    let state = self.0.lock().unwrap();
+                    (
+                        state.bridge_hub.clone(),
+                        state.acp_client.as_ref().and_then(|c| c.conversation()),
+                    )
+                };
+                if let (Some(hub), Some(conversation)) = (hub, conversation) {
+                    hub.pause_agent(conversation);
+                }
+                self.emit_agent_status_if_changed(false);
+            }
+            PanelCommand::TakeOverAgent => {
+                let (hub, conversation) = {
+                    let state = self.0.lock().unwrap();
+                    (
+                        state.bridge_hub.clone(),
+                        state.acp_client.as_ref().and_then(|c| c.conversation()),
+                    )
+                };
+                if let (Some(hub), Some(conversation)) = (hub, conversation) {
+                    hub.pause_agent(conversation);
+                    if let Some(tab) = hub.current_agent_tab(conversation) {
+                        let exists = self.0.lock().unwrap().model.get(tab).is_some();
+                        if exists {
+                            self.activate_tab(tab);
+                        }
+                    }
+                }
+                self.emit_agent_status_if_changed(false);
+            }
+            PanelCommand::ResumeAgent => {
+                let (hub, conversation) = {
+                    let state = self.0.lock().unwrap();
+                    (
+                        state.bridge_hub.clone(),
+                        state.acp_client.as_ref().and_then(|c| c.conversation()),
+                    )
+                };
+                if let (Some(hub), Some(conversation)) = (hub, conversation) {
+                    hub.resume_agent(conversation);
+                }
+                self.emit_agent_status_if_changed(false);
+            }
+            PanelCommand::OpenAudit => {
+                {
+                    let mut state = self.0.lock().unwrap();
+                    state.audit_open = true;
+                    state.audit_last_sent_at = None;
+                }
+                self.refresh_audit_log(true);
+            }
+            PanelCommand::CloseAudit => {
+                self.0.lock().unwrap().audit_open = false;
+            }
             PanelCommand::AllowTabByLine { line_id } => {
                 let (hub, conversation) = {
                     let state = self.0.lock().unwrap();
@@ -4447,6 +4621,7 @@ impl Shared {
         }
         self.emit_panel(&super::panel_ipc::PanelEvent::NewConversationStarted);
         self.emit_gate_waiting(false);
+        self.emit_agent_status_if_changed(false);
         self.emit_summarize_state();
     }
 
@@ -4887,6 +5062,7 @@ impl Shared {
         let workdir = crate::acp::agent::lume_workdir().ok()?;
         let wake: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(wake_loop));
         let def = self.active_agent_def();
+        let agent_display_name = def.display_name;
         let (resume, model, read_only) = {
             let mut state = self.0.lock().unwrap();
             state.acp_client_agent = Some((def.id, def.display_name));
@@ -4914,8 +5090,11 @@ impl Shared {
                 app_data_dir: None,
             },
         );
-        if read_only && let Some(conv) = client.conversation() {
-            hub.set_read_only(conv, true);
+        if let Some(conv) = client.conversation() {
+            hub.set_agent_name(conv, agent_display_name);
+            if read_only {
+                hub.set_read_only(conv, true);
+            }
         }
         Some(client)
     }
@@ -5148,6 +5327,7 @@ impl Shared {
                 // Its open question died with it. Read-only stays: the
                 // leftover prompts below relaunch on their own.
                 self.emit_gate_waiting(false);
+                self.emit_agent_status_if_changed(false);
             }
             // Prompts still outstanding when the process died (sent
             // during Stopping, then escalation kill/crash) are not
@@ -5185,6 +5365,110 @@ impl Shared {
         self.emit_panel(&super::panel_ipc::PanelEvent::ReadOnlyState { on });
     }
 
+    fn emit_agent_status_if_changed(&self, force: bool) {
+        let cur = {
+            let state = self.0.lock().unwrap();
+            match (
+                state.bridge_hub.as_ref(),
+                state
+                    .acp_client
+                    .as_ref()
+                    .filter(|c| !c.is_ended())
+                    .and_then(|c| c.conversation()),
+            ) {
+                (Some(hub), Some(conv)) => hub.agent_status(conv),
+                _ => super::bridge::AgentStatus::hidden(),
+            }
+        };
+        let should_send = {
+            let mut state = self.0.lock().unwrap();
+            if force || state.last_agent_status.as_ref() != Some(&cur) {
+                state.last_agent_status = Some(cur.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if should_send {
+            self.emit_panel(&super::panel_ipc::PanelEvent::AgentStatus {
+                state: cur.state,
+                tab: cur.tab,
+                step: cur.step,
+            });
+        }
+    }
+
+    /// Spawn a background read of the newest 300 audit entries (never blocks
+    /// the main thread). Throttled to at most once per second unless `force`.
+    fn refresh_audit_log(&self, force: bool) {
+        let (log, version, tx) = {
+            let mut state = self.0.lock().unwrap();
+            if !state.audit_open || state.audit_in_flight {
+                return;
+            }
+            let Some(hub) = state.bridge_hub.as_ref() else {
+                if force {
+                    state.audit_last_sent_at = Some(Instant::now());
+                    drop(state);
+                    self.emit_panel(&super::panel_ipc::PanelEvent::AuditLog {
+                        entries: Vec::new(),
+                    });
+                }
+                return;
+            };
+            let version = hub.audit_version();
+            if !force {
+                if version == state.audit_last_sent_version {
+                    return;
+                }
+                if state
+                    .audit_last_sent_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                {
+                    return;
+                }
+            }
+            let Some(log) = hub.audit_log() else {
+                state.audit_last_sent_version = version;
+                state.audit_last_sent_at = Some(Instant::now());
+                drop(state);
+                self.emit_panel(&super::panel_ipc::PanelEvent::AuditLog {
+                    entries: Vec::new(),
+                });
+                return;
+            };
+            state.audit_in_flight = true;
+            (log, version, state.audit_tx.clone())
+        };
+        std::thread::spawn(move || {
+            let entries = log.recent(300).unwrap_or_default();
+            let _ = tx.send((version, entries));
+            wake_loop();
+        });
+    }
+
+    fn poll_audit_log(&self) {
+        let mut latest: Option<(u64, Vec<super::audit::AuditEntry>)> = None;
+        let open = {
+            let mut state = self.0.lock().unwrap();
+            while let Ok(item) = state.audit_rx.try_recv() {
+                latest = Some(item);
+                state.audit_in_flight = false;
+            }
+            if let Some((ver, _)) = &latest {
+                state.audit_last_sent_version = *ver;
+                state.audit_last_sent_at = Some(Instant::now());
+            }
+            state.audit_open
+        };
+        if open && let Some((_, entries)) = latest {
+            self.emit_panel(&super::panel_ipc::PanelEvent::AuditLog { entries });
+        }
+        if open {
+            self.refresh_audit_log(false);
+        }
+    }
+
     /// Drain finished; summarize availability follows the turn state.
     fn emit_gate_state(&self) {
         let (hub, conversation, pending_ro) = {
@@ -5201,6 +5485,7 @@ impl Shared {
         };
         self.emit_gate_waiting(waiting);
         self.emit_read_only_state(read_only);
+        self.emit_agent_status_if_changed(true);
         if let (Some(hub), Some(c)) = (hub, conversation)
             && let Some(vis) = hub.gate_visible(c)
         {
@@ -5922,6 +6207,8 @@ impl Shared {
         self.sync_window_fullscreen();
         self.drain_acp_events();
         self.drain_gate_events();
+        self.emit_agent_status_if_changed(false);
+        self.poll_audit_log();
         self.park_due_agent_tabs();
         #[cfg(target_os = "macos")]
         self.close_page_closed_tabs();
@@ -6239,14 +6526,107 @@ impl Shared {
     }
 }
 
+/// Surface hit by a real user input event (pure input to `should_pause_on_user_input`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSurface {
+    PageTab {
+        owner: super::tabs::TabOwner,
+        external_tab: bool,
+    },
+    Chrome,
+    Panel,
+    MenuOrOther,
+}
+
+/// Kind of real user input event seen by the app-local NSEvent monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserInputKind {
+    MouseDown,
+    KeyDown { command_held: bool },
+}
+
+/// Pure S-09 decision: should this user input pause the window's launched agent?
+/// - Only real clicks or non-Command keys inside a page webview owned by this
+///   window's launched agent pause, and only while a turn is active.
+/// - Chrome (including clicking an agent tab in the tab strip), chat panel,
+///   menus, user tabs, external agent tabs, and Command shortcuts never pause.
+pub fn should_pause_on_user_input(
+    surface: InputSurface,
+    input: UserInputKind,
+    turn_active: bool,
+    launched_owner_matches: bool,
+) -> bool {
+    if !turn_active {
+        return false;
+    }
+    if matches!(input, UserInputKind::KeyDown { command_held: true }) {
+        return false;
+    }
+    match surface {
+        InputSurface::PageTab {
+            owner: super::tabs::TabOwner::Agent(_),
+            external_tab: false,
+        } => launched_owner_matches,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static INPUT_WINDOWS: std::cell::RefCell<Vec<(usize, std::sync::Weak<Mutex<State>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_os = "macos")]
+static INPUT_MONITOR_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Install the single app-local NSEvent monitor once (never removed).
+/// Sees only real user events dequeued by AppKit (agent trusted input calls
+/// webview mouseDown/keyDown directly in driver/trusted.rs), returns every
+/// event unchanged, never blocks, and never locks State across WebKit.
+#[cfg(target_os = "macos")]
+fn ensure_app_input_monitor() {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSWindow};
+    INPUT_MONITOR_INSTALLED.get_or_init(|| {
+        let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+            let ev = unsafe { event.as_ref() };
+            if let Some(mtm) = objc2::MainThreadMarker::new()
+                && let Some(window) = ev.window(mtm)
+            {
+                let win_ptr = (&*window as *const NSWindow) as usize;
+                let shared = INPUT_WINDOWS.with(|cell| {
+                    cell.borrow()
+                        .iter()
+                        .find(|(p, _)| *p == win_ptr)
+                        .and_then(|(_, w)| w.upgrade())
+                        .map(Shared)
+                });
+                if let Some(shared) = shared {
+                    shared.handle_app_input_event(ev, &window);
+                }
+            }
+            event.as_ptr()
+        });
+        let monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown
+                    | NSEventMask::RightMouseDown
+                    | NSEventMask::OtherMouseDown
+                    | NSEventMask::KeyDown,
+                &handler,
+            )
+        };
+        // Intentionally kept for the entire lifetime of the app (never removed).
+        std::mem::forget(monitor);
+    });
+}
+
 pub struct BrowserWindow {
     #[allow(dead_code)]
     kind: WindowKind,
     window: Arc<Window>,
     shared: Shared,
     writer: Option<SessionWriter>,
-    #[cfg(target_os = "macos")]
-    input_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
     #[cfg(target_os = "macos")]
     appearance_observer: Option<objc2::rc::Retained<AppearanceObserver>>,
 }
@@ -6255,10 +6635,6 @@ impl Drop for BrowserWindow {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         drop(self.appearance_observer.take());
-        #[cfg(target_os = "macos")]
-        if let Some(monitor) = self.input_monitor.take() {
-            unsafe { objc2_app_kit::NSEvent::removeMonitor(&monitor) };
-        }
         // Quit path: flush the debounced snapshot before the writer joins,
         // so relaunch sees the last state (kill -9 bound: ~1s, see session.rs).
         self.shared.flush_pending();
@@ -6395,10 +6771,11 @@ impl BrowserWindow {
             private: kind == WindowKind::Private,
         });
 
-        // Monitor runs on every window so empty chrome space drags both
-        // normal and private windows; agent takeover inside stays normal-only.
+        // Register with the single app-wide monitor so empty chrome space
+        // drags both normal and private windows, while takeover/pause stay
+        // normal-only.
         #[cfg(target_os = "macos")]
-        let input_monitor = shared.watch_user_input();
+        shared.register_for_input_monitor(&window);
         #[cfg(target_os = "macos")]
         let appearance_observer = (kind == WindowKind::Normal)
             .then(|| AppearanceObserver::new(&window, shared.clone()))
@@ -6408,8 +6785,6 @@ impl BrowserWindow {
             window,
             shared,
             writer,
-            #[cfg(target_os = "macos")]
-            input_monitor,
             #[cfg(target_os = "macos")]
             appearance_observer,
         };
@@ -7328,5 +7703,113 @@ mod tests {
             tabs: vec![],
         };
         assert!(restore_plan(&snap3).0.is_empty());
+    }
+
+    #[test]
+    fn user_input_pause_decision_table() {
+        use super::super::tabs::TabOwner;
+        let launched_tab = InputSurface::PageTab {
+            owner: TabOwner::Agent(7),
+            external_tab: false,
+        };
+        let external_tab = InputSurface::PageTab {
+            owner: TabOwner::Agent(7),
+            external_tab: true,
+        };
+        let user_tab = InputSurface::PageTab {
+            owner: TabOwner::User,
+            external_tab: false,
+        };
+        let cases: &[(&str, InputSurface, UserInputKind, bool, bool, bool)] = &[
+            (
+                "mouse down in own launched agent tab during active turn pauses",
+                launched_tab,
+                UserInputKind::MouseDown,
+                true,
+                true,
+                true,
+            ),
+            (
+                "plain key down in own launched agent tab during active turn pauses",
+                launched_tab,
+                UserInputKind::KeyDown {
+                    command_held: false,
+                },
+                true,
+                true,
+                true,
+            ),
+            (
+                "Command shortcut in agent tab does not pause",
+                launched_tab,
+                UserInputKind::KeyDown { command_held: true },
+                true,
+                true,
+                false,
+            ),
+            (
+                "idle conversation (no active turn) does not pause",
+                launched_tab,
+                UserInputKind::MouseDown,
+                false,
+                true,
+                false,
+            ),
+            (
+                "agent tab belonging to another conversation does not pause",
+                launched_tab,
+                UserInputKind::MouseDown,
+                true,
+                false,
+                false,
+            ),
+            (
+                "external agent tab does not pause (D-11 handles it)",
+                external_tab,
+                UserInputKind::MouseDown,
+                true,
+                true,
+                false,
+            ),
+            (
+                "user tab does not pause",
+                user_tab,
+                UserInputKind::MouseDown,
+                true,
+                true,
+                false,
+            ),
+            (
+                "chrome / tab strip click does not pause",
+                InputSurface::Chrome,
+                UserInputKind::MouseDown,
+                true,
+                true,
+                false,
+            ),
+            (
+                "chat panel click does not pause",
+                InputSurface::Panel,
+                UserInputKind::MouseDown,
+                true,
+                true,
+                false,
+            ),
+            (
+                "menu or other window click does not pause",
+                InputSurface::MenuOrOther,
+                UserInputKind::MouseDown,
+                true,
+                true,
+                false,
+            ),
+        ];
+        for (name, surface, kind, turn_active, owner_matches, want) in cases {
+            assert_eq!(
+                should_pause_on_user_input(*surface, *kind, *turn_active, *owner_matches),
+                *want,
+                "case '{name}' failed"
+            );
+        }
     }
 }

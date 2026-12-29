@@ -114,6 +114,9 @@ pub struct BridgeCtx {
     pub gate_epoch: u64,
     /// True for changing/create/close commands that read-only mode refuses.
     pub mutating: bool,
+    /// Monotonic pause epoch (S-09): incremented on every pause so queued
+    /// mutating commands are refused at drain even if the user resumed first.
+    pub pause_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +248,9 @@ pub struct DriverShared {
     /// Read-only flag per launched bridge session (S-06); queued mutating
     /// commands are refused at drain time with `ReadOnly`.
     bridge_read_only: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Pause epoch per launched bridge session (S-09); incremented on pause
+    /// so queued mutating commands are refused even after Continue.
+    bridge_pause_epochs: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>,
 }
 
 impl DriverShared {
@@ -334,6 +340,29 @@ impl DriverShared {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn bridge_pause_epoch_cell(&self, session: u64) -> Arc<std::sync::atomic::AtomicU64> {
+        self.bridge_pause_epochs
+            .lock()
+            .unwrap()
+            .entry(session)
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .clone()
+    }
+
+    pub fn set_bridge_pause_epoch(&self, session: u64, epoch: u64) {
+        self.bridge_pause_epoch_cell(session)
+            .store(epoch, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn clear_bridge_pause_epoch(&self, session: u64) {
+        self.bridge_pause_epochs.lock().unwrap().remove(&session);
+    }
+
+    pub fn bridge_pause_epoch(&self, session: u64) -> u64 {
+        self.bridge_pause_epoch_cell(session)
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Drain-time refusal for a stamped bridge command, if any.
     pub fn bridge_refusal(&self, ctx: &BridgeCtx) -> Option<DriverError> {
         if self.bridge_revoked(ctx.session, ctx.generation) {
@@ -342,6 +371,11 @@ impl DriverShared {
             Some(DriverError::NoActiveTurn)
         } else if !ctx.external && ctx.mutating && self.bridge_read_only(ctx.session) {
             Some(DriverError::ReadOnly)
+        } else if !ctx.external
+            && ctx.mutating
+            && self.bridge_pause_epoch(ctx.session) != ctx.pause_epoch
+        {
+            Some(DriverError::UserTookOver)
         } else {
             None
         }
@@ -638,6 +672,14 @@ impl JsPageDriver {
 
     pub fn clear_bridge_read_only(&self, session: u64) {
         self.shared.clear_bridge_read_only(session);
+    }
+
+    pub fn set_bridge_pause_epoch(&self, session: u64, epoch: u64) {
+        self.shared.set_bridge_pause_epoch(session, epoch);
+    }
+
+    pub fn clear_bridge_pause_epoch(&self, session: u64) {
+        self.shared.clear_bridge_pause_epoch(session);
     }
 
     /// Read-only element and form facts for S-05 classification.
@@ -1551,6 +1593,7 @@ mod tests {
             external: false,
             gate_epoch: 0,
             mutating: false,
+            pause_epoch: 0,
         };
         assert!(shared.bridge_refusal(&ctx).is_none());
         shared.revoke_bridge_session(7);
@@ -1581,6 +1624,7 @@ mod tests {
             external: false,
             gate_epoch: 0,
             mutating: false,
+            pause_epoch: 0,
         };
         shared.set_bridge_turn(9, 1);
         assert!(shared.bridge_refusal(&ctx).is_none(), "current turn runs");
@@ -1609,6 +1653,19 @@ mod tests {
         ));
         shared.set_bridge_read_only(9, false);
         assert!(shared.bridge_refusal(&mutating).is_none());
+        // Pause epoch bump refuses pre-pause mutating commands even after Continue,
+        // while reads and post-pause mutating commands stamped with the new epoch run.
+        shared.set_bridge_pause_epoch(9, 1);
+        assert!(shared.bridge_refusal(&fresh).is_none());
+        assert!(matches!(
+            shared.bridge_refusal(&mutating),
+            Some(DriverError::UserTookOver)
+        ));
+        let post_pause = BridgeCtx {
+            pause_epoch: 1,
+            ..mutating
+        };
+        assert!(shared.bridge_refusal(&post_pause).is_none());
     }
 
     #[test]

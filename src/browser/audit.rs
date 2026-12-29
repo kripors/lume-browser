@@ -117,9 +117,16 @@ fn open_append(path: &Path) -> io::Result<File> {
 pub struct AuditLog {
     path: PathBuf,
     file: Mutex<File>,
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 impl AuditLog {
+    /// Default path inside Lume's data directory (`<data_dir>/lume/audit.jsonl`).
+    pub fn default_path() -> Option<PathBuf> {
+        dirs::data_dir().map(|d| d.join("lume").join("audit.jsonl"))
+    }
+
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -129,7 +136,15 @@ impl AuditLog {
         Ok(Self {
             path,
             file: Mutex::new(file),
+            #[cfg(test)]
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_writes(&self, on: bool) {
+        self.fail_writes
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn path(&self) -> &Path {
@@ -138,6 +153,13 @@ impl AuditLog {
 
     /// One JSON line, one write. Rotates to `audit.1.jsonl` at the size cap.
     pub fn append(&self, record: &AuditRecord) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected audit write failure",
+            ));
+        }
         let mut line = serde_json::to_vec(&record.cleaned())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         line.push(b'\n');

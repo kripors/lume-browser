@@ -316,6 +316,8 @@ pub enum DriverError {
     ActionChanged,
     #[error("read-only mode is on")]
     ReadOnly,
+    #[error("the user paused the agent to take over")]
+    UserTookOver,
 }
 
 impl DriverError {
@@ -340,6 +342,7 @@ impl DriverError {
             Self::GateInvalidated => "gate_invalidated",
             Self::ActionChanged => "action_changed",
             Self::ReadOnly => "read_only",
+            Self::UserTookOver => "user_took_over",
         }
     }
 }
