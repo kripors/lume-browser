@@ -70,3 +70,23 @@ body {
 #send-btn { color: var(--accent); }
 #send-btn[aria-disabled="true"] { opacity: 0.35; }
 #send-btn.running { color: var(--text); }
+#permission-card {
+  flex: none; margin: 8px 12px; padding: 16px;
+  background: var(--secondary); border: 1px solid var(--separator); border-radius: 12px;
+}
+#permission-heading { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+#permission-buttons { display: flex; gap: 8px; margin-top: 12px; }
+#permission-buttons button {
+  height: 28px; padding: 0 12px; border-radius: 6px; cursor: pointer;
+  font: inherit; background: transparent; color: var(--text);
+}
+#permission-allow { background: var(--secondary); border: 1px solid var(--separator); }
+#permission-deny { border: none; }
+#chip-row { flex: none; padding: 6px 12px 0; }
+#context-chip {
+  display: inline-block; height: 22px; line-height: 22px; padding: 0 8px;
+  border-radius: 11px; background: var(--secondary); color: var(--text-secondary);
+  font-size: 11px;
+}
+.frozen-chip { display: block; font-size: 11px; color: var(--text-secondary); margin: -4px 2px 8px; }
+.allow-this-tab-btn { margin-left: 8px; font: inherit; background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; }

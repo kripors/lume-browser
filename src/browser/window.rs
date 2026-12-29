@@ -487,14 +487,21 @@ struct State {
 struct AcpRunTracker {
     sent: u64,
     done: u64,
-    texts: VecDeque<String>,
+    /// (prompt text, turn kind): a summary prompt relaunched after
+    /// process death keeps its Summary kind.
+    texts: VecDeque<(String, super::bridge::TurnKind)>,
     new_line_pending: bool,
 }
 
 impl AcpRunTracker {
-    fn on_send(&mut self, text: String) {
+    fn on_send(&mut self, text: String, kind: super::bridge::TurnKind) {
         self.sent += 1;
-        self.texts.push_back(text);
+        self.texts.push_back((text, kind));
+    }
+
+    /// A turn (message or summary) is currently running.
+    fn running(&self) -> bool {
+        self.sent > self.done
     }
 
     /// Record one terminal event; true = suppress (a newer prompt is
@@ -524,8 +531,8 @@ impl AcpRunTracker {
 
     /// Texts whose prompts never terminated (process died under them);
     /// also resets the counters for the fresh client.
-    fn take_leftovers_reset(&mut self) -> Vec<String> {
-        let leftovers: Vec<String> = self.texts.drain(..).collect();
+    fn take_leftovers_reset(&mut self) -> Vec<(String, super::bridge::TurnKind)> {
+        let leftovers: Vec<(String, super::bridge::TurnKind)> = self.texts.drain(..).collect();
         self.sent = 0;
         self.done = 0;
         leftovers
@@ -539,6 +546,94 @@ struct PendingDriverCmd {
 
 #[derive(Clone)]
 struct Shared(Arc<Mutex<State>>);
+
+/// System language name for the summary prompt (host locale via
+/// NSLocale on macOS, LANG fallback).
+/// Pure summarize guard matrix (UI-SPEC Toolbar Buttons): the exact
+/// disabled reason per state, None = enabled.
+fn summarize_reason_for(
+    private: bool,
+    tab_url: Option<&str>,
+    loading: bool,
+    failed: bool,
+    running: bool,
+) -> Option<String> {
+    if private {
+        return Some("Summarize is not available in a private window".into());
+    }
+    if running {
+        return Some("Wait for the current reply to finish".into());
+    }
+    match tab_url {
+        None => Some("Nothing to summarize on a new tab".into()),
+        Some(url) if url.is_empty() || url == "about:blank" => {
+            Some("Nothing to summarize on a new tab".into())
+        }
+        Some(_) if loading => Some("Wait for the page to finish loading".into()),
+        Some(_) if failed => Some("Nothing to summarize on an error page".into()),
+        Some(_) => None,
+    }
+}
+
+/// Pure context-chip label (UI-SPEC Composer table); None in private.
+fn chip_label_for(private: bool, tab: Option<(&str, &str, Option<&str>)>) -> Option<String> {
+    if private {
+        return None;
+    }
+    Some(match tab {
+        None => "No page attached".into(),
+        Some((_, url, _)) if url.is_empty() || url == "about:blank" => "No page attached".into(),
+        Some((_, _, Some(failed_url))) if !failed_url.is_empty() => {
+            format!("For: {}", super::bridge::card_host(failed_url))
+        }
+        Some((title, url, _)) => {
+            let clean: String = title
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if clean.is_empty() {
+                format!("For: {}", super::bridge::card_host(url))
+            } else {
+                let mut truncated: String = clean.chars().take(32).collect();
+                if clean.chars().count() > 32 {
+                    truncated.push('…');
+                }
+                format!("For: {truncated}")
+            }
+        }
+    })
+}
+
+/// Plain verb for the D-03 card body (UI-SPEC template).
+fn gate_verb(tool: &str) -> String {
+    match tool {
+        "click" => "click".into(),
+        "type" => "type".into(),
+        "navigate" => "open a page".into(),
+        "back" => "go back".into(),
+        "forward" => "go forward".into(),
+        other => other.to_string(),
+    }
+}
+
+fn system_language() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::NSLocale;
+        let code = NSLocale::currentLocale().languageCode();
+        let s = code.to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    match std::env::var("LANG") {
+        Ok(lang) if !lang.is_empty() => lang.split(['.', '@']).next().unwrap_or("en").to_string(),
+        _ => "en".to_string(),
+    }
+}
 
 /// Agent for this window: Claude Code by default. Debug builds accept
 /// LUME_ACP_FAKE=<absolute path> to use that command instead (live panel
@@ -783,6 +878,23 @@ impl Shared {
             can_go_forward: forward,
         });
         self.emit(&ChromeEvent::ZoomChanged { zoom });
+        self.emit_chip();
+        self.emit_summarize_state();
+    }
+
+    /// Restart the 500 ms gate guard for this window's conversation
+    /// (panel reopen / cheat-sheet close / window key).
+    fn restart_my_gate_guards(&self) {
+        let (hub, conversation) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.bridge_hub.clone(),
+                state.acp_client.as_ref().and_then(|c| c.conversation()),
+            )
+        };
+        if let (Some(hub), Some(c)) = (hub, conversation) {
+            hub.restart_gate_guards(c);
+        }
     }
 
     /// Agent tab is "in work": driven/pending, or a bridge call <30 s ago.
@@ -1377,6 +1489,9 @@ impl Shared {
             state.model.close(id)
         };
         let _ = outcome;
+        if let Some(hub) = self.0.lock().unwrap().bridge_hub.clone() {
+            hub.forget_gate_tab(id);
+        }
         if self.0.lock().unwrap().model.should_close_window() {
             // Closing the last tab closes the window; main loop exits on poll.
             self.0.lock().unwrap().close_requested = true;
@@ -2138,6 +2253,9 @@ impl Shared {
             state.cheat_open = false;
             (state.size, state.address_focused)
         };
+        // The card becomes visible again under the cheat sheet: the
+        // 500 ms answers guard restarts (60 s clock does not).
+        self.restart_my_gate_guards();
         {
             let state = self.0.lock().unwrap();
             if let Some(chrome) = &state.chrome {
@@ -2310,6 +2428,11 @@ impl Shared {
                 window.makeFirstResponder(Some(wv));
             }
             self.emit_panel(&super::panel_ipc::PanelEvent::PanelOpened);
+            // Reopen restarts the card/line 500 ms guard and re-shows
+            // any pending card (60 s clock keeps running).
+            self.restart_my_gate_guards();
+            self.emit_gate_state();
+            self.emit_chip();
         } else if had_keyboard && let Some(active) = self.active_id() {
             self.with_cloned_wkwebview(active, |wv| {
                 if let Some(window) = wv.window() {
@@ -2323,7 +2446,55 @@ impl Shared {
     fn handle_panel_command(&self, cmd: super::panel_ipc::PanelCommand) {
         use super::panel_ipc::PanelCommand;
         match cmd {
-            PanelCommand::Ready => {}
+            PanelCommand::Ready => {
+                self.emit_chip();
+                self.emit_gate_state();
+            }
+            PanelCommand::AnswerPermission { pending_id, allow } => {
+                let (hub, conversation) = {
+                    let state = self.0.lock().unwrap();
+                    (
+                        state.bridge_hub.clone(),
+                        state.acp_client.as_ref().and_then(|c| c.conversation()),
+                    )
+                };
+                if let (Some(hub), Some(conversation)) = (hub, conversation) {
+                    hub.answer_permission(conversation, pending_id, allow);
+                }
+            }
+            PanelCommand::AllowTabByLine { line_id } => {
+                let (hub, conversation) = {
+                    let state = self.0.lock().unwrap();
+                    (
+                        state.bridge_hub.clone(),
+                        state.acp_client.as_ref().and_then(|c| c.conversation()),
+                    )
+                };
+                if let (Some(hub), Some(conversation)) = (hub, conversation) {
+                    // The tab must still exist (host check before the
+                    // line resolves); unknown/stale line ids ignored.
+                    let info = hub.gate_line_info(conversation, line_id);
+                    let tab_live = info.as_ref().is_some_and(|(tab, _, _)| {
+                        self.0
+                            .lock()
+                            .unwrap()
+                            .model
+                            .get(*tab)
+                            .is_some_and(|t| t.owner.is_user())
+                    });
+                    if tab_live
+                        && let Some((_, title, _)) = hub.allow_tab_by_line(conversation, line_id)
+                    {
+                        self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
+                            text: format!(
+                                "You allowed {} to change “{title}” in this conversation.",
+                                agent_def_for_window().display_name
+                            ),
+                            allow_line_id: None,
+                        });
+                    }
+                }
+            }
             PanelCommand::SendMessage { text } => self.panel_send_message(text),
             PanelCommand::Stop => {
                 let state = self.0.lock().unwrap();
@@ -2382,6 +2553,47 @@ impl Shared {
             return;
         };
         let prompt_text = build_prompt(&text, &context);
+        // Host backstop: while a D-03 question waits, sending is off
+        // (panel.js mirrors this; the draft stays in the composer).
+        let gate_blocked = {
+            let state = self.0.lock().unwrap();
+            match (&state.acp_client, &state.bridge_hub) {
+                (Some(client), Some(hub)) => {
+                    client.conversation().is_some_and(|c| hub.gate_waiting(c))
+                }
+                _ => false,
+            }
+        };
+        if gate_blocked {
+            return;
+        }
+        if !self.prompt_agent(
+            &hub,
+            &socket,
+            &runtime,
+            window_arc,
+            prompt_text,
+            super::bridge::TurnKind::Message,
+        ) {
+            self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
+                code: "connection_lost".to_string(),
+            });
+        }
+    }
+
+    /// Send one prompt (message or summary) on this window's client,
+    /// starting the agent if needed. Records the run (kind included,
+    /// so a relaunch after process death keeps it) and registers the
+    /// gate wake for the conversation's window.
+    fn prompt_agent(
+        &self,
+        hub: &super::bridge::ConversationHub,
+        socket: &std::path::Path,
+        runtime: &tokio::runtime::Handle,
+        window_arc: Option<Arc<Window>>,
+        prompt_text: String,
+        kind: super::bridge::TurnKind,
+    ) -> bool {
         let mut client = {
             let mut state = self.0.lock().unwrap();
             match state.acp_client.take() {
@@ -2395,12 +2607,16 @@ impl Shared {
         let mut sent = false;
         for _ in 0..2 {
             if client.is_none() {
-                client = self.make_acp_client(&hub, &socket, &runtime, window_arc.clone());
+                client = self.make_acp_client(hub, socket, runtime, window_arc.clone());
                 if client.is_none() {
                     break;
                 }
             }
-            if client.as_ref().unwrap().prompt(prompt_text.clone()) {
+            if client
+                .as_ref()
+                .unwrap()
+                .prompt_kind(prompt_text.clone(), kind)
+            {
                 sent = true;
                 break;
             }
@@ -2408,19 +2624,136 @@ impl Shared {
         }
         let fresh_line = if sent {
             let mut state = self.0.lock().unwrap();
-            state.acp_runs.on_send(prompt_text);
+            state.acp_runs.on_send(prompt_text, kind);
             std::mem::take(&mut state.acp_runs.new_line_pending)
         } else {
             false
         };
-        if !sent {
-            self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
-                code: "connection_lost".to_string(),
-            });
+        if let Some(c) = &client
+            && let Some(conversation) = c.conversation()
+            && let Some(window) = &window_arc
+        {
+            let w = window.clone();
+            hub.register_gate_wake(
+                conversation,
+                Arc::new(move || w.request_redraw()) as Arc<dyn Fn() + Send + Sync>,
+            );
         }
         self.0.lock().unwrap().acp_client = client;
         if fresh_line {
             self.emit_panel(&super::panel_ipc::PanelEvent::NewConversationStarted);
+        }
+        self.emit_summarize_state();
+        sent
+    }
+
+    /// Why Summarize is disabled right now (None = enabled), host-side
+    /// from tab kind/load/error + running state. Exact UI-SPEC copy.
+    fn summarize_reason(&self) -> Option<String> {
+        let (private, url, loading, failed, running) = {
+            let state = self.0.lock().unwrap();
+            let tab = state.model.active_tab();
+            (
+                state.kind == WindowKind::Private,
+                tab.map(|t| t.url.clone()),
+                tab.is_some_and(|t| t.loading),
+                tab.is_some_and(|t| {
+                    state
+                        .pages
+                        .get(&t.id)
+                        .and_then(|p| p.failed_url.as_ref())
+                        .is_some_and(|u| !u.is_empty())
+                }),
+                state.acp_runs.running(),
+            )
+        };
+        summarize_reason_for(private, url.as_deref(), loading, failed, running)
+    }
+
+    fn emit_summarize_state(&self) {
+        let reason = self.summarize_reason();
+        self.emit(&super::chrome_ipc::ChromeEvent::SummarizeState {
+            enabled: reason.is_none(),
+            reason,
+        });
+    }
+
+    /// Live context chip label for the next message (D-04), or None in
+    /// a private window (no chip exists there).
+    fn chip_label(&self) -> Option<String> {
+        let state = self.0.lock().unwrap();
+        let owned = state.model.active_tab().map(|t| {
+            (
+                t.title.clone(),
+                t.url.clone(),
+                state.pages.get(&t.id).and_then(|p| p.failed_url.clone()),
+            )
+        });
+        chip_label_for(
+            state.kind == WindowKind::Private,
+            owned
+                .as_ref()
+                .map(|(t, u, f)| (t.as_str(), u.as_str(), f.as_deref())),
+        )
+    }
+
+    fn emit_chip(&self) {
+        if let Some(label) = self.chip_label() {
+            self.emit_panel(&super::panel_ipc::PanelEvent::ChipState { label });
+        }
+    }
+
+    /// Summarize the active tab into this conversation (D-07/D-08).
+    /// Every guard is re-checked host-side; a disabled state is a
+    /// no-op (the button already shows the reason).
+    fn request_summary(&self) {
+        use crate::acp::client::{ActiveTabContext, build_summary_prompt};
+        if self.summarize_reason().is_some() {
+            self.emit_summarize_state();
+            return;
+        }
+        let chip = self.chip_label();
+        let (hub, socket, runtime, window_arc, context) = {
+            let state = self.0.lock().unwrap();
+            if state.kind == WindowKind::Private {
+                return;
+            }
+            let context = match state.model.active_tab() {
+                Some(tab) => ActiveTabContext::Normal {
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                },
+                None => return,
+            };
+            (
+                state.bridge_hub.clone(),
+                state.bridge_socket.clone(),
+                state.runtime.clone(),
+                state.window.clone(),
+                context,
+            )
+        };
+        let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
+            return;
+        };
+        let chip_label = chip.unwrap_or_else(|| "No page attached".into());
+        let prompt_text = build_summary_prompt(&context, &system_language());
+        let was_open = self.0.lock().unwrap().panel_open;
+        if !was_open {
+            self.toggle_panel(Some(true));
+        }
+        self.emit_panel(&super::panel_ipc::PanelEvent::SummaryRequested { chip_label });
+        if !self.prompt_agent(
+            &hub,
+            &socket,
+            &runtime,
+            window_arc,
+            prompt_text,
+            super::bridge::TurnKind::Summary,
+        ) {
+            self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
+                code: "connection_lost".to_string(),
+            });
         }
     }
 
@@ -2474,6 +2807,7 @@ impl Shared {
             (events, ended, parts)
         };
         let mut saw_exit = false;
+        let mut saw_terminal = false;
         for ev in events {
             let terminal = matches!(
                 ev,
@@ -2488,6 +2822,9 @@ impl Shared {
             );
             if matches!(ev, AcpEvent::AgentExited { .. }) {
                 saw_exit = true;
+            }
+            if terminal {
+                saw_terminal = true;
             }
             // A late end from an older turn must not flip the panel out
             // of a newer prompt already sent (e.g. during Stopping).
@@ -2520,6 +2857,9 @@ impl Shared {
             };
             self.emit_panel(&panel_ev);
         }
+        if saw_terminal {
+            self.emit_summarize_state();
+        }
         if ended || saw_exit {
             let (client, leftovers) = {
                 let mut state = self.0.lock().unwrap();
@@ -2539,13 +2879,13 @@ impl Shared {
                 };
                 let mut new_client = self.make_acp_client(&hub, &socket, &runtime, window_arc);
                 let mut fresh_line = false;
-                for text in leftovers {
+                for (text, kind) in leftovers {
                     let Some(c) = new_client.as_ref() else {
                         break;
                     };
-                    if c.prompt(text.clone()) {
+                    if c.prompt_kind(text.clone(), kind) {
                         let mut state = self.0.lock().unwrap();
-                        state.acp_runs.on_send(text);
+                        state.acp_runs.on_send(text, kind);
                         fresh_line |= std::mem::take(&mut state.acp_runs.new_line_pending);
                     } else {
                         new_client = None;
@@ -2557,6 +2897,100 @@ impl Shared {
                 }
                 if fresh_line {
                     self.emit_panel(&super::panel_ipc::PanelEvent::NewConversationStarted);
+                }
+            }
+        }
+    }
+
+    /// Drain finished; summarize availability follows the turn state.
+    fn emit_gate_state(&self) {
+        let (hub, conversation) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.bridge_hub.clone(),
+                state.acp_client.as_ref().and_then(|c| c.conversation()),
+            )
+        };
+        let waiting = match (&hub, conversation) {
+            (Some(hub), Some(c)) => hub.gate_waiting(c),
+            _ => false,
+        };
+        self.emit(&super::chrome_ipc::ChromeEvent::PanelWaitingChanged { waiting });
+        self.emit_panel(&super::panel_ipc::PanelEvent::GateWaiting { waiting });
+        if let (Some(hub), Some(c)) = (hub, conversation)
+            && let Some((pending_id, _, tool, title, host)) = hub.gate_visible(c)
+        {
+            self.emit_panel(&super::panel_ipc::PanelEvent::PermissionAsked {
+                pending_id,
+                agent: agent_def_for_window().display_name.to_string(),
+                verb: gate_verb(&tool),
+                tab_title: title,
+                host,
+            });
+        }
+    }
+
+    /// Drain D-03 gate notifications for this window's conversation
+    /// (the conversation's own window owns its questions).
+    fn drain_gate_events(&self) {
+        let (hub, conversation) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.bridge_hub.clone(),
+                state.acp_client.as_ref().and_then(|c| c.conversation()),
+            )
+        };
+        let (Some(hub), Some(conversation)) = (hub, conversation) else {
+            return;
+        };
+        let notifications = hub.drain_gate_notifications(conversation);
+        if notifications.is_empty() {
+            return;
+        }
+        let agent = agent_def_for_window().display_name.to_string();
+        for n in notifications {
+            match n {
+                super::bridge::GateNotification::Asked {
+                    pending_id,
+                    tool,
+                    title,
+                    host,
+                    ..
+                } => {
+                    self.emit_panel(&super::panel_ipc::PanelEvent::PermissionAsked {
+                        pending_id,
+                        agent: agent.clone(),
+                        verb: gate_verb(&tool),
+                        tab_title: title,
+                        host,
+                    });
+                }
+                super::bridge::GateNotification::Resolved { pending_id } => {
+                    self.emit_panel(&super::panel_ipc::PanelEvent::PermissionResolved {
+                        pending_id,
+                    });
+                }
+                super::bridge::GateNotification::NoAnswerLine {
+                    line_id,
+                    title,
+                    expired,
+                    ..
+                } => {
+                    let text = if expired {
+                        format!(
+                            "{agent} didn't change “{title}” because there was no answer in time."
+                        )
+                    } else {
+                        format!("You didn't allow {agent} to change “{title}”.")
+                    };
+                    self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
+                        text,
+                        allow_line_id: Some(line_id),
+                    });
+                }
+                super::bridge::GateNotification::WaitingChanged { waiting } => {
+                    self.emit_panel(&super::panel_ipc::PanelEvent::GateWaiting { waiting });
+                    self.emit(&super::chrome_ipc::ChromeEvent::PanelWaitingChanged { waiting });
                 }
             }
         }
@@ -2614,6 +3048,7 @@ impl Shared {
                 }
             }
             ChromeCommand::TogglePanel => self.toggle_panel(None),
+            ChromeCommand::SummarizeClicked => self.request_summary(),
             ChromeCommand::ToggleShortcuts => self.toggle_cheat_sheet(),
             ChromeCommand::CloseShortcuts => self.close_cheat_sheet(),
             ChromeCommand::AddressFocusChanged { focused } => {
@@ -2669,6 +3104,8 @@ impl Shared {
             // whole new tao window); here it is a deliberate no-op.
             ShortcutAction::NewPrivateWindow => {}
             ShortcutAction::ToggleCheatSheet => self.toggle_cheat_sheet(),
+            ShortcutAction::SummarizeThisPage => self.request_summary(),
+            ShortcutAction::ToggleAgentChat => self.toggle_panel(None),
         }
     }
 
@@ -2832,7 +3269,23 @@ impl Shared {
             // commands are never evaluated. Harness commands carry
             // bridge_ctx=None and behave exactly as before.
             if let Some(ctx) = p.cmd.bridge_ctx {
-                let refusal = {
+                // D-03 execution-time re-check: the answer epoch stamped
+                // at gate release must still be current (a takeover or
+                // close during the wait cannot retroactively authorize).
+                let gate_refusal = if ctx.gate_epoch > 0 {
+                    let hub = self.0.lock().unwrap().bridge_hub.clone();
+                    let stale = match hub {
+                        None => false,
+                        Some(hub) => match hub.conversation_for(ctx.session) {
+                            None => true,
+                            Some(conv) => hub.gate_epoch(conv, p.cmd.tab) != ctx.gate_epoch,
+                        },
+                    };
+                    stale.then_some(super::driver::DriverError::GateInvalidated)
+                } else {
+                    None
+                };
+                let refusal = gate_refusal.or_else(|| {
                     let state = self.0.lock().unwrap();
                     if let Some(e) = state.driver_shared.bridge_refusal(&ctx) {
                         Some(e)
@@ -2854,10 +3307,13 @@ impl Shared {
                             {
                                 Some(super::driver::DriverError::TabNotFound)
                             }
+                            Some(t) if ctx.gate_epoch > 0 && !t.owner.is_user() => {
+                                Some(super::driver::DriverError::GateInvalidated)
+                            }
                             Some(_) => None,
                         }
                     }
-                };
+                });
                 if let Some(e) = refusal {
                     let _ = p.cmd.reply.send(Err(e));
                     continue;
@@ -3088,6 +3544,7 @@ impl Shared {
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
         self.drain_acp_events();
+        self.drain_gate_events();
         self.park_due_agent_tabs();
         #[cfg(target_os = "macos")]
         self.close_page_closed_tabs();
@@ -3740,10 +4197,10 @@ mod tests {
     #[test]
     fn acp_run_tracker_suppresses_stale_terminal_and_keeps_leftovers() {
         let mut tracker = AcpRunTracker::default();
-        tracker.on_send("one".into());
+        tracker.on_send("one".into(), crate::browser::bridge::TurnKind::Message);
         // Second prompt sent during Stopping, before turn 1 ends.
         assert!(!tracker.is_stale_text());
-        tracker.on_send("two".into());
+        tracker.on_send("two".into(), crate::browser::bridge::TurnKind::Summary);
         assert!(tracker.is_stale_text());
         // Turn 1's late end: suppressed (turn 2 outstanding).
         assert!(tracker.on_terminal());
@@ -3755,14 +4212,94 @@ mod tests {
         assert!(tracker.take_leftovers_reset().is_empty());
         // Process dies under a prompt sent during Stopping: the text
         // survives for relaunch on a fresh process.
-        tracker.on_send("three".into());
-        tracker.on_send("four".into());
+        tracker.on_send("three".into(), crate::browser::bridge::TurnKind::Message);
+        tracker.on_send("four".into(), crate::browser::bridge::TurnKind::Summary);
         assert!(tracker.on_terminal()); // three ended, four outstanding
         let leftovers = tracker.take_leftovers_reset();
-        assert_eq!(leftovers, vec!["four".to_string()]);
+        assert_eq!(
+            leftovers,
+            vec![(
+                "four".to_string(),
+                crate::browser::bridge::TurnKind::Summary
+            )],
+            "a summary prompt keeps its kind through relaunch"
+        );
         assert!(tracker.new_line_pending, "caller keeps the fresh-line flag");
         // Idle terminal (no outstanding prompt) is never suppressed.
         assert!(!tracker.on_terminal());
+    }
+
+    #[test]
+    fn summarize_guard_matrix_and_chip_labels() {
+        use super::super::window::{chip_label_for, summarize_reason_for};
+        // Enabled on a loaded normal page.
+        assert_eq!(
+            summarize_reason_for(false, Some("https://example.com/"), false, false, false),
+            None
+        );
+        // Each disabled state carries its exact UI-SPEC reason.
+        assert_eq!(
+            summarize_reason_for(true, Some("https://example.com/"), false, false, false)
+                .as_deref(),
+            Some("Summarize is not available in a private window")
+        );
+        assert_eq!(
+            summarize_reason_for(false, Some("https://example.com/"), false, false, true)
+                .as_deref(),
+            Some("Wait for the current reply to finish")
+        );
+        assert_eq!(
+            summarize_reason_for(false, Some(""), false, false, false).as_deref(),
+            Some("Nothing to summarize on a new tab")
+        );
+        assert_eq!(
+            summarize_reason_for(false, None, false, false, false).as_deref(),
+            Some("Nothing to summarize on a new tab")
+        );
+        assert_eq!(
+            summarize_reason_for(false, Some("https://example.com/"), true, false, false)
+                .as_deref(),
+            Some("Wait for the page to finish loading")
+        );
+        assert_eq!(
+            summarize_reason_for(false, Some("https://example.com/"), false, true, false)
+                .as_deref(),
+            Some("Nothing to summarize on an error page")
+        );
+        // Chip table.
+        assert_eq!(chip_label_for(true, Some(("T", "https://x/", None))), None);
+        assert_eq!(
+            chip_label_for(false, None).as_deref(),
+            Some("No page attached")
+        );
+        assert_eq!(
+            chip_label_for(false, Some(("", "about:blank", None))).as_deref(),
+            Some("No page attached")
+        );
+        assert_eq!(
+            chip_label_for(false, Some(("My Title", "https://example.com/a", None))).as_deref(),
+            Some("For: My Title")
+        );
+        assert_eq!(
+            chip_label_for(false, Some(("", "https://example.com/a", None))).as_deref(),
+            Some("For: example.com")
+        );
+        assert_eq!(
+            chip_label_for(
+                false,
+                Some((
+                    "Error heading",
+                    "https://example.com/a",
+                    Some("https://bad.example.org/x")
+                ))
+            )
+            .as_deref(),
+            Some("For: bad.example.org")
+        );
+        // Long titles truncate at 32 chars + ellipsis.
+        let long = "a".repeat(50);
+        let label = chip_label_for(false, Some((&long, "https://example.com/", None))).unwrap();
+        assert_eq!(label, format!("For: {}…", "a".repeat(32)));
     }
 
     fn row(tab_id: u64, position: u64, url: &str, was_active: bool) -> TabRow {

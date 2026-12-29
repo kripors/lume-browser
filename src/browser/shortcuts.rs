@@ -18,6 +18,8 @@ pub enum ShortcutAction {
     /// Advertised in the table; wired in Plan 04 (WindowKind::Private).
     NewPrivateWindow,
     ToggleCheatSheet,
+    SummarizeThisPage,
+    ToggleAgentChat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "New Private Window",
         "⌘⇧N",
     ),
+    s(
+        ShortcutAction::SummarizeThisPage,
+        "Summarize This Page",
+        "⌘⇧S",
+    ),
+    s(ShortcutAction::ToggleAgentChat, "Agent Chat", "⌘⇧A"),
     s(ShortcutAction::ToggleCheatSheet, "Keyboard Shortcuts", "⌘/"),
 ];
 
@@ -117,6 +125,8 @@ pub fn lookup(key: char, command: bool, shift: bool) -> Option<ShortcutAction> {
         '+' | '=' => ShortcutAction::ZoomIn,
         '-' | '_' => ShortcutAction::ZoomOut,
         '0' => ShortcutAction::ActualSize,
+        's' if shift => ShortcutAction::SummarizeThisPage,
+        'a' if shift => ShortcutAction::ToggleAgentChat,
         '/' => ShortcutAction::ToggleCheatSheet,
         _ => return None,
     };
@@ -163,6 +173,8 @@ mod tests {
             ("⌘−", "Zoom Out"),
             ("⌘0", "Actual Size"),
             ("⌘⇧N", "New Private Window"),
+            ("⌘⇧S", "Summarize This Page"),
+            ("⌘⇧A", "Agent Chat"),
             ("⌘/", "Keyboard Shortcuts"),
         ];
         let rows = cheat_sheet_rows();
@@ -216,6 +228,10 @@ mod tests {
         assert_eq!(lookup('0', true, false), Some(ActualSize));
         assert_eq!(lookup('n', true, true), Some(NewPrivateWindow));
         assert_eq!(lookup('/', true, false), Some(ToggleCheatSheet));
+        assert_eq!(lookup('s', true, true), Some(SummarizeThisPage));
+        assert_eq!(lookup('a', true, true), Some(ToggleAgentChat));
+        assert_eq!(lookup('s', true, false), None);
+        assert_eq!(lookup('a', true, false), None);
     }
 
     #[test]

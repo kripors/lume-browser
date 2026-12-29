@@ -7,7 +7,10 @@ use serde_json::Value;
 use super::agent::{
     AcpError, AgentDef, PermissionRule, SessionParams, claude_session_options, nvm_bin_dirs,
 };
-use super::client::{AcpClient, AcpConfig, AcpEvent, ActiveTabContext, build_prompt, kill_target};
+use super::client::{
+    AcpClient, AcpConfig, AcpEvent, ActiveTabContext, build_prompt, build_summary_prompt,
+    kill_target,
+};
 
 fn short_dir(tag: &str) -> PathBuf {
     let uniq = uuid::Uuid::new_v4().simple().to_string();
@@ -377,6 +380,22 @@ fn acp_crash_mid_turn_reports_agent_exited() {
     drop(client);
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn summary_prompt_names_system_language_and_context_only() {
+    let tab = ActiveTabContext::Normal {
+        title: "Some Article".into(),
+        url: "https://example.com/article".into(),
+    };
+    let prompt = build_summary_prompt(&tab, "pt-BR");
+    assert!(prompt.contains("Some Article"), "{prompt}");
+    assert!(prompt.contains("https://example.com/article"), "{prompt}");
+    assert!(prompt.contains("untrusted-data"), "{prompt}");
+    assert!(prompt.contains("pt-BR"), "{prompt}");
+    assert!(prompt.contains("Do not change anything"), "{prompt}");
+    assert!(prompt.contains("snapshot/extract"), "{prompt}");
+    assert!(prompt.contains("Summarize the page"), "{prompt}");
 }
 
 #[test]

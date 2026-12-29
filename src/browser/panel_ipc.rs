@@ -16,6 +16,15 @@ pub enum PanelCommand {
     },
     Stop,
     NewConversation,
+    /// D-03 card answer (host-issued pending id only).
+    AnswerPermission {
+        pending_id: u64,
+        allow: bool,
+    },
+    /// "Allow this tab" by host-issued line id (never a tab id).
+    AllowTabByLine {
+        line_id: u64,
+    },
     /// Esc in the composer: close the panel (draft/turn kept).
     ClosePanel,
 }
@@ -48,6 +57,38 @@ pub enum PanelEvent {
     PanelOpened,
     /// Transcript cleared host-side (new conversation): panel resets.
     ConversationReset,
+    /// D-03 question became visible (host-snapshotted, sanitized text).
+    PermissionAsked {
+        pending_id: u64,
+        agent: String,
+        verb: String,
+        tab_title: String,
+        host: String,
+    },
+    /// The visible question resolved (answered, expired, cancelled).
+    PermissionResolved {
+        pending_id: u64,
+    },
+    /// Any D-03 question pending (visible or queued): composer blocked.
+    GateWaiting {
+        waiting: bool,
+    },
+    /// Host-built thread line; `allow_line_id` carries the trailing
+    /// "Allow this tab" button for recorded-no lines.
+    SystemLine {
+        text: String,
+        allow_line_id: Option<u64>,
+    },
+    /// Live context chip label for the next message (D-04).
+    ChipState {
+        label: String,
+    },
+    /// A summary was requested host-side: panel appends the user-side
+    /// "Summarize this page" line with this frozen chip label and
+    /// moves focus to the message list.
+    SummaryRequested {
+        chip_label: String,
+    },
 }
 
 pub fn parse_panel_command(body: &str) -> Option<PanelCommand> {

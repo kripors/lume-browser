@@ -13,12 +13,21 @@
       <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
     </button>
   </div>
-  <div id="messages" aria-live="polite">
+  <div id="messages" aria-live="polite" tabindex="-1">
     <div id="empty-state">
       <div id="empty-heading">Chat with Claude Code</div>
       <div id="empty-body">Ask Claude Code to look at or change the page you're viewing. It only starts when you send your first message.</div>
     </div>
   </div>
+  <div id="permission-card" hidden aria-live="assertive">
+    <div id="permission-heading"></div>
+    <div id="permission-body"></div>
+    <div id="permission-buttons">
+      <button id="permission-allow" type="button">Allow in this conversation</button>
+      <button id="permission-deny" type="button">Don't allow</button>
+    </div>
+  </div>
+  <div id="chip-row"><span id="context-chip"></span></div>
   <div id="composer">
     <textarea id="composer-input" rows="1" placeholder="Message Claude Code…" aria-label="Message the agent"></textarea>
     <button class="icon-btn" id="send-btn" aria-label="Send" title="Send (Enter)">

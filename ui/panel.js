@@ -12,6 +12,63 @@ const stopIcon = $("stop-icon");
 
 let running = false;
 let stopping = false;
+let gateWaiting = false;
+let pendingId = null;
+let chipLabel = "No page attached";
+const cardEl = $("permission-card");
+const chipEl = $("context-chip");
+
+function appendFrozenChip(label) {
+  const el = document.createElement("span");
+  el.className = "frozen-chip";
+  el.textContent = label;
+  messagesEl.appendChild(el);
+  scrollToBottom();
+  return el;
+}
+
+function applyGateWaiting() {
+  if (!running) {
+    sendBtn.setAttribute(
+      "aria-disabled",
+      gateWaiting || !inputEl.value.trim() ? "true" : "false"
+    );
+    sendBtn.title = gateWaiting ? "Answer the question above first" : "Send (Enter)";
+    sendBtn.setAttribute("aria-label", gateWaiting ? "Answer the question above first" : "Send");
+  }
+}
+
+function showCard(event) {
+  pendingId = event.pending_id;
+  $("permission-heading").textContent = `Let ${event.agent} change this tab?`;
+  $("permission-body").textContent =
+    `${event.agent} wants to ${event.verb} in “${event.tab_title}” (${event.host}). ` +
+    `Allow changes to this tab for this conversation?`;
+  cardEl.hidden = false;
+  scrollToBottom();
+}
+
+function hideCard() {
+  const hadFocus = cardEl.contains(document.activeElement);
+  cardEl.hidden = true;
+  pendingId = null;
+  if (hadFocus) inputEl.focus();
+}
+
+$("permission-allow").addEventListener("click", () => {
+  if (pendingId == null) return;
+  send({ type: "answer_permission", pending_id: pendingId, allow: true });
+});
+$("permission-deny").addEventListener("click", () => {
+  if (pendingId == null) return;
+  send({ type: "answer_permission", pending_id: pendingId, allow: false });
+});
+cardEl.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && pendingId != null) {
+    e.preventDefault();
+    send({ type: "answer_permission", pending_id: pendingId, allow: false });
+  }
+});
 let streamingBubble = null;
 let thinkingEl = null;
 let composing = false;
@@ -77,7 +134,9 @@ function showThinking() {
 function sendMessage() {
   const text = inputEl.value;
   if (!text.trim()) return;
+  if (gateWaiting) return;
   appendBubble("user", text);
+  appendFrozenChip(chipLabel);
   inputEl.value = "";
   // A message sent during Stopping queues host-side as the next turn;
   // the old partial bubble stays, new chunks start a fresh bubble.
@@ -140,7 +199,47 @@ window.__lume_receive = (event) => {
     case "panel_opened":
       inputEl.focus();
       break;
+    case "permission_asked":
+      showCard(event);
+      break;
+    case "permission_resolved":
+      hideCard();
+      break;
+    case "gate_waiting":
+      gateWaiting = !!event.waiting;
+      applyGateWaiting();
+      break;
+    case "chip_state":
+      chipLabel = event.label || "No page attached";
+      if (chipEl) chipEl.textContent = chipLabel;
+      break;
+    case "system_line": {
+      const line = appendStatus(event.text || "", false);
+      if (event.allow_line_id != null) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "allow-this-tab-btn";
+        btn.textContent = "Allow this tab";
+        btn.addEventListener("click", () => {
+          btn.remove();
+          send({ type: "allow_tab_by_line", line_id: event.allow_line_id });
+        });
+        line.appendChild(btn);
+      }
+      break;
+    }
+    case "summary_requested":
+      appendBubble("user", "Summarize this page");
+      appendFrozenChip(event.chip_label || chipLabel);
+      streamingBubble = null;
+      setRunning(true);
+      showThinking();
+      messagesEl.focus();
+      break;
     case "conversation_reset":
+      hideCard();
+      gateWaiting = false;
+      applyGateWaiting();
       clearThinking();
       streamingBubble = null;
       stopping = false;
@@ -178,8 +277,7 @@ inputEl.addEventListener("keydown", (e) => {
   }
 });
 inputEl.addEventListener("input", () => {
-  const empty = !inputEl.value.trim();
-  sendBtn.setAttribute("aria-disabled", empty && !running ? "true" : "false");
+  applyGateWaiting();
 });
 
 setRunning(false);

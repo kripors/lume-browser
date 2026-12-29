@@ -16,9 +16,40 @@ const zoomBtn = $("zoom-indicator");
 const privatePill = $("private-pill");
 const externalPill = $("external-pill");
 const chatBtn = $("chat-btn");
+const summarizeBtn = $("summarize-btn");
+const summarizeReason = $("summarize-reason");
+const waitingDot = $("waiting-dot");
+let panelOpen = false;
+let panelWaiting = false;
+function applySummarizeState(enabled, reason) {
+  if (!summarizeBtn) return;
+  summarizeBtn.setAttribute("aria-disabled", enabled ? "false" : "true");
+  summarizeBtn.classList.toggle("disabled", !enabled);
+  if (reason) {
+    summarizeBtn.title = reason;
+    if (summarizeReason) summarizeReason.textContent = reason;
+  } else {
+    summarizeBtn.title = "Summarize this page (⌘⇧S)";
+    if (summarizeReason) summarizeReason.textContent = "";
+  }
+}
+function applyPanelWaiting() {
+  if (waitingDot) waitingDot.hidden = !(panelWaiting && !panelOpen);
+  if (chatBtn && chatBtn.getAttribute("aria-disabled") !== "true") {
+    chatBtn.setAttribute("aria-label", panelWaiting ? "Agent chat: waiting for your answer" : "Agent chat");
+    chatBtn.title = panelWaiting ? "Agent chat: waiting for your answer (⌘⇧A)" : "Agent chat (⌘⇧A)";
+  }
+}
 function applyPrivate(isPrivate) {
   document.body.classList.toggle("private", !!isPrivate);
   if (privatePill) privatePill.hidden = !isPrivate;
+  if (summarizeBtn) {
+    summarizeBtn.setAttribute("aria-disabled", isPrivate ? "true" : "false");
+    if (isPrivate) {
+      summarizeBtn.title = "Summarize is not available in a private window";
+      if (summarizeReason) summarizeReason.textContent = "Summarize is not available in a private window";
+    }
+  }
   if (chatBtn) {
     // No `disabled` attribute: the tooltip reason must still show.
     chatBtn.setAttribute("aria-disabled", isPrivate ? "true" : "false");
@@ -346,7 +377,16 @@ window.__lume_receive = (event) => {
       document.body.classList.remove("cheat-open");
       break;
     case "panel_open_changed":
+      panelOpen = !!event.open;
       if (chatBtn) chatBtn.setAttribute("aria-pressed", event.open ? "true" : "false");
+      applyPanelWaiting();
+      break;
+    case "panel_waiting_changed":
+      panelWaiting = !!event.waiting;
+      applyPanelWaiting();
+      break;
+    case "summarize_state":
+      applySummarizeState(!!event.enabled, event.reason || null);
       break;
   }
 };
@@ -390,6 +430,12 @@ addressEl.addEventListener("keydown", (e) => {
 reloadStopBtn.addEventListener("click", () => send({ type: loading ? "stop" : "reload" }));
 $("back-btn").addEventListener("click", () => send({ type: "back" }));
 $("forward-btn").addEventListener("click", () => send({ type: "forward" }));
+if (summarizeBtn) {
+  summarizeBtn.addEventListener("click", () => {
+    if (summarizeBtn.getAttribute("aria-disabled") === "true") return;
+    send({ type: "summarize_clicked" });
+  });
+}
 $("chat-btn").addEventListener("click", () => {
   if (chatBtn && chatBtn.getAttribute("aria-disabled") === "true") return;
   send({ type: "toggle_panel" });
@@ -425,6 +471,8 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "-" || e.key === "_") { e.preventDefault(); send({ type: "zoom_out" }); }
   else if (k === "0") { e.preventDefault(); send({ type: "set_zoom", percent: 100 }); }
   else if (e.key === "/") { e.preventDefault(); send({ type: "toggle_shortcuts" }); }
+  else if (k === "s" && e.shiftKey) { e.preventDefault(); if (summarizeBtn && summarizeBtn.getAttribute("aria-disabled") !== "true") send({ type: "summarize_clicked" }); }
+  else if (k === "a" && e.shiftKey) { e.preventDefault(); send({ type: "toggle_panel" }); }
 });
 
 renderAddress(); renderProgress();

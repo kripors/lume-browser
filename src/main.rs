@@ -45,6 +45,8 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
         ShortcutAction::ActualSize => (Modifiers::META, Code::Digit0),
         ShortcutAction::NewPrivateWindow => (Modifiers::META | Modifiers::SHIFT, Code::KeyN),
         ShortcutAction::ToggleCheatSheet => (Modifiers::META, Code::Slash),
+        ShortcutAction::SummarizeThisPage => (Modifiers::META | Modifiers::SHIFT, Code::KeyS),
+        ShortcutAction::ToggleAgentChat => (Modifiers::META | Modifiers::SHIFT, Code::KeyA),
     };
     Accelerator::new(mods, code)
 }

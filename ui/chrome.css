@@ -120,6 +120,17 @@ body.cheat-open { height: 100vh; }
 .icon-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat-btn[aria-disabled="true"] { opacity: 0.35; }
 .chat-btn[aria-pressed="true"] { background: var(--secondary); }
+.chat-btn { position: relative; }
+#summarize-btn[aria-disabled="true"] { opacity: 0.35; }
+#summarize-btn { margin-right: 4px; }
+#waiting-dot {
+  position: absolute; top: 2px; right: 2px; width: 8px; height: 8px;
+  border-radius: 50%; background: var(--accent);
+}
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap;
+}
 #address-wrap {
   flex: 1; height: 28px; display: flex; align-items: center; gap: 4px;
   background: var(--secondary); border-radius: 6px; padding: 0 8px; min-width: 0;

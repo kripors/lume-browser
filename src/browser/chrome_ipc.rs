@@ -43,6 +43,8 @@ pub enum ChromeCommand {
     },
     /// Balloon click: toggle the agent panel (normal windows only).
     TogglePanel,
+    /// Summarize button click (host re-checks every guard).
+    SummarizeClicked,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +124,16 @@ pub enum ChromeEvent {
     /// Agent panel open state (balloon pressed state).
     PanelOpenChanged {
         open: bool,
+    },
+    /// D-03 question waiting (balloon waiting dot + tooltip).
+    PanelWaitingChanged {
+        waiting: bool,
+    },
+    /// Summarize button state (aria-disabled + reason; never the
+    /// disabled attribute, so the reason stays announced).
+    SummarizeState {
+        enabled: bool,
+        reason: Option<String>,
     },
 }
 
