@@ -10,6 +10,7 @@ const progressFill = $("progress-fill");
 const reloadStopBtn = $("reload-stop-btn");
 const reloadIcon = $("reload-icon");
 const stopIcon = $("stop-icon");
+const searchIcon = $("search-icon");
 const lockIcon = $("lock-icon");
 const notSecure = $("not-secure-label");
 const zoomBtn = $("zoom-indicator");
@@ -115,9 +116,11 @@ function renderAddress() {
   const isHttp = url.startsWith("http://");
   // Host-owned: false on the error page, where no connection was made.
   const isHttps = !!(tab && tab.secure);
+  const showNotSecure = !!(isHttp && url);
   // SVGElement has no `hidden` IDL property; toggle the attribute.
   lockIcon.toggleAttribute("hidden", !isHttps);
-  notSecure.hidden = !(isHttp && url);
+  notSecure.hidden = !showNotSecure;
+  if (searchIcon) searchIcon.toggleAttribute("hidden", isHttps || showNotSecure);
   lockIcon.setAttribute("aria-label", tr("Secure connection"));
   const zoom = tab ? tab.zoom : 100;
   zoomBtn.hidden = !(zoom && zoom !== 100);
@@ -171,8 +174,10 @@ function globeNode() {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 16 16"); svg.setAttribute("width", "16"); svg.setAttribute("height", "16");
   const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-  c.setAttribute("cx", "8"); c.setAttribute("cy", "8"); c.setAttribute("r", "6.5");
+  c.setAttribute("cx", "8"); c.setAttribute("cy", "8"); c.setAttribute("r", "6");
   c.setAttribute("fill", "none"); c.setAttribute("stroke", "currentColor");
+  c.setAttribute("stroke-width", "1.4"); c.setAttribute("stroke-linecap", "round");
+  c.setAttribute("stroke-linejoin", "round");
   svg.appendChild(c); return svg;
 }
 
@@ -186,12 +191,14 @@ function agentChip() {
   const head = document.createElementNS("http://www.w3.org/2000/svg", "rect");
   head.setAttribute("x", "2.5"); head.setAttribute("y", "5"); head.setAttribute("width", "11"); head.setAttribute("height", "8");
   head.setAttribute("rx", "2"); head.setAttribute("fill", "none");
-  head.setAttribute("stroke", "currentColor"); head.setAttribute("stroke-width", "1.5");
+  head.setAttribute("stroke", "currentColor"); head.setAttribute("stroke-width", "1.4");
+  head.setAttribute("stroke-linecap", "round"); head.setAttribute("stroke-linejoin", "round");
   svg.appendChild(head);
   const ant = document.createElementNS("http://www.w3.org/2000/svg", "path");
   ant.setAttribute("d", "M8 5V2.5M5.5 2.5h5");
-  ant.setAttribute("stroke", "currentColor"); ant.setAttribute("stroke-width", "1.5");
+  ant.setAttribute("stroke", "currentColor"); ant.setAttribute("stroke-width", "1.4");
   ant.setAttribute("fill", "none"); ant.setAttribute("stroke-linecap", "round");
+  ant.setAttribute("stroke-linejoin", "round");
   svg.appendChild(ant);
   for (const cx of ["5.5", "10.5"]) {
     const eye = document.createElementNS("http://www.w3.org/2000/svg", "circle");
@@ -229,11 +236,12 @@ function renderTabs() {
     close.setAttribute("aria-hidden", "true");
     close.title = tr("Close tab");
     const x = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    x.setAttribute("viewBox", "0 0 16 16"); x.setAttribute("width", "10"); x.setAttribute("height", "10");
+    x.setAttribute("viewBox", "0 0 16 16"); x.setAttribute("width", "12"); x.setAttribute("height", "12");
     const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    p.setAttribute("d", "M4 4l8 8M12 4l-8 8");
-    p.setAttribute("stroke", "currentColor"); p.setAttribute("stroke-width", "1.8");
+    p.setAttribute("d", "M5 5l6 6M11 5l-6 6");
+    p.setAttribute("stroke", "currentColor"); p.setAttribute("stroke-width", "1.4");
     p.setAttribute("fill", "none"); p.setAttribute("stroke-linecap", "round");
+    p.setAttribute("stroke-linejoin", "round");
     x.appendChild(p);
     close.appendChild(x);
     close.addEventListener("click", (e) => { e.stopPropagation(); send({ type: "close_tab", tab_id: tab.id }); });
@@ -323,6 +331,9 @@ window.__lume_receive = (event) => {
       break;
     case "window_kind_changed":
       applyPrivate(!!event.private);
+      break;
+    case "window_fullscreen_changed":
+      document.body.classList.toggle("fullscreen", !!event.fullscreen);
       break;
     case "external_access_changed":
       if (externalPill) externalPill.hidden = !event.on;
@@ -514,6 +525,24 @@ zoomBtn.addEventListener("click", () => send({ type: "set_zoom", percent: 100 })
 $("cheat-scrim").addEventListener("click", () => send({ type: "close_shortcuts" }));
 $("cheat-close").addEventListener("click", () => send({ type: "close_shortcuts" }));
 tabsEl.addEventListener("dragover", (e) => { if (dragId != null) e.preventDefault(); });
+
+// Empty space in the tab strip and toolbar drags the window; double-click
+// follows the macOS title bar preference. Controls and tabs never move it.
+function isDragSurface(target) {
+  if (!target || !target.closest) return false;
+  if (!target.closest("#tab-strip, #toolbar")) return false;
+  return !target.closest("button, input, a, .tab, #address-wrap, #private-pill, #external-pill, #cheat-sheet");
+}
+document.addEventListener("mousedown", (e) => {
+  if (e.button === 0 && e.detail === 1 && isDragSurface(e.target)) {
+    send({ type: "drag_window" });
+  }
+});
+document.addEventListener("dblclick", (e) => {
+  if (e.button === 0 && isDragSurface(e.target)) {
+    send({ type: "titlebar_double_click" });
+  }
+});
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !cheatEl.hidden) {
