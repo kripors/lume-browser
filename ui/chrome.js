@@ -443,6 +443,10 @@ if (summarizeBtn) {
     send({ type: "summarize_clicked" });
   });
 }
+// The address bar keeps its focus, so closing the panel can return there.
+for (const btn of [chatBtn, summarizeBtn]) {
+  if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
+}
 $("chat-btn").addEventListener("click", () => {
   if (chatBtn && chatBtn.getAttribute("aria-disabled") === "true") return;
   send({ type: "toggle_panel" });

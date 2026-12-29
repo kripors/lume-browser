@@ -480,6 +480,17 @@ enum PanelPrevFocus {
     None,
 }
 
+/// Clicking a toolbar button hands the keyboard to the chrome before
+/// the panel opens; the user came from the page.
+fn focus_before_open(opener: PanelOpener, now: PanelPrevFocus) -> PanelPrevFocus {
+    match (opener, now) {
+        (PanelOpener::Balloon | PanelOpener::SummarizeClick, PanelPrevFocus::Chrome) => {
+            PanelPrevFocus::Page
+        }
+        _ => now,
+    }
+}
+
 struct State {
     chrome: Option<WebView>,
     panel: Option<WebView>,
@@ -2720,7 +2731,7 @@ impl Shared {
             let open = state.panel_open;
             if open && !was_open {
                 state.panel_opener = opener;
-                state.panel_prev_focus = prev_focus_now;
+                state.panel_prev_focus = focus_before_open(opener, prev_focus_now);
             }
             open
         };
@@ -2754,7 +2765,12 @@ impl Shared {
             self.restart_my_gate_guards();
             self.emit_gate_state();
             self.emit_chip();
-        } else {
+        } else if !matches!(
+            prev_focus_now,
+            PanelPrevFocus::Page | PanelPrevFocus::Address
+        ) {
+            // The user typing in the page or the address bar keeps the
+            // keyboard when the panel closes.
             // Focus return (UI-SPEC): keyboard openers → balloon;
             // otherwise the surface focused when the panel opened.
             // The legacy had-keyboard page hand-back covers the

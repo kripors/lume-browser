@@ -183,9 +183,9 @@ svg.destructive { color: var(--destructive); }
   background: var(--secondary); border: 1px solid var(--separator); border-radius: 12px;
 }
 #permission-heading { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
-#permission-buttons { display: flex; gap: 8px; margin-top: 12px; }
+#permission-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 #permission-buttons button {
-  height: 28px; padding: 0 12px; border-radius: 6px; cursor: pointer;
+  height: 28px; padding: 0 12px; white-space: nowrap; border-radius: 6px; cursor: pointer;
   font: inherit; background: transparent; color: var(--text);
 }
 #permission-allow { background: var(--secondary); border: 1px solid var(--separator); }

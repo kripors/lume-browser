@@ -737,7 +737,8 @@ function showCard(event) {
 // composer; a mouse answer leaves focus where it was.
 let focusComposerAfterAnswer = false;
 function hideCard() {
-  const move = focusComposerAfterAnswer;
+  // A hidden button cannot keep the keyboard (expiry, closed tab).
+  const move = focusComposerAfterAnswer || cardEl.contains(document.activeElement);
   focusComposerAfterAnswer = false;
   cardEl.hidden = true;
   pendingId = null;
@@ -972,7 +973,8 @@ inputEl.addEventListener("input", () => {
 const resizeHandle = $("resize-handle");
 let dragState = null;
 function dragWidth(e) {
-  return Math.round(dragState.startWidth + (dragState.startX - e.clientX));
+  // Screen coordinates: the panel's own left edge moves with the drag.
+  return Math.round(dragState.startWidth + (dragState.startX - e.screenX));
 }
 function endDrag(restore) {
   if (!dragState) return;
@@ -983,7 +985,7 @@ function endDrag(restore) {
 if (resizeHandle) {
   resizeHandle.addEventListener("pointerdown", (e) => {
     if (e.button !== undefined && e.button !== 0) return;
-    dragState = { startX: e.clientX, startWidth: window.innerWidth };
+    dragState = { startX: e.screenX, startWidth: window.innerWidth };
     try { resizeHandle.setPointerCapture(e.pointerId); } catch (err) { /* synthetic events may lack capture */ }
     e.preventDefault();
   });
