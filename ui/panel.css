@@ -61,7 +61,7 @@ body {
   padding: 8px 16px;
 }
 #switch-bar[hidden] { display: none; }
-#switch-bar-text { flex: 1 1 140px; }
+#switch-bar-text { flex: 1 1 100%; }
 #switch-start {
   height: 28px; border-radius: 6px; border: 1px solid var(--separator);
   background: var(--secondary); color: var(--text); font: inherit; padding: 0 10px;

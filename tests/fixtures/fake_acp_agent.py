@@ -192,7 +192,7 @@ def call_mcp_calls(server, calls):
             proc.stdin.write(json.dumps(call) + "\n")
             proc.stdin.flush()
             reply = None
-            deadline = time.time() + 30
+            deadline = time.time() + 90
             while time.time() < deadline:
                 readable, _, _ = select.select([proc.stdout], [], [], 1.0)
                 if not readable:

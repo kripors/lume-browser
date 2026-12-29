@@ -72,6 +72,14 @@ fn suppress_page_focus(wv: &objc2_web_kit::WKWebView, suppress: bool) {
     }
 }
 
+/// Whether this webview is its window's first responder.
+#[cfg(target_os = "macos")]
+fn holds_keyboard(wv: &objc2_web_kit::WKWebView) -> bool {
+    wv.window()
+        .and_then(|w| w.firstResponder())
+        .is_some_and(|r| std::ptr::addr_eq(&*r, wv))
+}
+
 /// Configuration WebKit hands over for a page-opened window; the new
 /// webview must be built from it to keep `window.opener`.
 #[cfg(target_os = "macos")]
@@ -682,6 +690,19 @@ struct PendingDriverCmd {
     woke: bool,
 }
 
+/// Set once in `main`; lets other threads wake the event loop.
+pub static LOOP_PROXY: std::sync::OnceLock<tao::event_loop::EventLoopProxy<()>> =
+    std::sync::OnceLock::new();
+
+/// Wake the loop, which polls every window. Agent tasks must use this:
+/// `Window::request_redraw`, and dropping the last `Window`, wait for the
+/// main thread, and at quit the main thread waits for those tasks.
+fn wake_loop() {
+    if let Some(proxy) = LOOP_PROXY.get() {
+        let _ = proxy.send_event(());
+    }
+}
+
 #[derive(Clone)]
 struct Shared(Arc<Mutex<State>>);
 
@@ -1219,15 +1240,17 @@ impl Shared {
     #[cfg(target_os = "macos")]
     fn guard_keyboard_focus(&self, ids: impl Iterator<Item = TabId>) {
         let active = self.active_id();
+        let in_chat = {
+            use wry::WebViewExtMacOS;
+            let state = self.0.lock().unwrap();
+            let panel = state.panel.as_ref().map(|v| v.webview());
+            state.panel_open && panel.is_some_and(|p| holds_keyboard(&p))
+        };
         let mut held_in_background = false;
         for id in ids {
             self.with_cloned_wkwebview(id, |wv| {
-                suppress_page_focus(wv, Some(id) != active);
-                if Some(id) != active
-                    && let Some(responder) = wv.window().and_then(|w| w.firstResponder())
-                {
-                    held_in_background |= std::ptr::addr_eq(&*responder, wv);
-                }
+                suppress_page_focus(wv, Some(id) != active || in_chat);
+                held_in_background |= Some(id) != active && holds_keyboard(wv);
             });
         }
         // A hidden panel must never hold the keyboard either: if it is
@@ -3189,19 +3212,18 @@ impl Shared {
             });
             return;
         };
-        let (hub, socket, runtime, window_arc) = {
+        let (hub, socket, runtime) = {
             let state = self.0.lock().unwrap();
             (
                 state.bridge_hub.clone(),
                 state.bridge_socket.clone(),
                 state.runtime.clone(),
-                state.window.clone(),
             )
         };
         let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
             return;
         };
-        if self.prompt_agent(&hub, &socket, &runtime, window_arc, prompt_text, kind) {
+        if self.prompt_agent(&hub, &socket, &runtime, prompt_text, kind) {
             self.0.lock().unwrap().last_failed_prompt = None;
         } else {
             self.emit_error("connection_lost", None);
@@ -3210,7 +3232,7 @@ impl Shared {
 
     fn panel_send_message(&self, text: String) {
         use crate::acp::client::{ActiveTabContext, build_prompt};
-        let (private, hub, socket, runtime, window_arc, context) = {
+        let (private, hub, socket, runtime, context) = {
             let state = self.0.lock().unwrap();
             let context = match state.model.active_tab() {
                 Some(tab) if tab.url.is_empty() || tab.url == "about:blank" => {
@@ -3227,7 +3249,6 @@ impl Shared {
                 state.bridge_hub.clone(),
                 state.bridge_socket.clone(),
                 state.runtime.clone(),
-                state.window.clone(),
                 context,
             )
         };
@@ -3261,7 +3282,6 @@ impl Shared {
             &hub,
             &socket,
             &runtime,
-            window_arc,
             prompt_text,
             super::bridge::TurnKind::Message,
         ) {
@@ -3280,7 +3300,6 @@ impl Shared {
         hub: &super::bridge::ConversationHub,
         socket: &std::path::Path,
         runtime: &tokio::runtime::Handle,
-        window_arc: Option<Arc<Window>>,
         prompt_text: String,
         kind: super::bridge::TurnKind,
     ) -> bool {
@@ -3292,8 +3311,7 @@ impl Shared {
             state.agent_picker.cancel_pending();
             state.acp_client.take()
         };
-        let mut client =
-            existing.or_else(|| self.make_acp_client(hub, socket, runtime, window_arc.clone()));
+        let mut client = existing.or_else(|| self.make_acp_client(hub, socket, runtime));
         if client
             .as_ref()
             .is_some_and(|c| !c.prompt_kind(prompt_text.clone(), kind))
@@ -3307,7 +3325,7 @@ impl Shared {
                 state.acp_runs.new_line_pending = true;
                 state.acp_runs.take_leftovers_reset()
             };
-            client = self.make_acp_client(hub, socket, runtime, window_arc.clone());
+            client = self.make_acp_client(hub, socket, runtime);
             if let Some(client) = &client {
                 for (text, kind) in leftovers {
                     client.prompt_kind(text.clone(), kind);
@@ -3326,13 +3344,8 @@ impl Shared {
         };
         if let Some(c) = &client
             && let Some(conversation) = c.conversation()
-            && let Some(window) = &window_arc
         {
-            let w = window.clone();
-            hub.register_gate_wake(
-                conversation,
-                Arc::new(move || w.request_redraw()) as Arc<dyn Fn() + Send + Sync>,
-            );
+            hub.register_gate_wake(conversation, Arc::new(wake_loop));
         }
         self.0.lock().unwrap().acp_client = client;
         if fresh_line {
@@ -3408,7 +3421,7 @@ impl Shared {
             return;
         }
         let chip = self.chip_label();
-        let (hub, socket, runtime, window_arc, tab, context) = {
+        let (hub, socket, runtime, tab, context) = {
             let state = self.0.lock().unwrap();
             if state.kind == WindowKind::Private {
                 return;
@@ -3424,7 +3437,6 @@ impl Shared {
                 state.bridge_hub.clone(),
                 state.bridge_socket.clone(),
                 state.runtime.clone(),
-                state.window.clone(),
                 tab.id,
                 context,
             )
@@ -3452,7 +3464,6 @@ impl Shared {
             &hub,
             &socket,
             &runtime,
-            window_arc,
             prompt_text,
             super::bridge::TurnKind::Summary,
         ) {
@@ -3467,12 +3478,10 @@ impl Shared {
         hub: &super::bridge::ConversationHub,
         socket: &std::path::Path,
         runtime: &tokio::runtime::Handle,
-        window_arc: Option<Arc<Window>>,
     ) -> Option<crate::acp::client::AcpClient> {
         use crate::acp::client::AcpConfig;
         let workdir = crate::acp::agent::lume_workdir().ok()?;
-        let wake: Option<Arc<dyn Fn() + Send + Sync>> =
-            window_arc.map(|w| Arc::new(move || w.request_redraw()) as Arc<dyn Fn() + Send + Sync>);
+        let wake: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(wake_loop));
         let def = self.active_agent_def();
         {
             let mut state = self.0.lock().unwrap();
@@ -3529,12 +3538,11 @@ impl Shared {
                 state.bridge_hub.clone(),
                 state.bridge_socket.clone(),
                 state.runtime.clone(),
-                state.window.clone(),
                 client.conversation(),
             );
             (items, ended, parts)
         };
-        let (hub, _, _, _, conversation) = &parts;
+        let (hub, _, _, conversation) = &parts;
         if let (Some(hub), Some(conversation)) = (hub, conversation) {
             for ev in hub.drain_tool_lines(*conversation) {
                 items.push(Item::Tool(ev));
@@ -3692,10 +3700,10 @@ impl Shared {
             // during Stopping, then escalation kill/crash) are not
             // lost: relaunch them once on a fresh process.
             if !leftovers.is_empty() {
-                let (Some(hub), Some(socket), Some(runtime), window_arc, _) = parts else {
+                let (Some(hub), Some(socket), Some(runtime), _) = parts else {
                     return;
                 };
-                let mut new_client = self.make_acp_client(&hub, &socket, &runtime, window_arc);
+                let mut new_client = self.make_acp_client(&hub, &socket, &runtime);
                 let mut fresh_line = false;
                 for (text, kind) in leftovers {
                     let Some(c) = new_client.as_ref() else {
@@ -4350,6 +4358,11 @@ impl Shared {
             // call, so synchronous WebKit re-entry cannot deadlock).
             #[cfg(target_os = "macos")]
             if !self.with_cloned_wkwebview(cmd.tab, |wv| {
+                // The agent focuses fields in the tab the user views too:
+                // what the user types elsewhere must not land in them.
+                if !holds_keyboard(wv) {
+                    suppress_page_focus(wv, true);
+                }
                 eval_in_world(wv, &cmd.script, reply, !cmd.page_world);
             }) {
                 let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));

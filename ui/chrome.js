@@ -218,9 +218,11 @@ function renderTabs() {
     t.className = "tab-title";
     t.textContent = tab.title || "New Tab";
     el.appendChild(t);
-    const close = document.createElement("button");
+    // Mouse only, and not a <button>: pressing a tab with VoiceOver
+    // activates the first button inside it. Cmd+W closes from the keyboard.
+    const close = document.createElement("span");
     close.className = "tab-close";
-    close.setAttribute("aria-label", "Close tab");
+    close.setAttribute("aria-hidden", "true");
     close.title = "Close tab";
     const x = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     x.setAttribute("viewBox", "0 0 16 16"); x.setAttribute("width", "10"); x.setAttribute("height", "10");

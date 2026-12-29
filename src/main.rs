@@ -218,6 +218,7 @@ fn main() -> Result<()> {
         result
     };
     let event_loop = EventLoop::new();
+    let _ = browser::window::LOOP_PROXY.set(event_loop.create_proxy());
     // Multi-window registry (01-04): every tao event routes by window id;
     // the app quits when the last window of any kind closes.
     let mut windows: Vec<BrowserWindow> = Vec::new();
@@ -270,7 +271,10 @@ fn main() -> Result<()> {
             // external.json removal), then the runtime.
             windows.clear();
             bridge_server = None;
-            acp_runtime = None;
+            // Bounded: a task that waits for this thread must not hang the quit.
+            if let Some(runtime) = acp_runtime.take() {
+                runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+            }
             return;
         }
         if !booted {

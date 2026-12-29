@@ -429,7 +429,9 @@ function renderAgentList(event) {
 
 function hideSwitchBar() {
   const bar = $("switch-bar");
-  if (bar) bar.hidden = true;
+  const move = bar.contains(document.activeElement);
+  bar.hidden = true;
+  if (move) inputEl.focus();
   switchPendingTo = null;
 }
 
@@ -439,7 +441,7 @@ function showSwitchWarning(event) {
   const text = $("switch-bar-text");
   if (text) {
     text.textContent =
-      "Start a new conversation with the picked agent? The current conversation will end.";
+      `Start a new conversation with ${event.to_name || "the picked agent"}? The current conversation will end.`;
   }
   const keep = $("switch-keep");
   if (keep) keep.textContent = `Keep ${event.from_name || ""}`;
@@ -495,7 +497,10 @@ function showThinking() {
 }
 
 function removeErrorCard() {
+  // A removed button cannot keep the keyboard.
+  const move = document.activeElement?.closest(".error-card") != null;
   for (const card of messagesEl.querySelectorAll(".error-card")) card.remove();
+  if (move) inputEl.focus();
   errorCardPresent = false;
   applyGateWaiting();
 }
@@ -794,8 +799,9 @@ let announcedCardId = null;
 function showCard(event) {
   pendingId = event.pending_id;
   const heading = `Let ${event.agent} change this tab?`;
+  const host = cleanCardText(event.host, 40);
   const body =
-    `${event.agent} wants to ${event.verb} in “${cleanCardText(event.tab_title, 40)}” (${cleanCardText(event.host, 40)}). ` +
+    `${event.agent} wants to ${event.verb} in “${cleanCardText(event.tab_title, 40)}”${host ? ` (${host})` : ""}. ` +
     `Allow changes to this tab for this conversation?`;
   $("permission-heading").textContent = heading;
   $("permission-body").textContent = body;
@@ -953,7 +959,11 @@ window.__lume_receive = (event) => {
       break;
     case "allow_tab_confirmed": {
       for (const btn of messagesEl.querySelectorAll("[data-allow-line]")) {
-        if (btn.dataset.allowLine === String(event.line_id)) btn.remove();
+        if (btn.dataset.allowLine !== String(event.line_id)) continue;
+        // A removed button cannot keep the keyboard.
+        const move = btn === document.activeElement;
+        btn.remove();
+        if (move) inputEl.focus();
       }
       break;
     }
