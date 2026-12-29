@@ -17,6 +17,7 @@ const privatePill = $("private-pill");
 const externalPill = $("external-pill");
 const chatBtn = $("chat-btn");
 const blockerBtn = $("blocker-btn");
+const extensionsBtn = $("extensions-btn");
 const summarizeBtn = $("summarize-btn");
 const summarizeReason = $("summarize-reason");
 const chatReason = $("chat-reason");
@@ -45,6 +46,8 @@ function applyPanelWaiting() {
 function applyPrivate(isPrivate) {
   document.body.classList.toggle("private", !!isPrivate);
   if (privatePill) privatePill.hidden = !isPrivate;
+  extensionsBtn.setAttribute("aria-disabled", isPrivate ? "true" : "false");
+  extensionsBtn.title = tr(isPrivate ? "Extensions are not available in a private window" : "Extensions");
   if (summarizeBtn) {
     summarizeBtn.setAttribute("aria-disabled", isPrivate ? "true" : "false");
     if (isPrivate) {
@@ -491,9 +494,14 @@ if (summarizeBtn) {
   });
 }
 // The address bar keeps its focus, so closing the panel can return there.
-for (const btn of [chatBtn, summarizeBtn, blockerBtn]) {
+for (const btn of [chatBtn, summarizeBtn, blockerBtn, extensionsBtn]) {
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
+extensionsBtn.addEventListener("click", () => {
+  if (extensionsBtn.getAttribute("aria-disabled") === "true") return;
+  const r = extensionsBtn.getBoundingClientRect();
+  send({ type: "extensions_menu", rect: [r.x, r.y, r.width, r.height] });
+});
 blockerBtn.addEventListener("click", () => {
   if (blockerBtn.getAttribute("aria-disabled") !== "true") send({ type: "toggle_blocker" });
 });

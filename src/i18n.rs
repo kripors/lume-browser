@@ -127,6 +127,10 @@ const PT: &[(&str, &str)] = &[
     ("Summarize this page", "Resumir esta página"),
     ("Summarize this page (⌘⇧S)", "Resumir esta página (⌘⇧S)"),
     ("Extensions", "Extensões"),
+    (
+        "Extensions are not available in a private window",
+        "Extensões não funcionam em janela privada",
+    ),
     ("Turn on {name}?", "Ligar {name}?"),
     (
         "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",

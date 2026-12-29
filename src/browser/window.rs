@@ -4605,8 +4605,19 @@ impl Shared {
                     super::extensions::click(&id, toolbar, rect);
                 }
             }
+            #[cfg(target_os = "macos")]
+            ChromeCommand::ExtensionsMenu { rect } => {
+                use wry::WebViewExtMacOS;
+                let toolbar = {
+                    let state = self.0.lock().unwrap();
+                    state.chrome.as_ref().map(|c| c.webview())
+                };
+                if let Some(toolbar) = toolbar {
+                    super::extensions::show_menu(objc2::rc::Retained::into_super(toolbar), rect);
+                }
+            }
             #[cfg(not(target_os = "macos"))]
-            ChromeCommand::ExtensionClicked { .. } => {}
+            ChromeCommand::ExtensionClicked { .. } | ChromeCommand::ExtensionsMenu { .. } => {}
             ChromeCommand::ToggleBlocker =>
             {
                 #[cfg(target_os = "macos")]

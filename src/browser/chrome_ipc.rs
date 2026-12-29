@@ -52,6 +52,10 @@ pub enum ChromeCommand {
         id: String,
         rect: [f64; 4],
     },
+    /// Puzzle-piece click: show the list that turns extensions on and off.
+    ExtensionsMenu {
+        rect: [f64; 4],
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

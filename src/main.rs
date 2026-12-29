@@ -14,8 +14,8 @@ use tao::keyboard::{KeyCode, ModifiersState};
 const MENU_CHEAT_SHEET: &str = "lume-cheat-sheet";
 // muda checkable item id for the D-09 external-access toggle.
 const MENU_EXTERNAL_ACCESS: &str = "lume-external-access";
-// Prefix for Extensions-menu items; the suffix is the extension's id.
-const MENU_EXTENSION_PREFIX: &str = "lume-ext-";
+#[cfg(target_os = "macos")]
+use browser::extensions::MENU_PREFIX as MENU_EXTENSION_PREFIX;
 // Prefix for Tabs-menu items; the suffix is the index into SHORTCUTS.
 const MENU_SHORTCUT_PREFIX: &str = "lume-sc-";
 

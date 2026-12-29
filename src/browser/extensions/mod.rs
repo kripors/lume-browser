@@ -17,7 +17,7 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWindow};
 use objc2_foundation::{
     NSArray, NSDataBase64EncodingOptions, NSDictionary, NSError, NSObjectProtocol, NSPoint, NSRect,
-    NSRectEdge, NSSize, NSString, NSURL, NSUUID,
+    NSRectEdge, NSRunLoop, NSSize, NSString, NSURL, NSUUID,
 };
 use objc2_web_kit::*;
 
@@ -31,6 +31,9 @@ pub const KNOWN: [(&str, &str); 2] = [
     (WEB_PKI, "Web PKI"),
 ];
 const WEB_PKI: &str = "dcngeagmmhegagicpcmpinaoklddcgon";
+/// Prefix of the menu item ids that turn an extension on or off; the suffix
+/// is its id. The menu bar and the toolbar list share them.
+pub const MENU_PREFIX: &str = "lume-ext-";
 
 const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -837,6 +840,34 @@ pub fn click(id: &str, toolbar: Retained<WKWebView>, rect: [f64; 4]) {
         let tab = window.active();
         unsafe { context.performActionForTab(tab.as_ref().map(|t| t.proto())) };
     }
+}
+
+/// The list under the puzzle-piece button. Its items carry the same ids as
+/// the Extensions menu, so the same code answers both.
+pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4]) {
+    use muda::ContextMenu;
+    let [x, y, _, h] = rect;
+    // The menu runs its own event loop, so it opens after this event ends.
+    let show = RcBlock::new(move || {
+        let menu = muda::Menu::new();
+        for (id, name) in KNOWN {
+            let item = muda::CheckMenuItem::with_id(
+                format!("{MENU_PREFIX}{id}"),
+                name,
+                available(),
+                is_on(id),
+                None,
+            );
+            let _ = menu.append(&item);
+        }
+        // muda measures up from the bottom; a webview measures down.
+        let up = toolbar.frame().size.height - (y + h + 4.0);
+        let at = muda::dpi::LogicalPosition::new(x, up);
+        unsafe {
+            menu.show_context_menu_for_nsview(Retained::as_ptr(&toolbar).cast(), Some(at.into()));
+        }
+    });
+    unsafe { NSRunLoop::mainRunLoop().performBlock(&show) };
 }
 
 // ---- files ----
