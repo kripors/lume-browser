@@ -252,11 +252,6 @@ impl ChunkAccum {
         self.saw_action = true;
     }
 
-    /// Nothing visible produced yet: no text and no page action.
-    fn is_empty(&self) -> bool {
-        !self.saw_action && self.blocks.iter().all(|b| b.text.is_empty())
-    }
-
     fn take_dirty(&mut self) -> Vec<(String, String)> {
         self.blocks
             .iter_mut()
@@ -727,10 +722,6 @@ pub struct AcpConfig {
     /// How long a cancelled turn may run before Lume terminates the
     /// group itself. Production: 5 s.
     pub cancel_escalation: Duration,
-    /// Test seam: Codex user-server names injected instead of reading
-    /// the real `~/.codex/config.toml`. `None` = read the real file
-    /// (production); the probe passes `None` deliberately.
-    pub codex_user_servers: Option<Vec<String>>,
     /// Test seam: app-data dir override (the Lume app-data dir; the
     /// opencode config dir is `<app_data>/opencode-config`).
     /// `None` = `<data_dir>/lume`.
@@ -1173,29 +1164,17 @@ async fn run_client_inner(
         .or_else(|| dirs::data_dir().map(|d| d.join("lume")))
         .unwrap_or_else(|| config.workdir.join("lume-data"));
     let opencode_config_dir = app_data.join("opencode-config");
-    // Codex only: names-only scan of the user's config.toml (missing
-    // file = no names). Unparseable = fail closed below, never a
-    // silently-enabled user MCP server.
-    let codex_user_servers = if def.id == "codex" {
-        match &config.codex_user_servers {
-            Some(names) => Some(names.clone()),
-            None => match dirs::home_dir() {
-                Some(home) => {
-                    // The child inherits CODEX_HOME, so Codex reads there.
-                    let codex_home = std::env::var_os("CODEX_HOME")
-                        .filter(|dir| !dir.is_empty())
-                        .map_or_else(|| home.join(".codex"), PathBuf::from);
-                    super::agent::codex_user_server_names(&codex_home.join("config.toml"))
-                }
-                None => Some(Vec::new()),
-            },
+    let codex_home = app_data.join("codex-home");
+    if def.id == "codex" {
+        let user_home = std::env::var_os("CODEX_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+            .unwrap_or_default();
+        if super::agent::prepare_codex_home(&codex_home, &user_home.join("auth.json")).is_err() {
+            emit_error(AcpError::Workdir);
+            return;
         }
-    } else {
-        Some(Vec::new())
-    };
-    if def.id == "codex" && codex_user_servers.is_none() {
-        emit_error(AcpError::ConfigUnparseable);
-        return;
     }
     if def.id == "opencode" && std::fs::create_dir_all(&opencode_config_dir).is_err() {
         emit_error(AcpError::Workdir);
@@ -1206,8 +1185,8 @@ async fn run_client_inner(
         lume_mcp_path,
         bridge_socket: config.bridge_socket.clone(),
         bridge_token: config.bridge_token.clone(),
-        codex_user_servers,
         opencode_config_dir,
+        codex_home,
     };
     let session_request = match (def.session_options)(&params) {
         Ok(r) => r,
@@ -1471,7 +1450,7 @@ async fn run_client_inner(
                 let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);
                 flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 // One-shot Codex model fallback: a `modelNotFound`
-                // prompt error before any text or page action retries
+                // prompt error before any page action retries
                 // the prompt once after `session/set_config_option`.
                 let mut fallback_used = false;
                 let response = loop {
@@ -1557,8 +1536,11 @@ async fn run_client_inner(
                                 if !is_connection_terminated(e)
                                     && !is_incoming_transport_closed(e)
                                     && is_model_not_found(e)
-                                    && accum_main.lock().unwrap().is_empty() =>
+                                    && !accum_main.lock().unwrap().saw_action =>
                             {
+                                // Any text is Codex's own notice about the
+                                // model: the system line below replaces it.
+                                *accum_main.lock().unwrap() = ChunkAccum::default();
                                 next_model_value(&session_config_options)
                             }
                             _ => None,

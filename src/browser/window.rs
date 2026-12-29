@@ -809,18 +809,6 @@ fn error_card_data(
     agent_id: &str,
 ) -> Option<ErrorCardData> {
     use crate::acp::client::StartError;
-    if code == "config_unparseable" {
-        return Some(ErrorCardData {
-            kind: "retry",
-            heading: format!("Lume couldn't read your {agent} settings."),
-            body: format!(
-                "Lume turns off your own {agent} tools before starting it, and needs config.toml in your .codex folder for that. Check the file, then try again."
-            ),
-            reason: None,
-            primary_label: "Try again".into(),
-            link: None,
-        });
-    }
     let def =
         crate::acp::agent::agent_def_by_id(agent_id).unwrap_or_else(crate::acp::agent::claude_code);
     match StartError::classify(&def, code, reason.as_deref()) {
@@ -3497,7 +3485,6 @@ impl Shared {
                 hub: Some(hub.clone()),
                 wake,
                 cancel_escalation: Duration::from_secs(5),
-                codex_user_servers: None,
                 app_data_dir: None,
             },
         ))
@@ -5257,13 +5244,6 @@ mod tests {
             oc_auth.body.contains("opencode auth login"),
             "{}",
             oc_auth.body
-        );
-        let unparseable =
-            error_card_data("config_unparseable", None, "Codex", "codex").expect("config card");
-        assert_eq!(unparseable.kind, "retry");
-        assert_eq!(
-            unparseable.heading,
-            "Lume couldn't read your Codex settings."
         );
         // No card ever carries a curl-pipe-shell install line.
         for card in [&node, &cli, &dl, &auth, &codex_auth, &oc_auth, &oc_init] {

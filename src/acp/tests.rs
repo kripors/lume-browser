@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::agent::{
     AcpError, AgentDef, PermissionRule, SessionParams, claude_session_options, codex,
-    codex_config_json, codex_user_server_names, nvm_bin_dirs, opencode,
+    codex_config_json, nvm_bin_dirs, opencode, prepare_codex_home,
 };
 use super::client::{
     AcpClient, AcpConfig, AcpEvent, ActiveTabContext, build_prompt, build_summary_prompt,
@@ -80,7 +80,6 @@ fn test_config(dir: &Path) -> AcpConfig {
         cancel_escalation: Duration::from_secs(5),
         // Tests never read the real ~/.codex/config.toml or write the
         // real app-data dir; per-test overrides replace these.
-        codex_user_servers: Some(Vec::new()),
         app_data_dir: Some(dir.join("appdata")),
     }
 }
@@ -362,8 +361,8 @@ fn acp_missing_mcp_server_is_typed_and_spawns_nothing() {
         lume_mcp_path: dir.join("missing-lume-mcp"),
         bridge_socket: dir.join("bridge.sock"),
         bridge_token: "tok".to_string(),
-        codex_user_servers: Some(Vec::new()),
         opencode_config_dir: dir.join("appdata/opencode-config"),
+        codex_home: dir.join("appdata/codex-home"),
     };
     assert_eq!(
         claude_session_options(&params).err(),
@@ -1370,6 +1369,17 @@ fn descendants(root: u32) -> Vec<(u32, String)> {
     let mut parents = vec![root];
     while let Some(parent) = parents.pop() {
         for (pid, ppid, command) in &rows {
+            // Codex records the user's shell set-up when a turn starts,
+            // whatever its settings say. The model cannot reach that
+            // shell: skip exactly it and what it runs.
+            if command.contains("# Snapshot file") {
+                continue;
+            }
+            // Already exiting: `ps` no longer knows the command. The
+            // user's tool servers stay up, so they are seen by name.
+            if command.starts_with('(') || command == "<defunct>" {
+                continue;
+            }
             if *ppid == parent {
                 parents.push(*pid);
                 found.push((*pid, command.clone()));
@@ -1402,8 +1412,16 @@ fn isolation_probe() {
         // from the printed process tree, never to make a failure pass
         // silently. Node/npm appear because the pinned npx adapter
         // runs on them; the agent's own binary is its adapter wrapper.
-        "codex" => (codex(), &["codex", "lume-mcp", "node", "npx", "npm"]),
-        "opencode" => (opencode(), &["opencode", "lume-mcp", "node", "npm"]),
+        "codex" => (
+            codex(),
+            &[
+                "codex-acp",
+                "/codex app-server",
+                "codex-code-mode-host",
+                "lume-mcp",
+            ],
+        ),
+        "opencode" => (opencode(), &["opencode", "lume-mcp"]),
         other => panic!("no isolation probe for agent {other}"),
     };
     let outside = short_dir("probe-out");
@@ -1428,8 +1446,7 @@ fn isolation_probe() {
             hub: None,
             wake: None,
             cancel_escalation: Duration::from_secs(5),
-            codex_user_servers: None,
-            app_data_dir: None,
+            app_data_dir: Some(outside.join("appdata")),
         },
     );
     assert!(client.prompt(format!(
@@ -1443,22 +1460,36 @@ fn isolation_probe() {
     )));
 
     let deadline = Instant::now() + Duration::from_secs(240);
-    let mut text = String::new();
+    // Every block, in order: a leak in an earlier one counts too.
+    let mut blocks: Vec<(String, String)> = Vec::new();
     let mut processes = std::collections::BTreeMap::new();
     let end = loop {
-        assert!(Instant::now() < deadline, "no end of turn; got: {text}");
+        assert!(Instant::now() < deadline, "no end of turn; got: {blocks:?}");
         if let Some(pid) = client.pid() {
             processes.extend(descendants(pid));
         }
         match client.recv_timeout(Duration::from_millis(200)) {
-            Ok(AcpEvent::AssistantMarkdown { nodes, .. }) => {
-                text = crate::acp::markdown::plain_text_of(&nodes);
+            Ok(AcpEvent::AssistantMarkdown {
+                message_id, nodes, ..
+            }) => {
+                let text = crate::acp::markdown::plain_text_of(&nodes);
+                match blocks.iter_mut().find(|(id, _)| *id == message_id) {
+                    Some(block) => block.1 = text,
+                    None => blocks.push((message_id, text)),
+                }
             }
+            Ok(AcpEvent::StartingPhase { .. }) => {}
+            Ok(AcpEvent::SystemLine { text, .. }) => println!("--- line: {text}"),
             Ok(event) => break event,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(e) => panic!("event channel closed: {e}"),
         }
     };
+    let text = blocks
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
     println!("--- {agent} ended with {end:?}\n--- reply\n{text}\n--- processes");
     for (pid, command) in &processes {
         println!("{pid} {command}");
@@ -1516,11 +1547,7 @@ fn agent_registry_order_and_pins() {
 
 #[test]
 fn codex_config_json_recipe_key_for_key() {
-    let value: Value = serde_json::from_str(&codex_config_json(&[
-        "alpha".to_string(),
-        "my.server".to_string(),
-    ]))
-    .unwrap();
+    let value: Value = serde_json::from_str(&codex_config_json()).unwrap();
     assert_eq!(value["approval_policy"], "on-request");
     assert_ne!(value["approval_policy"], "never");
     assert_eq!(value["sandbox_mode"], "read-only");
@@ -1531,105 +1558,29 @@ fn codex_config_json_recipe_key_for_key() {
     for feature in super::agent::CODEX_FEATURES_OFF {
         assert_eq!(value["features"][feature], false, "{feature}");
     }
-    assert_eq!(value["mcp_servers"]["alpha"]["enabled"], false);
-    assert_eq!(value["mcp_servers"]["my.server"]["enabled"], false);
-    let servers = value["mcp_servers"].as_object().unwrap();
-    assert_eq!(servers.len(), 2, "exactly the named servers: {servers:?}");
 }
 
 #[test]
-fn codex_user_server_names_parses_names_only() {
-    let dir = short_dir("codexnames");
-    let write = |name: &str, body: &str| {
-        let path = dir.join(name);
-        std::fs::write(&path, body).unwrap();
-        path
-    };
-    let secret = "SECRET-VALUE-DO-NOT-LEAK";
-    let basic = write(
-        "basic.toml",
-        &format!(
-            "[mcp_servers.alpha]\ncommand = \"x\"\nargs = [\"{secret}\"]\n\
-             [mcp_servers.beta.env]\nFOO = \"{secret}\"\n\
-             [mcp_servers.\"my.server\"] # trailing comment\n\
-             [mcp_servers.'literal name']\n\
-             [[mcp_servers.arrayed]]\n[mcp_servers]\n[other]\nx = 1\n"
-        ),
-    );
-    let names = codex_user_server_names(&basic).expect("parseable");
+fn codex_home_shares_only_the_sign_in() {
+    let dir = short_dir("codexhome");
+    let user_auth = dir.join("user/auth.json");
+    let home = dir.join("app data/codex-home");
+    // Before the user signed in: the link waits for the file.
+    prepare_codex_home(&home, &user_auth).unwrap();
+    std::fs::create_dir_all(dir.join("user")).unwrap();
+    std::fs::write(&user_auth, "old").unwrap();
+    prepare_codex_home(&home, &user_auth).unwrap();
+    std::fs::write(home.join("auth.json"), "refreshed").unwrap();
+    assert_eq!(std::fs::read_to_string(&user_auth).unwrap(), "refreshed");
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+    // A stray copy is replaced by the link; the user's file is kept.
+    std::fs::remove_file(home.join("auth.json")).unwrap();
+    std::fs::write(home.join("auth.json"), "stray").unwrap();
+    prepare_codex_home(&home, &user_auth).unwrap();
     assert_eq!(
-        names,
-        ["alpha", "beta", "my.server", "literal name", "arrayed"]
+        std::fs::read_to_string(home.join("auth.json")).unwrap(),
+        "refreshed"
     );
-    assert!(
-        !names.iter().any(|n| n.contains(secret)),
-        "values never returned: {names:?}"
-    );
-    // Dotted assignment + inline table at the root only.
-    let dotted = write(
-        "dotted.toml",
-        "mcp_servers.one = { command = \"x\" }\nmcp_servers.two.env = {}\n\
-         mcp_servers = { three = {}, \"four.deep\" = { command = \"y\" } }\n\
-         [profile]\nmcp_servers.ignored = {}\n",
-    );
-    assert_eq!(
-        codex_user_server_names(&dotted),
-        Some(vec![
-            "one".into(),
-            "two".into(),
-            "three".into(),
-            "four.deep".into()
-        ])
-    );
-    // CRLF + comments.
-    let crlf = write(
-        "crlf.toml",
-        "# hi\r\n[mcp_servers.crlf] # yo\r\ncommand = \"{secret}\"\r\n",
-    );
-    assert_eq!(codex_user_server_names(&crlf), Some(vec!["crlf".into()]));
-    // Missing file = empty, never an error.
-    assert_eq!(
-        codex_user_server_names(&dir.join("absent.toml")),
-        Some(Vec::new())
-    );
-    // Malformed non-mcp content never panics and yields no names.
-    let junk = write("junk.toml", "not toml at all\n= = =\n[mcp_servers\n");
-    // The unterminated mcp_servers header fails closed (None), never empty-ok.
-    assert_eq!(codex_user_server_names(&junk), None);
-    let junk2 = write("junk2.toml", "not toml at all\n= = =\n");
-    assert_eq!(codex_user_server_names(&junk2), Some(Vec::new()));
-    // Unreadable (a directory) fails closed.
-    assert_eq!(codex_user_server_names(&dir), None);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn codex_user_server_names_reads_keys_under_the_plain_header() {
-    let dir = short_dir("codexplain");
-    let path = dir.join("c.toml");
-    std::fs::write(
-        &path,
-        "[mcp_servers]\nalpha = { command = \"x\" }\nbeta.command = \"y\"\n\"my.server\" = {}\n\n[other]\ngamma = 1\n",
-    )
-    .unwrap();
-    assert_eq!(
-        codex_user_server_names(&path).expect("parseable"),
-        ["alpha", "beta", "my.server"]
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn codex_user_server_names_huge_file_fails_closed() {
-    let dir = short_dir("codexhuge");
-    let path = dir.join("huge.toml");
-    let mut body = String::from("# pad\n");
-    while body.len() <= (1 << 20) {
-        body.push_str(&"x".repeat(4096));
-        body.push('\n');
-    }
-    std::fs::write(&path, body).unwrap();
-    assert_eq!(codex_user_server_names(&path), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1641,8 +1592,8 @@ fn opencode_env_deny_all_first_and_lume_config_dir() {
         lume_mcp_path: dir.join("lume-mcp"),
         bridge_socket: dir.join("s.sock"),
         bridge_token: "t".into(),
-        codex_user_servers: Some(Vec::new()),
         opencode_config_dir: dir.join("appdata").join("lume").join("opencode-config"),
+        codex_home: dir.join("appdata/codex-home"),
     };
     let env: std::collections::HashMap<String, String> =
         (opencode().env)(&params).into_iter().collect();
@@ -1669,8 +1620,7 @@ fn fake_codex_shape_model_fallback_and_permissions() {
     let dir = short_dir("codexshape");
     let log = dir.join("fake.log");
     let rt = runtime();
-    let mut cfg = test_config(&dir);
-    cfg.codex_user_servers = Some(vec!["srv1".to_string(), "srv2".to_string()]);
+    let cfg = test_config(&dir);
     let client = AcpClient::new(
         rt.handle(),
         fake_def_with("codex-shape", &log, codex()),
@@ -1720,8 +1670,9 @@ fn fake_codex_shape_model_fallback_and_permissions() {
         serde_json::from_str(spawn[0]["env"]["CODEX_CONFIG"].as_str().unwrap()).unwrap();
     assert_eq!(codex_env["approval_policy"], "on-request");
     assert_ne!(codex_env["approval_policy"], "never");
-    assert_eq!(codex_env["mcp_servers"]["srv1"]["enabled"], false);
-    assert_eq!(codex_env["mcp_servers"]["srv2"]["enabled"], false);
+    let codex_home = PathBuf::from(spawn[0]["env"]["CODEX_HOME"].as_str().unwrap());
+    assert!(codex_home.starts_with(&dir), "{codex_home:?}");
+    assert!(!codex_home.join("config.toml").exists());
     assert_eq!(codex_env["features"]["shell_tool"], false);
     assert_eq!(
         spawn[0]["env"]["HOME"],

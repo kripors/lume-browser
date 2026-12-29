@@ -4987,7 +4987,6 @@ mod tests {
                     hub: Some(server.conversation_hub()),
                     wake: None,
                     cancel_escalation: Duration::from_secs(5),
-                    codex_user_servers: Some(Vec::new()),
                     app_data_dir: Some(dir.join("appdata")),
                 },
             );
@@ -5066,7 +5065,6 @@ mod tests {
                 hub: Some(server.conversation_hub()),
                 wake: None,
                 cancel_escalation,
-                codex_user_servers: Some(Vec::new()),
                 app_data_dir: Some(dir.join("appdata")),
             },
         );

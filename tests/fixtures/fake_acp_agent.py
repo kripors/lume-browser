@@ -293,6 +293,7 @@ def main():
             for key in (
                 "HOME",
                 "CODEX_CONFIG",
+                "CODEX_HOME",
                 "OPENCODE_CONFIG_CONTENT",
                 "XDG_CONFIG_HOME",
             )
@@ -462,6 +463,8 @@ def handle_prompt(req_id, session_id):
                 opts,
             )
             log("permission_outcome", label="codex-edit", result=edit)
+            # The real adapter streams the refusal as reply text first.
+            send_chunk(session_id, "The model is not supported.")
             send_error(
                 req_id,
                 -32000,

@@ -18,10 +18,6 @@ pub enum AcpError {
     SessionNewFailed,
     ConnectionLost,
     TurnActive,
-    /// A user's Codex `config.toml` exists but its `[mcp_servers.*]`
-    /// names cannot be read safely; spawning Codex would silently
-    /// leave user servers enabled, so the launch fails closed.
-    ConfigUnparseable,
 }
 
 impl AcpError {
@@ -35,7 +31,6 @@ impl AcpError {
             AcpError::SessionNewFailed => "session_new_failed",
             AcpError::ConnectionLost => "connection_lost",
             AcpError::TurnActive => "turn_active",
-            AcpError::ConfigUnparseable => "config_unparseable",
         }
     }
 }
@@ -54,15 +49,12 @@ pub struct SessionParams {
     pub lume_mcp_path: PathBuf,
     pub bridge_socket: PathBuf,
     pub bridge_token: String,
-    /// Codex only: the names (never values) of the user's own
-    /// `[mcp_servers.*]` entries in `~/.codex/config.toml`. `None`
-    /// means the file exists but could not be read safely; the
-    /// spawner then fails the launch closed instead of leaving
-    /// user servers enabled.
-    pub codex_user_servers: Option<Vec<String>>,
     /// Lume-owned config dir handed to opencode as XDG_CONFIG_HOME
     /// (no user MCP servers, instructions or skills load from it).
     pub opencode_config_dir: PathBuf,
+    /// Lume-owned folder handed to Codex as CODEX_HOME; see
+    /// `prepare_codex_home`.
+    pub codex_home: PathBuf,
 }
 
 #[derive(Clone)]
@@ -157,19 +149,13 @@ pub const CODEX_FEATURES_OFF: &[&str] = &[
 ];
 
 /// The `CODEX_CONFIG` JSON for the verified isolation recipe:
-/// `approval_policy: on-request` (NEVER `never`), read-only sandbox,
-/// web search off, project docs off, every built-in feature off, and
-/// `enabled: false` for exactly the user server names in
-/// `codex_user_server_names` (names only; plugin-provided servers are
-/// never listed, because disabling one fails with `invalid transport`).
-pub fn codex_config_json(user_server_names: &[String]) -> String {
+/// `approval_policy: on-request` (NEVER `never`: the patch tool then
+/// writes despite the read-only sandbox), web search and project docs
+/// off, every built-in feature off.
+pub fn codex_config_json() -> String {
     let features: serde_json::Map<String, serde_json::Value> = CODEX_FEATURES_OFF
         .iter()
         .map(|name| ((*name).to_string(), serde_json::Value::Bool(false)))
-        .collect();
-    let servers: serde_json::Map<String, serde_json::Value> = user_server_names
-        .iter()
-        .map(|name| (name.clone(), serde_json::json!({ "enabled": false })))
         .collect();
     serde_json::json!({
         "approval_policy": "on-request",
@@ -178,18 +164,36 @@ pub fn codex_config_json(user_server_names: &[String]) -> String {
         "project_doc_max_bytes": 0,
         "tools": { "view_image": false },
         "features": features,
-        "mcp_servers": servers,
     })
     .to_string()
 }
 
-fn codex_env(params: &SessionParams) -> Vec<(String, String)> {
-    // The spawner fails closed on `None` before spawn; reaching this
-    // with `None` must still never produce a permissive config.
-    match &params.codex_user_servers {
-        Some(names) => vec![("CODEX_CONFIG".to_string(), codex_config_json(names))],
-        None => Vec::new(),
+/// Codex loads plugins, tool servers, hooks and instructions from its
+/// home folder, partly before any session option applies, so it gets an
+/// empty one. Only the sign-in is shared, as a link: Codex rewrites
+/// `auth.json` in place, so a refreshed sign-in lands in the user's file.
+/// The link may dangle until the user signs in.
+pub fn prepare_codex_home(home: &Path, user_auth: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(home)?;
+    let link = home.join("auth.json");
+    if std::fs::read_link(&link).is_ok_and(|target| target == user_auth) {
+        return Ok(());
     }
+    match std::fs::remove_file(&link) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(user_auth, &link)
+}
+
+fn codex_env(params: &SessionParams) -> Vec<(String, String)> {
+    vec![
+        ("CODEX_CONFIG".to_string(), codex_config_json()),
+        (
+            "CODEX_HOME".to_string(),
+            params.codex_home.to_string_lossy().into_owned(),
+        ),
+    ]
 }
 
 /// Codex (adapter pinned exactly; bump only after the isolation probe
@@ -310,279 +314,6 @@ fn session_options_with_meta(
     })
 }
 
-/// Cap on the Codex user config read for server *names*: a larger file
-/// cannot be scanned safely within the spawn budget.
-const CODEX_CONFIG_MAX_BYTES: u64 = 1 << 20;
-
-/// Read ONLY the `[mcp_servers.*]` names (first segment after
-/// `mcp_servers`) from the user's Codex `config.toml` — values are
-/// never extracted, returned or logged. Handles table and
-/// array-of-table headers (`[mcp_servers.x]`, `[mcp_servers.x.env]`),
-/// quoted keys (`[mcp_servers."my.server"]`), root dotted assignments
-/// (`mcp_servers.x = ...`), root inline tables
-/// (`mcp_servers = { x = {...} }`), trailing comments and CRLF.
-///
-/// Keys under a plain `[mcp_servers]` header count too.
-///
-/// Return value: `Some(names)` on success (missing file = empty list,
-/// never an error), or `None` when the file exists but cannot be read
-/// safely (unreadable, over the size cap, invalid UTF-8, or a malformed
-/// `mcp_servers` header). `None` is fail-closed: the spawner refuses
-/// to launch Codex rather than silently leave a user server enabled
-/// (that server could execute with the user's authority).
-pub fn codex_user_server_names(path: &Path) -> Option<Vec<String>> {
-    use std::io::Read;
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(_) => return None,
-    };
-    let mut bytes = Vec::new();
-    // One byte past the cap proves oversize without reading it all.
-    let mut limited = (&mut file).take(CODEX_CONFIG_MAX_BYTES + 1);
-    if limited.read_to_end(&mut bytes).is_err() || bytes.len() as u64 > CODEX_CONFIG_MAX_BYTES {
-        return None;
-    }
-    let text = String::from_utf8(bytes).ok()?;
-    let mut names: Vec<String> = Vec::new();
-    let push_name = |names: &mut Vec<String>, name: String| {
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    };
-    let mut in_root = true;
-    // Keys written straight under a plain `[mcp_servers]` header.
-    let mut in_servers = false;
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r').trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(header) = line.strip_prefix('[') {
-            in_root = false;
-            in_servers = false;
-            let array = header.starts_with('[');
-            let body = header.strip_prefix('[').unwrap_or(header);
-            let close = if array { "]]" } else { "]" };
-            let Some(end) = body.find(close) else {
-                // Unterminated header: fail closed only for ours.
-                if body.trim_start().starts_with("mcp_servers") {
-                    return None;
-                }
-                continue;
-            };
-            let inner = &body[..end];
-            match parse_dotted_key(inner) {
-                Some(segments) => {
-                    if segments.first().map(String::as_str) == Some("mcp_servers") {
-                        match segments.get(1) {
-                            Some(name) => push_name(&mut names, name.clone()),
-                            None => in_servers = true,
-                        }
-                    }
-                }
-                None => {
-                    if inner.trim_start().starts_with("mcp_servers") {
-                        return None;
-                    }
-                }
-            }
-            continue;
-        }
-        if in_root {
-            collect_root_assignment(line, &mut names);
-        } else if in_servers && let Some(eq) = find_unquoted(line, b'=') {
-            let name = parse_dotted_key(&line[..eq])?.swap_remove(0);
-            push_name(&mut names, name);
-        }
-    }
-    Some(names)
-}
-
-/// Root-level (before any table header) `mcp_servers` definitions:
-/// dotted assignments and the inline-table form. Anything else is
-/// ignored — its values are never read.
-fn collect_root_assignment(line: &str, names: &mut Vec<String>) {
-    let Some(eq) = find_unquoted(line, b'=') else {
-        return;
-    };
-    let key = line[..eq].trim();
-    let value = line[eq + 1..].trim_start();
-    let Some(segments) = parse_dotted_key(key) else {
-        return;
-    };
-    if segments.first().map(String::as_str) != Some("mcp_servers") {
-        return;
-    }
-    if segments.len() >= 2 {
-        let name = segments[1].clone();
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    } else if value.starts_with('{') {
-        for name in inline_table_keys(value) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-}
-
-/// Top-level keys of an inline table (`{ a = ..., "b.c" = ... }`):
-/// key text only, nested tables/strings skipped quote-aware.
-fn inline_table_keys(value: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let bytes = value.as_bytes();
-    let mut depth = 0i32;
-    let mut key_start: Option<usize> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' | b'\'' => {
-                let quote = bytes[i];
-                if depth == 1 && key_start.is_none() {
-                    key_start = Some(i);
-                }
-                i += 1;
-                while i < bytes.len() {
-                    if quote == b'"' && bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                if depth == 1 {
-                    key_start = None;
-                }
-            }
-            b'}' => {
-                depth -= 1;
-                if depth <= 0 {
-                    break;
-                }
-            }
-            b']' => depth -= 1,
-            b',' if depth == 1 => key_start = None,
-            b'=' if depth == 1 => {
-                if let Some(start) = key_start.take()
-                    && let Some(segments) = parse_dotted_key(value[start..i].trim())
-                    && let Some(name) = segments.first()
-                    && !name.is_empty()
-                {
-                    keys.push(name.clone());
-                }
-            }
-            _ => {
-                if depth == 1 && key_start.is_none() && !bytes[i].is_ascii_whitespace() {
-                    key_start = Some(i);
-                }
-            }
-        }
-        i += 1;
-    }
-    keys
-}
-
-fn find_unquoted(haystack: &str, needle: u8) -> Option<usize> {
-    let bytes = haystack.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' | b'\'' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if quote == b'"' && bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b => {
-                if b == needle {
-                    return Some(i);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Split a TOML dotted key into segments, unquoting `"..."` (basic)
-/// and `'...'` (literal) segments. `None` on an empty segment or an
-/// unterminated quote.
-fn parse_dotted_key(key: &str) -> Option<Vec<String>> {
-    let mut segments = Vec::new();
-    let mut rest = key.trim();
-    loop {
-        if rest.is_empty() {
-            return None;
-        }
-        let (segment, tail) = if let Some(basic) = rest.strip_prefix('"') {
-            let mut end = 1;
-            let bytes = basic.as_bytes();
-            while end < bytes.len() {
-                match bytes[end] {
-                    b'\\' => end += 2,
-                    b'"' => break,
-                    _ => end += 1,
-                }
-            }
-            if end >= bytes.len() {
-                return None;
-            }
-            let raw = &basic[..end];
-            let decoded = serde_json::from_str::<String>(&format!("\"{raw}\""))
-                .unwrap_or_else(|_| raw.to_string());
-            (decoded, basic[end + 1..].trim_start())
-        } else if let Some(literal) = rest.strip_prefix('\'') {
-            let end = literal.find('\'')?;
-            (literal[..end].to_string(), literal[end + 1..].trim_start())
-        } else {
-            match rest.find('.') {
-                Some(dot) => {
-                    let seg = rest[..dot].trim();
-                    if seg.is_empty() {
-                        return None;
-                    }
-                    (seg.to_string(), rest[dot..].trim_start())
-                }
-                None => {
-                    let seg = rest.trim();
-                    if seg.is_empty() {
-                        return None;
-                    }
-                    (seg.to_string(), "")
-                }
-            }
-        };
-        segments.push(segment);
-        match tail.strip_prefix('.') {
-            Some(next) => rest = next.trim_start(),
-            None => {
-                return if tail.is_empty() {
-                    Some(segments)
-                } else {
-                    None
-                };
-            }
-        }
-    }
-}
-
-/// `lume-mcp` beside the running executable (app bundle in production,
-/// `target/<profile>/` in dev).
 pub fn lume_mcp_path() -> Result<PathBuf, AcpError> {
     let exe = std::env::current_exe().map_err(|_| AcpError::MissingMcpServer)?;
     let dir = exe.parent().ok_or(AcpError::MissingMcpServer)?;
