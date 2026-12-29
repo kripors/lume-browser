@@ -9,6 +9,9 @@ Modes (--mode or FAKE_ACP_MODE):
   crash             emit one chunk then exit without answering the prompt
   ignore-cancel     emit one chunk and ignore session/cancel
   grandchild        spawn a sleep child in the same group and stream
+  prompt-error      first prompt gets a JSON-RPC error, later prompts stream
+  hang-init         never answer initialize (stays pending)
+  flood             emit 2000 chunks then end_turn
 
 Everything the tests inspect goes to --log / FAKE_ACP_LOG as JSON lines.
 """
@@ -234,6 +237,9 @@ def main():
         params = msg.get("params") or {}
         if method is None:
             continue  # response to our own request, handled in callers
+        if method == "initialize" and MODE == "hang-init":
+            log("method", method="initialize-hang")
+            continue
         if method == "initialize":
             log("method", method="initialize", protocol=params.get("protocolVersion"))
             send_result(
@@ -292,10 +298,24 @@ def main():
                 send_error(req_id, -32601, "method not found")
 
 
+_PROMPT_COUNT = [0]
+
+
 def handle_prompt(req_id, session_id):
+    _PROMPT_COUNT[0] += 1
     if DELAY_MS > 0:
         time.sleep(DELAY_MS / 1000.0)
-    if MODE == "stream":
+    if MODE == "prompt-error" and _PROMPT_COUNT[0] == 1:
+        send_error(req_id, -32000, "SECRET-LEAK authentication failed")
+    elif MODE == "prompt-error":
+        send_chunk(session_id, "Hello ")
+        send_chunk(session_id, "world")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "flood":
+        for _ in range(2000):
+            send_chunk(session_id, "x")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "stream":
         send_chunk(session_id, "Hello ")
         send_chunk(session_id, "world")
         send_result(req_id, {"stopReason": "end_turn"})

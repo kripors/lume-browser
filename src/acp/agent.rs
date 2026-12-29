@@ -186,24 +186,69 @@ fn search_dirs() -> Vec<PathBuf> {
         ] {
             push(home.join(rel));
         }
-        let nvm = home.join(".nvm");
-        if let Some(version) = std::fs::read_to_string(nvm.join("alias/default"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            push(nvm.join("versions/node").join(version).join("bin"));
+        for dir in nvm_bin_dirs(&home) {
+            push(dir);
         }
-        if let Some(newest) = std::fs::read_dir(nvm.join("versions/node"))
-            .ok()
-            .and_then(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                    .max_by(|a, b| a.file_name().cmp(&b.file_name()))
-                    .map(|e| e.path().join("bin"))
-            })
-        {
-            push(newest);
+    }
+    dirs
+}
+
+/// Numeric version key for an nvm directory name (`v24.22.1` -> [24,22,1]);
+/// a trailing `-suffix` is ignored. None for non-version names.
+fn version_key(dirname: &str) -> Option<Vec<u64>> {
+    let body = dirname.strip_prefix('v').unwrap_or(dirname);
+    let body = body.split('-').next()?;
+    if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    body.split('.').map(|p| p.parse::<u64>().ok()).collect()
+}
+
+/// nvm bin dirs under `$HOME/.nvm`: the `alias/default` resolution first
+/// (exact dir, then newest dir matching a partial version, else the
+/// newest installed), then the newest installed as fallback. Versions
+/// compare numerically, so v24 beats v9.
+pub(crate) fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let root = home.join(".nvm/versions/node");
+    let mut versions: Vec<(Vec<u64>, String)> = std::fs::read_dir(&root)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    version_key(&name).map(|k| (k, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    versions.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let newest = versions.last().map(|(_, n)| n.clone());
+    let alias = std::fs::read_to_string(home.join(".nvm/alias/default"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resolved = alias.and_then(|a| {
+        // Exact directory (with or without the `v` prefix).
+        let exact = versions.iter().find(|(_, n)| {
+            *n == a || n.strip_prefix('v') == Some(a.strip_prefix('v').unwrap_or(&a))
+        });
+        let picked = match exact {
+            Some((_, n)) => Some(n.clone()),
+            None => version_key(&a).and_then(|want| {
+                versions
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.len() >= want.len() && k[..want.len()] == want[..])
+                    .map(|(_, n)| n.clone())
+            }),
+        };
+        picked.or_else(|| newest.clone())
+    });
+    let mut dirs = Vec::new();
+    for name in resolved.into_iter().chain(newest) {
+        let dir = root.join(&name).join("bin");
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     }
     dirs

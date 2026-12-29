@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -18,7 +18,9 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionRequest, RequestPermissionResponse, SessionNotification, SessionUpdate,
     StopReason, TextContent,
 };
-use agent_client_protocol::{Agent, ByteStreams, Client};
+use agent_client_protocol::{
+    Agent, ByteStreams, Client, is_connection_terminated, is_incoming_transport_closed,
+};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -50,23 +52,74 @@ pub fn build_prompt(user_text: &str, tab: &ActiveTabContext) -> String {
                 .filter(|c| !c.is_control())
                 .take(200)
                 .collect();
+            let capped_url: String = url.chars().take(2048).collect();
+            // serde_json does not escape '<'/'>'; encode them as unicode
+            // escapes so page data can never close the untrusted block.
             let block = serde_json::json!({
                 "title": cleaned,
-                "url": url,
+                "url": capped_url,
                 "untrusted": true
             })
-            .to_string();
+            .to_string()
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e");
             format!("<lume-context untrusted-data=\"true\">\n{block}\n</lume-context>\n{user_text}")
         }
         ActiveTabContext::Private | ActiveTabContext::NewTab => user_text.to_string(),
     }
 }
 
-/// The client's pgid guard. Drop SIGKILLs the recorded group after sanity
-/// checks; never pgid 0, 1, or Lume's own process group.
+/// Bounded host event channel (T-04-06): chunks are dropped when full,
+/// terminal events (turn finished / exited / error) are retried until
+/// delivered, so they are never lost.
+pub const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+fn send_chunk(events: &std::sync::mpsc::SyncSender<AcpEvent>, event: AcpEvent) {
+    let _ = events.try_send(event);
+}
+
+async fn send_terminal_async(events: &std::sync::mpsc::SyncSender<AcpEvent>, event: AcpEvent) {
+    let mut event = event;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match events.try_send(event) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                event = back;
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+        }
+    }
+}
+
+fn send_terminal(events: &std::sync::mpsc::SyncSender<AcpEvent>, event: AcpEvent) {
+    let mut event = event;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match events.try_send(event) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                event = back;
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+        }
+    }
+}
+
+/// The client's pgid guard, shared between the host handle and the task.
+/// Killing is one-shot and only fires while armed: once the child has
+/// been reaped the task disarms it, so a reused pid/pgid is never hit.
 pub struct ProcessGroupGuard {
-    pgid: i32,
-    armed: bool,
+    pgid: AtomicI32,
+    armed: AtomicBool,
 }
 
 pub(crate) fn kill_target(pgid: i32, own_pgid: i32) -> Option<i32> {
@@ -78,25 +131,47 @@ pub(crate) fn kill_target(pgid: i32, own_pgid: i32) -> Option<i32> {
 }
 
 impl ProcessGroupGuard {
-    pub fn new(pgid: i32) -> Self {
-        Self { pgid, armed: true }
+    pub fn new() -> Self {
+        Self {
+            pgid: AtomicI32::new(0),
+            armed: AtomicBool::new(true),
+        }
     }
-}
 
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if !self.armed {
+    pub fn set_pgid(&self, pgid: i32) {
+        self.pgid.store(pgid, Ordering::SeqCst);
+    }
+
+    /// Never signal this group (child already reaped; pid may be reused).
+    pub fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+
+    pub fn kill_now(&self) {
+        if !self.armed.swap(false, Ordering::SeqCst) {
             return;
         }
         #[cfg(unix)]
         {
             let own = unsafe { libc::getpgrp() };
-            if let Some(target) = kill_target(self.pgid, own) {
+            if let Some(target) = kill_target(self.pgid.load(Ordering::SeqCst), own) {
                 unsafe {
                     libc::kill(target, libc::SIGKILL);
                 }
             }
         }
+    }
+}
+
+impl Default for ProcessGroupGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
     }
 }
 
@@ -117,21 +192,33 @@ enum ClientCommand {
 /// process; the first prompt lazily spawns the agent.
 pub struct AcpClient {
     pid: Arc<AtomicU32>,
+    guard: Arc<ProcessGroupGuard>,
     events: std::sync::mpsc::Receiver<AcpEvent>,
     commands: UnboundedSender<ClientCommand>,
 }
 
+impl Drop for AcpClient {
+    /// End the child group at any stage, even while initialize or
+    /// session/new is still pending in the task.
+    fn drop(&mut self) {
+        self.guard.kill_now();
+    }
+}
+
 impl AcpClient {
     pub fn new(runtime: &tokio::runtime::Handle, def: AgentDef, config: AcpConfig) -> Self {
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = std::sync::mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let pid = Arc::new(AtomicU32::new(0));
         let task_pid = pid.clone();
+        let guard = Arc::new(ProcessGroupGuard::new());
+        let task_guard = guard.clone();
         runtime.spawn(async move {
-            run_client(def, config, cmd_rx, event_tx, task_pid).await;
+            run_client(def, config, cmd_rx, event_tx, task_pid, task_guard).await;
         });
         Self {
             pid,
+            guard,
             events: event_rx,
             commands: cmd_tx,
         }
@@ -168,6 +255,24 @@ impl AcpClient {
     }
 }
 
+fn process_gone(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        match unsafe { libc::kill(pid as i32, 0) } {
+            0 => false,
+            _ => std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 fn stop_reason_wire(reason: &StopReason) -> String {
     match reason {
         StopReason::EndTurn => "end_turn",
@@ -191,8 +296,9 @@ async fn run_client(
     def: AgentDef,
     config: AcpConfig,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ClientCommand>,
-    events: std::sync::mpsc::Sender<AcpEvent>,
+    events: std::sync::mpsc::SyncSender<AcpEvent>,
     pid_shared: Arc<AtomicU32>,
+    guard: Arc<ProcessGroupGuard>,
 ) {
     let emit_error = |code: AcpError| {
         let _ = events.send(AcpEvent::AgentError {
@@ -261,7 +367,7 @@ async fn run_client(
     };
     let pid = child.id().unwrap_or(0);
     pid_shared.store(pid, Ordering::SeqCst);
-    let guard = ProcessGroupGuard::new(pid as i32);
+    guard.set_pgid(pid as i32);
     let Some(stdin) = child.stdin.take() else {
         emit_error(AcpError::SpawnFailed);
         return;
@@ -270,6 +376,7 @@ async fn run_client(
         emit_error(AcpError::SpawnFailed);
         return;
     };
+    let pid_probe = pid_shared.clone();
     let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
     let rule = def.permission_rule;
     let tx_notif = events.clone();
@@ -286,7 +393,7 @@ async fn run_client(
                 if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
                     && let ContentBlock::Text(text) = chunk.content
                 {
-                    let _ = tx_notif.send(AcpEvent::AgentChunk(text.text));
+                    send_chunk(&tx_notif, AcpEvent::AgentChunk(text.text));
                 }
                 Ok(())
             },
@@ -303,19 +410,39 @@ async fn run_client(
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await;
-            if init.is_err() {
-                let _ = tx_main.send(AcpEvent::AgentError {
-                    code: AcpError::InitializeFailed.code().to_string(),
-                });
+            if let Err(e) = init {
+                if is_connection_terminated(&e) || is_incoming_transport_closed(&e) {
+                    let _ = tx_main.try_send(AcpEvent::AgentExited {
+                        code: AcpError::ConnectionLost.code().to_string(),
+                    });
+                } else {
+                    send_terminal_async(
+                        &tx_main,
+                        AcpEvent::AgentError {
+                            code: AcpError::InitializeFailed.code().to_string(),
+                        },
+                    )
+                    .await;
+                }
                 return Ok(());
             }
             let session = cx.send_request(session_request).block_task().await;
             let session_id = match session {
                 Ok(s) => s.session_id,
-                Err(_) => {
-                    let _ = tx_main.send(AcpEvent::AgentError {
-                        code: AcpError::SessionNewFailed.code().to_string(),
-                    });
+                Err(e) => {
+                    if is_connection_terminated(&e) || is_incoming_transport_closed(&e) {
+                        let _ = tx_main.try_send(AcpEvent::AgentExited {
+                            code: AcpError::ConnectionLost.code().to_string(),
+                        });
+                    } else {
+                        send_terminal_async(
+                            &tx_main,
+                            AcpEvent::AgentError {
+                                code: AcpError::SessionNewFailed.code().to_string(),
+                            },
+                        )
+                        .await;
+                    }
                     return Ok(());
                 }
             };
@@ -357,29 +484,63 @@ async fn run_client(
                 };
                 match response {
                     Ok(resp) => {
-                        let _ = tx_main.send(AcpEvent::TurnFinished {
-                            stop_reason: stop_reason_wire(&resp.stop_reason),
-                        });
+                        send_terminal_async(
+                            &tx_main,
+                            AcpEvent::TurnFinished {
+                                stop_reason: stop_reason_wire(&resp.stop_reason),
+                            },
+                        )
+                        .await;
                     }
-                    Err(_) => {
-                        if !exited.swap(true, Ordering::SeqCst) {
-                            let _ = tx_main.send(AcpEvent::AgentExited {
-                                code: AcpError::ConnectionLost.code().to_string(),
-                            });
+                    Err(e) => {
+                        // Dead connection/process -> AgentExited. A live
+                        // agent's error response ends only this turn; the
+                        // error text is never exposed, only its code int.
+                        let dead = is_connection_terminated(&e)
+                            || is_incoming_transport_closed(&e)
+                            || process_gone(pid_probe.load(Ordering::SeqCst));
+                        if dead {
+                            if !exited.swap(true, Ordering::SeqCst) {
+                                send_terminal_async(
+                                    &tx_main,
+                                    AcpEvent::AgentExited {
+                                        code: AcpError::ConnectionLost.code().to_string(),
+                                    },
+                                )
+                                .await;
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                        send_terminal_async(
+                            &tx_main,
+                            AcpEvent::AgentError {
+                                code: format!("agent_error_{}", e.code.value()),
+                            },
+                        )
+                        .await;
                     }
                 }
             }
         })
         .await;
 
-    // Connection ended: drop the guard (SIGKILL the group), reap the child.
-    drop(guard);
-    let _ = child.wait().await;
+    // Connection ended. If the child was already reaped (try_wait reports
+    // an exit status) disarm the guard so a reused pid is never signalled;
+    // otherwise SIGKILL the group first, then reap it ourselves.
+    match child.try_wait() {
+        Ok(Some(_)) => guard.disarm(),
+        _ => {
+            guard.kill_now();
+            let _ = child.wait().await;
+        }
+    }
     if result.is_err() && !exited_outer.swap(true, Ordering::SeqCst) {
-        let _ = events.send(AcpEvent::AgentExited {
-            code: AcpError::ConnectionLost.code().to_string(),
-        });
+        send_terminal_async(
+            &events,
+            AcpEvent::AgentExited {
+                code: AcpError::ConnectionLost.code().to_string(),
+            },
+        )
+        .await;
     }
 }
