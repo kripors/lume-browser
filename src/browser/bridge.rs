@@ -1739,8 +1739,17 @@ impl ConversationHub {
         is_mutating: bool,
         call_arrived: Instant,
     ) -> Result<u64, (BridgeError, AuditDecision)> {
-        if !self.is_paused(conversation) {
-            return Ok(self.pause_epoch(conversation));
+        // One read of both: a pause landing between two separate reads would
+        // hand this call the post-pause epoch and let it run while paused.
+        let (paused, epoch) = self
+            .inner
+            .lock()
+            .unwrap()
+            .conversations
+            .get(&conversation)
+            .map_or((false, 0), |s| (s.paused, s.pause_epoch));
+        if !paused {
+            return Ok(epoch);
         }
         let mut convs = self.gate.convs.lock().unwrap();
         loop {
@@ -3509,6 +3518,16 @@ fn audit_initial_tab_info(
     (tab_id, tab_title, host, target)
 }
 
+/// The tool name for the audit log. An unknown name is text the agent
+/// made up, so it is never written.
+fn audit_action(tool: &str) -> &str {
+    match tool {
+        "list_tabs" | "create_tab" | "select_tab" | "close_tab" | "snapshot" | "click" | "type"
+        | "navigate" | "back" | "forward" | "wait" | "scroll" | "extract" => tool,
+        _ => "unknown",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     windows: &Arc<dyn BridgeWindows>,
@@ -3572,7 +3591,7 @@ fn dispatch(
         tab_id: init_tab_id,
         tab_title: init_tab_title.clone(),
         host: init_host.clone(),
-        action: tool.to_string(),
+        action: audit_action(tool).to_string(),
         target: init_target.clone(),
         decision: String::new(),
         outcome: String::new(),
@@ -3636,7 +3655,7 @@ fn dispatch(
         tab_id: audit_meta.tab_id.unwrap_or(init_tab_id),
         tab_title: audit_meta.tab_title.unwrap_or(init_tab_title),
         host: audit_meta.host.unwrap_or(init_host),
-        action: tool.to_string(),
+        action: audit_action(tool).to_string(),
         target: audit_meta.target,
         decision,
         outcome: outcome_str,
@@ -8309,6 +8328,16 @@ mod tests {
             1,
         );
         assert_eq!(v_sec["error"]["code"], "secret_unavailable");
+        let _ = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 4, "tool": "CANARY_TOOL_8899", "args": {}}),
+            None,
+            1,
+        );
 
         let log = hub.audit_log().unwrap();
         let raw = std::fs::read_to_string(log.path()).unwrap();
@@ -8321,6 +8350,7 @@ mod tests {
             "CANARY_URL_QUERY_4455",
             "CANARY_FRAG",
             "CANARY_SECRET_REF_6677",
+            "CANARY_TOOL_8899",
             "\u{202e}",
             "\u{200b}",
         ] {
