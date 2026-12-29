@@ -4635,10 +4635,9 @@ mod tests {
             "closed-tab line notification: {notifications:?}"
         );
         assert!(
-            notifications
+            !notifications
                 .iter()
-                .any(|n| matches!(n, GateNotification::NoAnswerLine { .. }))
-                == false,
+                .any(|n| matches!(n, GateNotification::NoAnswerLine { .. })),
             "closed-tab line carries no Allow button: {notifications:?}"
         );
         // Tab taken over (owner changed) during the wait.
