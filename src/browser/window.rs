@@ -278,6 +278,7 @@ fn eval_in_world(
     script: &str,
     reply: std::sync::mpsc::Sender<Result<String, super::driver::DriverError>>,
     isolated: bool,
+    done: impl Fn() + 'static,
 ) {
     use block2::RcBlock;
     use objc2::AnyThread as _;
@@ -295,6 +296,7 @@ fn eval_in_world(
     let world =
         unsafe { WKContentWorld::worldWithName(&NSString::from_str(CONTENT_WORLD_NAME), mtm) };
     let handler = RcBlock::new(move |val: *mut AnyObject, _err: *mut NSError| {
+        done();
         if val.is_null() {
             let _ = reply.send(Ok(String::new()));
             return;
@@ -1240,16 +1242,10 @@ impl Shared {
     #[cfg(target_os = "macos")]
     fn guard_keyboard_focus(&self, ids: impl Iterator<Item = TabId>) {
         let active = self.active_id();
-        let in_chat = {
-            use wry::WebViewExtMacOS;
-            let state = self.0.lock().unwrap();
-            let panel = state.panel.as_ref().map(|v| v.webview());
-            state.panel_open && panel.is_some_and(|p| holds_keyboard(&p))
-        };
         let mut held_in_background = false;
         for id in ids {
             self.with_cloned_wkwebview(id, |wv| {
-                suppress_page_focus(wv, Some(id) != active || in_chat);
+                suppress_page_focus(wv, Some(id) != active);
                 held_in_background |= Some(id) != active && holds_keyboard(wv);
             });
         }
@@ -4314,7 +4310,7 @@ impl Shared {
                         {
                             let (tx, _rx) = std::sync::mpsc::channel();
                             self.with_cloned_wkwebview(cmd.tab, |wv| {
-                                eval_in_world(wv, &script, tx.clone(), true);
+                                eval_in_world(wv, &script, tx.clone(), true, || {});
                             });
                         }
                         #[cfg(not(target_os = "macos"))]
@@ -4360,10 +4356,17 @@ impl Shared {
             if !self.with_cloned_wkwebview(cmd.tab, |wv| {
                 // The agent focuses fields in the tab the user views too:
                 // what the user types elsewhere must not land in them.
-                if !holds_keyboard(wv) {
+                let guard = !holds_keyboard(wv);
+                if guard {
                     suppress_page_focus(wv, true);
                 }
-                eval_in_world(wv, &cmd.script, reply, !cmd.page_world);
+                // Afterwards the page in view may take the keyboard again.
+                let (shared, tab, view) = (self.clone(), cmd.tab, objc2::Message::retain(wv));
+                eval_in_world(wv, &cmd.script, reply, !cmd.page_world, move || {
+                    if guard && shared.active_id() == Some(tab) {
+                        suppress_page_focus(&view, false);
+                    }
+                });
             }) {
                 let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
             }
