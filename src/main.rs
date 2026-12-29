@@ -229,7 +229,6 @@ fn main() -> Result<()> {
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let (_menu, external_item, tab_layout_item, extension_items) = build_menu();
-    let mut tab_layout_checked = tab_layout_item.is_checked();
     // Sheet answers land here and are applied on the main loop.
     let (confirm_tx, confirm_rx) = std::sync::mpsc::channel::<bool>();
     // Debug-only headless flip: a thread mirrors
@@ -662,8 +661,8 @@ fn main() -> Result<()> {
                     .or_else(|| windows.last())
                 {
                     let is_side = win.tab_layout_is_side();
-                    if is_side != tab_layout_checked {
-                        tab_layout_checked = is_side;
+                    // Clicking the item flips its own mark, so compare with that.
+                    if is_side != tab_layout_item.is_checked() {
                         tab_layout_item.set_checked(is_side);
                     }
                 }

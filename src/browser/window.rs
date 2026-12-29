@@ -2784,7 +2784,9 @@ impl Shared {
     fn toggle_tab_layout(&self) {
         let (effective, save) = {
             let mut state = self.0.lock().unwrap();
-            let next = match state.tab_layout {
+            // From what is on screen: in a narrow window the button offers the
+            // side, so pressing it keeps that choice instead of dropping it.
+            let next = match state.effective_layout() {
                 TabLayout::Top => TabLayout::Side,
                 TabLayout::Side => TabLayout::Top,
             };
