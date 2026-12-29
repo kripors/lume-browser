@@ -234,6 +234,10 @@ pub trait BridgeWindows: Send + Sync {
     /// Mirror the conversation's active turn (0 = none) so queued
     /// commands stamped with a stale turn are refused at drain time.
     fn set_bridge_turn(&self, _session: u64, _turn: u64) {}
+    /// Drop the turn mirror entry for a detached session.
+    fn clear_bridge_turn(&self, session: u64) {
+        self.set_bridge_turn(session, 0);
+    }
 }
 
 /// Atomic slot counter for the 5-agent-tab limit (D-04): the count is
@@ -461,6 +465,13 @@ impl BridgeWindows for WindowRegistry {
             e.driver.set_bridge_turn(session, turn);
         }
     }
+
+    fn clear_bridge_turn(&self, session: u64) {
+        let entries = self.entries.lock().unwrap();
+        for e in entries.iter() {
+            e.driver.clear_bridge_turn(session);
+        }
+    }
 }
 
 /// `$TMPDIR/lume-bridge-<uid>` — fixed per user so external clients
@@ -515,28 +526,40 @@ pub struct ConversationHub {
 }
 
 impl ConversationHub {
-    fn sync_turn(&self, conversation: ConversationId) {
+    /// Write the mirror for one conversation. MUST be called with the
+    /// inner lock held: state change + mirror write are one ordered
+    /// step, so a concurrent begin/stop can never leave an older value
+    /// written last. Lock order: inner > windows-registry entries >
+    /// driver shared maps; no path holding those locks calls the hub.
+    fn write_mirror_locked(&self, inner: &HubInner, conversation: ConversationId) {
         let Some(windows) = self.windows.lock().unwrap().clone() else {
             return;
         };
-        let (turn, sessions): (u64, Vec<u64>) = {
-            let inner = self.inner.lock().unwrap();
+        let turn = inner
+            .conversations
+            .get(&conversation)
+            .and_then(|s| s.active_turn)
+            .map(|t| t.n)
+            .unwrap_or(0);
+        for (session, conv) in inner.sessions.iter() {
+            if *conv == conversation {
+                windows.set_bridge_turn(*session, turn);
+            }
+        }
+    }
+
+    /// Sync every attached session's mirror to `windows` (used when a
+    /// window registers after turns have already begun).
+    fn mirror_all(&self, windows: &Arc<dyn BridgeWindows>) {
+        let inner = self.inner.lock().unwrap();
+        for (session, conv) in inner.sessions.iter() {
             let turn = inner
                 .conversations
-                .get(&conversation)
+                .get(conv)
                 .and_then(|s| s.active_turn)
                 .map(|t| t.n)
                 .unwrap_or(0);
-            let sessions = inner
-                .sessions
-                .iter()
-                .filter(|(_, c)| **c == conversation)
-                .map(|(s, _)| *s)
-                .collect();
-            (turn, sessions)
-        };
-        for session in sessions {
-            windows.set_bridge_turn(session, turn);
+            windows.set_bridge_turn(*session, turn);
         }
     }
     pub fn mint_launched(&self) -> (ConversationId, String) {
@@ -555,27 +578,20 @@ impl ConversationHub {
     }
 
     fn attach_session(&self, session: u64, conversation: ConversationId) -> bool {
-        let turn = {
-            let mut inner = self.inner.lock().unwrap();
-            if !inner.conversations.contains_key(&conversation) {
-                return false;
-            }
-            inner.sessions.insert(session, conversation);
-            inner
-                .conversations
-                .get(&conversation)
-                .and_then(|s| s.active_turn)
-                .map(|t| t.n)
-                .unwrap_or(0)
-        };
-        if let Some(windows) = self.windows.lock().unwrap().clone() {
-            windows.set_bridge_turn(session, turn);
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.conversations.contains_key(&conversation) {
+            return false;
         }
+        inner.sessions.insert(session, conversation);
+        self.write_mirror_locked(&inner, conversation);
         true
     }
 
     fn detach_session(&self, session: u64) {
         self.inner.lock().unwrap().sessions.remove(&session);
+        if let Some(windows) = self.windows.lock().unwrap().clone() {
+            windows.clear_bridge_turn(session);
+        }
     }
 
     pub fn conversation_for(&self, session: u64) -> Option<ConversationId> {
@@ -601,31 +617,26 @@ impl ConversationHub {
         state.last_turn += 1;
         let n = state.last_turn;
         state.active_turn = Some(ActiveTurn { n, kind });
-        drop(inner);
-        self.sync_turn(conversation);
+        self.write_mirror_locked(&inner, conversation);
         Ok(n)
     }
 
     pub fn end_turn(&self, conversation: ConversationId, n: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(state) = inner.conversations.get_mut(&conversation)
+            && state.active_turn.map(|t| t.n) == Some(n)
         {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some(state) = inner.conversations.get_mut(&conversation)
-                && state.active_turn.map(|t| t.n) == Some(n)
-            {
-                state.active_turn = None;
-            }
+            state.active_turn = None;
         }
-        self.sync_turn(conversation);
+        self.write_mirror_locked(&inner, conversation);
     }
 
     pub fn clear_turn_on_stop(&self, conversation: ConversationId) {
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some(state) = inner.conversations.get_mut(&conversation) {
-                state.active_turn = None;
-            }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(state) = inner.conversations.get_mut(&conversation) {
+            state.active_turn = None;
         }
-        self.sync_turn(conversation);
+        self.write_mirror_locked(&inner, conversation);
     }
 
     pub fn active_turn(&self, conversation: ConversationId) -> Option<ActiveTurn> {
@@ -699,6 +710,20 @@ impl ConversationHub {
             .collect();
         for s in &sessions {
             inner.sessions.remove(s);
+        }
+        sessions
+    }
+
+    /// Full revocation: token + state dropped (above), then every
+    /// attached session's generation bumped and mirror cleared via the
+    /// windows surface. Idempotent.
+    pub fn revoke_full(&self, conversation: ConversationId) -> Vec<u64> {
+        let sessions = self.revoke(conversation);
+        if let Some(windows) = self.windows.lock().unwrap().clone() {
+            for session in &sessions {
+                windows.clear_bridge_turn(*session);
+                windows.revoke_session(*session);
+            }
         }
         sessions
     }
@@ -906,9 +931,9 @@ impl BridgeServer {
     /// every bridge session attached to it.
     #[allow(dead_code)] // 04-02 teardown hooks call this
     pub fn revoke_conversation(&self, conversation: ConversationId) {
-        let sessions = self.conversations.revoke(conversation);
+        let sessions = self.conversations.revoke_full(conversation);
         for session in sessions {
-            self.revoke_session(session);
+            self.live_sessions.lock().unwrap().remove(&session);
         }
     }
 
@@ -1002,7 +1027,13 @@ impl BridgeServer {
         driver: JsPageDriver,
         snapshot: Arc<dyn Fn() -> Vec<BridgeTabInfo> + Send + Sync>,
     ) -> Option<u64> {
-        self.registry.as_ref().map(|r| r.register(driver, snapshot))
+        let id = self.registry.as_ref().map(|r| r.register(driver, snapshot));
+        if id.is_some() {
+            // A window registering after turns began starts with
+            // mirror 0 in its drivers; sync all sessions now.
+            self.conversations.mirror_all(&self.windows);
+        }
+        id
     }
 
     pub fn unregister_window(&self, id: u64) {
@@ -1664,6 +1695,7 @@ mod tests {
         gens: Mutex<HashMap<u64, u64>>,
         hub: Mutex<Option<ConversationHub>>,
         seen_turns: Mutex<Vec<u64>>,
+        turn_mirror: Mutex<HashMap<u64, u64>>,
     }
 
     struct FakeWindows {
@@ -1695,6 +1727,12 @@ mod tests {
         }
         fn revoke_session(&self, session: u64) {
             *self.state.gens.lock().unwrap().entry(session).or_insert(1) += 1;
+        }
+        fn set_bridge_turn(&self, session: u64, turn: u64) {
+            self.state.turn_mirror.lock().unwrap().insert(session, turn);
+        }
+        fn clear_bridge_turn(&self, session: u64) {
+            self.state.turn_mirror.lock().unwrap().remove(&session);
         }
         fn page_op(&self, tab: TabId, ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError> {
             if !self.tabs().iter().any(|t| t.id == tab) {
@@ -2157,20 +2195,17 @@ mod tests {
             ..FakeState::default()
         });
         let hub = ConversationHub::default();
+        let fake = Arc::new(FakeWindows {
+            state: state.clone(),
+        });
+        *hub.windows.lock().unwrap() = Some(fake.clone());
         let (conv, _) = hub.mint_launched();
         for session in 1..=16 {
             assert!(hub.attach_session(session, conv));
         }
         hub.begin_turn(conv, TurnKind::Message).unwrap();
         *state.hub.lock().unwrap() = Some(hub.clone());
-        (
-            Arc::new(FakeWindows {
-                state: state.clone(),
-            }),
-            state,
-            hub,
-            conv,
-        )
+        (fake, state, hub, conv)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2779,6 +2814,201 @@ mod tests {
         match reader.read_line(&mut buf) {
             Ok(0) | Err(_) => None,
             Ok(_) => Some(buf),
+        }
+    }
+
+    #[test]
+    fn turn_mirror_stress_matches_state_and_stop_refuses_old_turn() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
+        hub.end_turn(conv, 1);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let hub = hub.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..200 {
+                    if let Ok(n) = hub.begin_turn(conv, TurnKind::Message) {
+                        hub.end_turn(conv, n);
+                    }
+                    hub.clear_turn_on_stop(conv);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Quiescent: mirror equals state.
+        let want = hub.active_turn(conv).map(|t| t.n).unwrap_or(0);
+        assert_eq!(state.turn_mirror.lock().unwrap().get(&1), Some(&want));
+        hub.clear_turn_on_stop(conv);
+        assert_eq!(state.turn_mirror.lock().unwrap().get(&1), Some(&0));
+        // After Stop returns, no older turn is accepted at dispatch.
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let v = dispatch_req(
+            &windows,
+            &Arc::new(CreateLimiter::default()),
+            &LiveSessions::default(),
+            &hub,
+            SessionKind::Launched { session: 1 },
+            click_req(77),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "no_active_turn", "{v}");
+        assert!(state.evals.lock().unwrap().is_empty());
+        // Mirror follows begin/end exactly.
+        let n = hub.begin_turn(conv, TurnKind::Message).unwrap();
+        assert_eq!(state.turn_mirror.lock().unwrap().get(&1), Some(&n));
+        hub.end_turn(conv, n);
+        assert_eq!(state.turn_mirror.lock().unwrap().get(&1), Some(&0));
+    }
+
+    #[test]
+    fn detach_clears_mirror_entry_and_register_sync_writes_current_turn() {
+        let (_fake, state, hub, conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
+        assert_eq!(state.turn_mirror.lock().unwrap().get(&1), Some(&1));
+        hub.detach_session(1);
+        assert!(
+            !state.turn_mirror.lock().unwrap().contains_key(&1),
+            "detach removes the mirror entry"
+        );
+        assert_eq!(hub.conversation_for(1), None);
+        let _ = conv;
+        // Register sync: a fresh windows surface gets the current turn.
+        let hub2 = ConversationHub::default();
+        let state2 = Arc::new(FakeState::default());
+        let fake2: Arc<dyn BridgeWindows> = Arc::new(FakeWindows {
+            state: state2.clone(),
+        });
+        let (conv2, _) = hub2.mint_launched();
+        assert!(hub2.attach_session(3, conv2));
+        let n = hub2.begin_turn(conv2, TurnKind::Message).unwrap();
+        assert!(!state2.turn_mirror.lock().unwrap().contains_key(&3));
+        hub2.mirror_all(&fake2);
+        assert_eq!(state2.turn_mirror.lock().unwrap().get(&3), Some(&n));
+    }
+
+    fn fake_acp_def(mode: &str, log: &std::path::Path) -> crate::acp::agent::AgentDef {
+        use crate::acp::agent::{AgentDef, PermissionRule, SessionParams, claude_session_options};
+        fn no_env(_: &SessionParams) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("fake_acp_agent.py");
+        AgentDef {
+            id: "fake",
+            display_name: "Fake ACP",
+            command: vec![
+                fixture.to_string_lossy().into_owned(),
+                "--mode".to_string(),
+                mode.to_string(),
+                "--log".to_string(),
+                log.to_string_lossy().into_owned(),
+                "--delay-ms".to_string(),
+                "0".to_string(),
+            ],
+            needed_binaries: Vec::new(),
+            env: no_env,
+            session_options: claude_session_options,
+            permission_rule: PermissionRule::ClaudeNamePrefix,
+        }
+    }
+
+    fn token_from_fake_log(log: &std::path::Path) -> String {
+        let body = std::fs::read_to_string(log).unwrap();
+        for line in body.lines() {
+            let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+            if v["event"] == "session_new" {
+                for e in v["mcpServers"][0]["env"].as_array().unwrap() {
+                    if e["name"] == "LUME_BRIDGE_TOKEN" {
+                        return e["value"].as_str().unwrap().to_string();
+                    }
+                }
+            }
+        }
+        panic!("no token in fake log {log:?}");
+    }
+
+    fn hello_ok(sock: &std::path::Path, token: &str) -> bool {
+        let Ok(mut s) = UnixStream::connect(sock) else {
+            return false;
+        };
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        if writeln!(s, "{}", json!({"hello":{"token":token}})).is_err() {
+            return false;
+        }
+        let mut reader = BufReader::new(s);
+        let mut buf = String::new();
+        matches!(reader.read_line(&mut buf), Ok(n) if n > 0)
+    }
+
+    #[test]
+    fn client_drop_and_agent_death_revoke_token() {
+        use crate::acp::client::{AcpClient, AcpConfig, AcpEvent};
+        for mode in ["stream", "crash"] {
+            let (server, _state, sock) = fake_server(0);
+            let dir = PathBuf::from("/tmp").join(format!(
+                "lbr{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("fake.log");
+            let exe = std::env::current_exe().unwrap();
+            let lume_mcp = exe.parent().unwrap().parent().unwrap().join("lume-mcp");
+            assert!(lume_mcp.is_file(), "run cargo build --bins first");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let client = AcpClient::new(
+                rt.handle(),
+                fake_acp_def(mode, &log),
+                AcpConfig {
+                    workdir: dir.join("work"),
+                    bridge_socket: sock.clone(),
+                    bridge_token: "unused".to_string(),
+                    lume_mcp_path: Some(lume_mcp),
+                    hub: Some(server.conversation_hub()),
+                },
+            );
+            assert!(client.prompt("hello"));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(AcpEvent::TurnFinished { .. }) | Ok(AcpEvent::AgentExited { .. }) => break,
+                    Ok(_) => {}
+                    Err(e) => panic!("{mode}: {e:?}"),
+                }
+            }
+            let token = token_from_fake_log(&log);
+            if mode == "stream" {
+                assert!(hello_ok(&sock, &token), "stream: token live before drop");
+            }
+            // In crash mode the wrapper may already have revoked by
+            // the time AgentExited is observed above; the polls below
+            // assert the token ends up refused either way.
+            if mode == "stream" {
+                drop(client);
+            } else {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !client.is_ended() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(client.is_ended(), "crash: client ended");
+                drop(client);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if !hello_ok(&sock, &token) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{mode}: token still live");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(rt);
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

@@ -12,6 +12,7 @@ Modes (--mode or FAKE_ACP_MODE):
   prompt-error      first prompt gets a JSON-RPC error, later prompts stream
   hang-init         never answer initialize (stays pending)
   flood             emit 2000 chunks then end_turn
+  crash-grandchild  spawn a grandchild then exit without answering
 
 Everything the tests inspect goes to --log / FAKE_ACP_LOG as JSON lines.
 """
@@ -312,8 +313,8 @@ def handle_prompt(req_id, session_id):
         send_chunk(session_id, "world")
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "flood":
-        for _ in range(2000):
-            send_chunk(session_id, "x")
+        for i in range(2000):
+            send_chunk(session_id, str(i))
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "stream":
         send_chunk(session_id, "Hello ")
@@ -373,6 +374,17 @@ def handle_prompt(req_id, session_id):
         send_chunk(session_id, "permission checked")
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "crash":
+        send_chunk(session_id, "partial ")
+        log("crash", pid=os.getpid())
+        os._exit(1)
+    elif MODE == "crash-grandchild":
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        log("grandchild", pid=child.pid, pgid=os.getpgrp())
         send_chunk(session_id, "partial ")
         log("crash", pid=os.getpid())
         os._exit(1)

@@ -294,6 +294,10 @@ impl DriverShared {
             .clone()
     }
 
+    pub fn clear_bridge_turn(&self, session: u64) {
+        self.bridge_turns.lock().unwrap().remove(&session);
+    }
+
     pub fn bridge_turn(&self, session: u64) -> u64 {
         self.bridge_turn_cell(session)
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -589,6 +593,10 @@ impl JsPageDriver {
 
     pub fn set_bridge_turn(&self, session: u64, turn: u64) {
         self.shared.set_bridge_turn(session, turn);
+    }
+
+    pub fn clear_bridge_turn(&self, session: u64) {
+        self.shared.clear_bridge_turn(session);
     }
 
     /// Current snapshot generation for a tab (0 before any snapshot).

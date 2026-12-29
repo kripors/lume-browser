@@ -502,25 +502,125 @@ fn acp_drop_during_pending_initialize_kills_group() {
 }
 
 #[test]
-fn acp_flood_drops_chunks_but_delivers_turn_finished() {
+fn acp_flood_backpressure_delivers_every_chunk_in_order() {
     let dir = short_dir("flood");
     let log = dir.join("fake.log");
     let rt = runtime();
     let client = AcpClient::new(rt.handle(), fake_def("flood", &log, 0), test_config(&dir));
     assert!(client.prompt("hello"));
-    std::thread::sleep(Duration::from_secs(2));
-    let mut chunks = 0usize;
+    // Slow reader: the channel fills and the task applies backpressure
+    // instead of dropping; queue size stays bounded by the capacity.
+    std::thread::sleep(Duration::from_secs(1));
+    let mut chunks: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::AgentChunk(text)) => chunks.push(text),
+            Ok(AcpEvent::TurnFinished { .. }) => break,
+            other => panic!("unexpected {other:?} after {} chunks", chunks.len()),
+        }
+    }
+    let expected: Vec<String> = (0..2000).map(|i| i.to_string()).collect();
+    assert_eq!(chunks, expected, "every chunk delivered in order");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_crash_grandchild_killed_with_group() {
+    let dir = short_dir("cgrand");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def("crash-grandchild", &log, 0),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(AcpEvent::AgentChunk(_)) => chunks += 1,
-            Ok(AcpEvent::TurnFinished { .. }) => break,
-            other => panic!("unexpected {other:?} after {chunks} chunks"),
+            Ok(AcpEvent::AgentExited { .. }) => break,
+            Ok(_) => {}
+            Err(e) => panic!("crash-grandchild: {e:?}"),
         }
     }
+    let grandchild = log_events(&log, "grandchild")[0]["pid"].as_u64().unwrap() as i32;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let gone = unsafe { libc::kill(grandchild, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "grandchild {grandchild} survived leader crash"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_guard_closed_before_set_pgid_still_kills() {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/sleep");
+    child.arg("30");
+    unsafe {
+        child.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = child.spawn().unwrap();
+    let pid = child.id() as i32;
+    let guard = crate::acp::client::ProcessGroupGuard::new();
+    guard.kill_now();
+    assert!(guard.is_closed());
+    guard.set_pgid(pid);
+    let status = child.wait().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+}
+
+#[test]
+fn acp_prespawn_error_revokes_conversation_and_ends_client() {
+    use crate::browser::bridge::{ConversationHub, TurnKind};
+    let dir = short_dir("prespawn");
+    let log = dir.join("fake.log");
+    let hub = ConversationHub::default();
+    let mut cfg = test_config(&dir);
+    cfg.hub = Some(hub.clone());
+    cfg.lume_mcp_path = Some(dir.join("missing-lume-mcp"));
+    let rt = runtime();
+    let client = AcpClient::new(rt.handle(), fake_def("stream", &log, 0), cfg);
+    let conversation = client.conversation().unwrap();
+    assert!(client.prompt("hello"));
+    match client.recv_timeout(Duration::from_secs(10)) {
+        Ok(AcpEvent::AgentError { code }) => assert_eq!(code, "missing_mcp_server"),
+        other => panic!("expected missing_mcp_server, got {other:?}"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if client.is_ended() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "client never ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!client.prompt("again"), "ended client refuses prompts");
     assert!(
-        chunks <= 300,
-        "bounded channel must drop chunks, got {chunks}"
+        hub.begin_turn(conversation, TurnKind::Message).is_err(),
+        "conversation revoked on pre-spawn error"
     );
     drop(client);
     drop(rt);
