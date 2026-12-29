@@ -152,28 +152,71 @@ pub enum ActiveTabContext {
     NewTab,
 }
 
+/// Wrap page-controlled data in the D-04 untrusted block.
+fn context_block(data: &serde_json::Value) -> String {
+    // serde_json does not escape '<'/'>'; encode them as unicode
+    // escapes so page data can never close the untrusted block.
+    let data = data
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    format!("<lume-context untrusted-data=\"true\">\n{data}\n</lume-context>\n")
+}
+
+fn context_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
+/// A tab the user named with "@" in a message.
+pub struct MentionedTab {
+    pub label: String,
+    pub id: crate::browser::tabs::TabId,
+    /// Title and URL; None when the tab was closed before sending.
+    pub page: Option<(String, String)>,
+}
+
+/// Put the tabs named with "@" before the prompt, so the agent works by
+/// tab id instead of guessing from titles.
+pub fn with_mentions(prompt: String, mentions: &[MentionedTab]) -> String {
+    if mentions.is_empty() {
+        return prompt;
+    }
+    let tabs: Vec<_> = mentions
+        .iter()
+        .map(|m| {
+            let mention = format!("@{}", context_title(&m.label));
+            match &m.page {
+                Some((title, url)) => serde_json::json!({
+                    "mention": mention,
+                    "tab": m.id.0,
+                    "title": context_title(title),
+                    "url": url.chars().take(2048).collect::<String>(),
+                }),
+                None => serde_json::json!({ "mention": mention, "closed": true }),
+            }
+        })
+        .collect();
+    let block = context_block(&serde_json::json!({ "mentioned_tabs": tabs, "untrusted": true }));
+    format!(
+        "{block}The user names these open tabs with @ in the message and is asking you to work in them. Pass each one's `tab` id to the lume tools; do not open the page again. If one is marked closed, say so.\n{prompt}"
+    )
+}
+
 /// Build the prompt text with the D-04 untrusted context block. Private and
 /// new-tab pages attach neither title nor URL; page content is never attached.
 pub fn build_prompt(user_text: &str, tab: &ActiveTabContext) -> String {
     match tab {
         ActiveTabContext::Normal { title, url } => {
-            let cleaned: String = title
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(200)
-                .collect();
-            let capped_url: String = url.chars().take(2048).collect();
-            // serde_json does not escape '<'/'>'; encode them as unicode
-            // escapes so page data can never close the untrusted block.
-            let block = serde_json::json!({
-                "title": cleaned,
-                "url": capped_url,
+            let block = context_block(&serde_json::json!({
+                "title": context_title(title),
+                "url": url.chars().take(2048).collect::<String>(),
                 "untrusted": true
-            })
-            .to_string()
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e");
-            format!("<lume-context untrusted-data=\"true\">\n{block}\n</lume-context>\n{user_text}")
+            }));
+            format!("{block}{user_text}")
         }
         ActiveTabContext::Private | ActiveTabContext::NewTab => user_text.to_string(),
     }

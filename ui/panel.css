@@ -179,10 +179,21 @@ body {
 svg.destructive { color: var(--destructive); }
 .failed-word { color: var(--destructive); }
 #composer {
+  position: relative;
   flex: none; display: flex; align-items: flex-end; gap: 8px;
   padding: 8px 16px calc(16px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--separator);
 }
+#mention-list {
+  position: absolute; left: 16px; right: 16px; bottom: 100%; z-index: 5;
+  max-height: 220px; overflow-y: auto; padding: 4px;
+  background: var(--secondary); border: 1px solid var(--separator); border-radius: 8px;
+}
+#mention-list[hidden] { display: none; }
+.mention-option { padding: 4px 8px; border-radius: 6px; cursor: pointer; }
+.mention-option div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mention-option .mention-host { font-size: 11px; color: var(--text-secondary); }
+.mention-option[aria-selected="true"] { background: var(--dominant); outline: 2px solid var(--accent); outline-offset: -2px; }
 #composer-input {
   flex: 1; min-width: 0; max-height: 120px; min-height: 36px; overflow-y: auto; resize: none;
   background: var(--secondary); color: var(--text);

@@ -751,6 +751,35 @@ fn summarize_reason_for(
     }
 }
 
+/// Tabs offered by "@": every tab with a page, each under its own name.
+fn mention_tabs(tabs: &[super::tabs::TabState]) -> Vec<super::panel_ipc::MentionTab> {
+    let mut out: Vec<super::panel_ipc::MentionTab> = Vec::new();
+    for tab in tabs {
+        if tab.url.is_empty() || tab.url == "about:blank" {
+            continue;
+        }
+        let host = super::bridge::card_host(&tab.url);
+        let title = super::bridge::clean_title(&tab.title, 32);
+        let base = if title.is_empty() {
+            host.clone()
+        } else {
+            title
+        };
+        let mut label = base.clone();
+        let mut n = 2;
+        while out.iter().any(|t| t.label == label) {
+            label = format!("{base} ({n})");
+            n += 1;
+        }
+        out.push(super::panel_ipc::MentionTab {
+            id: tab.id.0,
+            label,
+            host,
+        });
+    }
+    out
+}
+
 /// Pure context-chip label (UI-SPEC Composer table); None in private.
 fn chip_label_for(private: bool, tab: Option<(&str, &str, Option<&str>)>) -> Option<String> {
     if private {
@@ -3130,7 +3159,11 @@ impl Shared {
                     }
                 }
             }
-            PanelCommand::SendMessage { text } => self.panel_send_message(text),
+            PanelCommand::SendMessage { text, mentions } => self.panel_send_message(text, mentions),
+            PanelCommand::ListMentionTabs => {
+                let tabs = mention_tabs(self.0.lock().unwrap().model.tabs());
+                self.emit_panel(&super::panel_ipc::PanelEvent::MentionTabs { tabs });
+            }
             PanelCommand::Stop => {
                 let state = self.0.lock().unwrap();
                 if let Some(client) = &state.acp_client {
@@ -3241,8 +3274,34 @@ impl Shared {
         }
     }
 
-    fn panel_send_message(&self, text: String) {
-        use crate::acp::client::{ActiveTabContext, build_prompt};
+    /// The tabs named with "@", awake and ready for the agent: naming a
+    /// tab is the user's own request, so a sleeping one may be woken.
+    fn mentioned_tabs(
+        &self,
+        mentions: Vec<super::panel_ipc::Mention>,
+    ) -> Vec<crate::acp::client::MentionedTab> {
+        mentions
+            .into_iter()
+            .map(|m| {
+                let id = TabId(m.id);
+                self.wake_tab(id);
+                let mut state = self.0.lock().unwrap();
+                let page = state.model.get_mut(id).map(|tab| {
+                    // Restart the sleep clock, or it sleeps again at once.
+                    tab.last_active_at = Instant::now();
+                    (tab.title.clone(), tab.url.clone())
+                });
+                crate::acp::client::MentionedTab {
+                    label: m.label,
+                    id,
+                    page,
+                }
+            })
+            .collect()
+    }
+
+    fn panel_send_message(&self, text: String, mentions: Vec<super::panel_ipc::Mention>) {
+        use crate::acp::client::{ActiveTabContext, build_prompt, with_mentions};
         let (private, hub, socket, runtime, context) = {
             let state = self.0.lock().unwrap();
             let context = match state.model.active_tab() {
@@ -3273,7 +3332,6 @@ impl Shared {
             self.emit_error("bridge_unavailable", None);
             return;
         };
-        let prompt_text = build_prompt(&text, &context);
         // Host backstop: while a D-03 question waits, sending is off
         // (panel.js mirrors this; the draft stays in the composer).
         let gate_blocked = {
@@ -3288,6 +3346,10 @@ impl Shared {
         if gate_blocked {
             return;
         }
+        let prompt_text = with_mentions(
+            build_prompt(&text, &context),
+            &self.mentioned_tabs(mentions),
+        );
         let retry_text = prompt_text.clone();
         if !self.prompt_agent(
             &hub,
@@ -5308,6 +5370,25 @@ mod tests {
             assert!(!all.contains("curl"), "{all}");
             assert!(!all.contains("| bash") && !all.contains("|bash"), "{all}");
         }
+    }
+
+    #[test]
+    fn mention_list_skips_blank_tabs_and_names_twins_apart() {
+        use super::super::tabs::{TabId, TabState};
+        let tab = |id, title: &str, url: &str| {
+            let mut t = TabState::new(TabId(id));
+            t.title = title.into();
+            t.url = url.into();
+            t
+        };
+        let list = super::super::window::mention_tabs(&[
+            tab(1, "New Tab", ""),
+            tab(2, "Inbox", "https://mail.example.com/a"),
+            tab(3, "Inbox", "https://mail.example.com/b"),
+            tab(4, "", "https://example.com/"),
+        ]);
+        let got: Vec<_> = list.iter().map(|t| (t.id, t.label.as_str())).collect();
+        assert_eq!(got, [(2, "Inbox"), (3, "Inbox (2)"), (4, "example.com")]);
     }
 
     #[test]

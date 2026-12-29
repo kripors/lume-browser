@@ -24,7 +24,11 @@ pub enum PanelCommand {
     Ready,
     SendMessage {
         text: String,
+        #[serde(default)]
+        mentions: Vec<Mention>,
     },
+    /// The user typed "@": the host answers with `MentionTabs`.
+    ListMentionTabs,
     Stop,
     NewConversation,
     /// D-03 card answer (host-issued pending id only).
@@ -60,6 +64,21 @@ pub enum PanelCommand {
 pub struct AgentOption {
     pub id: String,
     pub name: String,
+}
+
+/// An "@tab" in a message: the tab it points to and the name shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mention {
+    pub id: u64,
+    pub label: String,
+}
+
+/// One tab offered by the "@" list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MentionTab {
+    pub id: u64,
+    pub label: String,
+    pub host: String,
 }
 
 /// Host -> panel events, pushed via `evaluate_script`.
@@ -145,6 +164,10 @@ pub enum PanelEvent {
     ChipState {
         label: String,
     },
+    /// Open tabs of this window for the "@" list.
+    MentionTabs {
+        tabs: Vec<MentionTab>,
+    },
     /// A summary was requested host-side: panel appends the user-side
     /// "Summarize this page" line with this frozen chip label and
     /// moves focus to the message list.
@@ -180,7 +203,20 @@ mod tests {
         assert_eq!(
             parse_panel_command(r#"{"type":"send_message","text":"hi"}"#),
             Some(PanelCommand::SendMessage {
-                text: "hi".to_string()
+                text: "hi".to_string(),
+                mentions: vec![],
+            })
+        );
+        assert_eq!(
+            parse_panel_command(
+                r#"{"type":"send_message","text":"@A","mentions":[{"id":3,"label":"A"}]}"#
+            ),
+            Some(PanelCommand::SendMessage {
+                text: "@A".to_string(),
+                mentions: vec![Mention {
+                    id: 3,
+                    label: "A".to_string()
+                }],
             })
         );
         assert_eq!(

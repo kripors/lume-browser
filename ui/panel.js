@@ -398,7 +398,7 @@ function updateAgentChrome(name) {
   const body = $("empty-body");
   if (heading) heading.textContent = `Chat with ${name}`;
   if (body) {
-    body.textContent = `Ask ${name} to look at or change the page you're viewing. It only starts when you send your first message.`;
+    body.textContent = `Ask ${name} to look at or change the page you're viewing. Type @ to mention another open tab. It only starts when you send your first message.`;
   }
   if (!starting) restorePlaceholder();
 }
@@ -875,6 +875,122 @@ function autogrowComposer() {
   inputEl.style.height = Math.min(inputEl.scrollHeight, 120) + "px";
 }
 
+// ---- "@" tab mentions (the host lists the tabs and resolves the ids) ----
+const mentionEl = $("mention-list");
+const picked = new Map(); // label -> tab id, for the current draft
+let mentionTabs = null; // the host's list while an "@" is being typed
+let mentionStart = -1; // where that "@" is; -1 when there is none
+let mentionDismissed = -1; // an "@" the user closed with Esc
+let mentionIndex = 0;
+
+const foldText = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+
+// The "@…" being typed at the cursor, or null.
+function mentionToken() {
+  const caret = inputEl.selectionStart;
+  if (caret !== inputEl.selectionEnd) return null;
+  const m = /(?:^|\s)@([^@\n]{0,40})$/.exec(inputEl.value.slice(0, caret));
+  if (!m) return null;
+  for (const label of picked.keys()) if (m[1].startsWith(label)) return null;
+  return { start: caret - m[1].length - 1, end: caret, query: foldText(m[1].trim()) };
+}
+
+function hideMentions() {
+  mentionEl.hidden = true;
+  mentionEl.textContent = "";
+  inputEl.removeAttribute("aria-activedescendant");
+}
+
+function updateMentions() {
+  const token = composing ? null : mentionToken();
+  if (!token) {
+    mentionStart = mentionDismissed = -1;
+    mentionTabs = null;
+    hideMentions();
+    return;
+  }
+  if (token.start === mentionDismissed) return;
+  if (token.start !== mentionStart) {
+    mentionStart = token.start;
+    mentionTabs = null;
+    send({ type: "list_mention_tabs" });
+  }
+  mentionIndex = 0;
+  renderMentions(token);
+}
+
+function renderMentions(token) {
+  hideMentions();
+  const found = (mentionTabs || []).filter((t) => foldText(`${t.label} ${t.host}`).includes(token.query));
+  for (const tab of found) {
+    const option = document.createElement("div");
+    option.className = "mention-option";
+    option.id = `mention-${tab.id}`;
+    option.setAttribute("role", "option");
+    for (const [cls, text] of [["mention-title", tab.label], ["mention-host", tab.host]]) {
+      const line = document.createElement("div");
+      line.className = cls;
+      line.textContent = text;
+      option.appendChild(line);
+    }
+    // Keep the cursor in the composer while clicking.
+    option.addEventListener("mousedown", (e) => e.preventDefault());
+    option.addEventListener("click", () => pickMention(tab));
+    option.mentionTab = tab;
+    mentionEl.appendChild(option);
+  }
+  mentionEl.hidden = !found.length;
+  if (found.length) selectMention(0);
+}
+
+function selectMention(step) {
+  const options = [...mentionEl.children];
+  mentionIndex = (mentionIndex + step + options.length) % options.length;
+  options.forEach((o, i) => o.setAttribute("aria-selected", String(i === mentionIndex)));
+  options[mentionIndex].scrollIntoView({ block: "nearest" });
+  inputEl.setAttribute("aria-activedescendant", options[mentionIndex].id);
+}
+
+function pickMention(tab) {
+  const token = mentionToken();
+  if (!token) return;
+  picked.set(tab.label, tab.id);
+  inputEl.focus();
+  inputEl.setRangeText(`@${tab.label} `, token.start, token.end, "end");
+  autogrowComposer();
+  applyGateWaiting();
+  updateMentions();
+}
+
+// Keys the open list takes; true when it used the key.
+function mentionKey(e) {
+  if (mentionEl.hidden) return false;
+  if (e.key === "ArrowDown") selectMention(1);
+  else if (e.key === "ArrowUp") selectMention(-1);
+  else if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+    pickMention(mentionEl.children[mentionIndex].mentionTab);
+  } else if (e.key === "Escape") {
+    mentionDismissed = mentionStart;
+    hideMentions();
+  } else return false;
+  e.preventDefault();
+  e.stopPropagation(); // Esc closes the list, not the panel
+  return true;
+}
+
+// Picked tabs still named in the text. Longest first: "@Inbox (2)"
+// must not count as "@Inbox" too.
+function takeMentions(text) {
+  const out = [];
+  for (const [label, id] of [...picked].sort((a, b) => b[0].length - a[0].length)) {
+    if (!text.includes(`@${label}`)) continue;
+    text = text.replaceAll(`@${label}`, " ");
+    out.push({ id, label });
+  }
+  picked.clear();
+  return out;
+}
+
 function sendMessage() {
   const text = inputEl.value;
   if (!text.trim()) return;
@@ -882,11 +998,13 @@ function sendMessage() {
   removeErrorCard();
   appendUserBubble(text, chipLabel);
   inputEl.value = "";
+  const mentions = takeMentions(text);
+  updateMentions();
   autogrowComposer();
   setStuck(true);
   setRunning(true);
   showThinking();
-  send({ type: "send_message", text });
+  send({ type: "send_message", text, mentions });
 }
 
 function stopReply() {
@@ -957,6 +1075,12 @@ window.__lume_receive = (event) => {
       chipLabel = event.label || "No page attached";
       if (chipEl) chipEl.textContent = chipLabel;
       break;
+    case "mention_tabs": {
+      mentionTabs = event.tabs || [];
+      const token = mentionToken();
+      if (token && token.start === mentionStart && token.start !== mentionDismissed) renderMentions(token);
+      break;
+    }
     case "allow_tab_confirmed": {
       for (const btn of messagesEl.querySelectorAll("[data-allow-line]")) {
         if (btn.dataset.allowLine !== String(event.line_id)) continue;
@@ -1062,6 +1186,7 @@ inputEl.addEventListener("compositionstart", () => { composing = true; });
 inputEl.addEventListener("compositionend", () => { composing = false; });
 inputEl.addEventListener("keydown", (e) => {
   const imeActive = composing || e.isComposing || e.keyCode === 229;
+  if (!imeActive && mentionKey(e)) return;
   if (e.key === "Enter" && !e.shiftKey) {
     // IME confirmation Enter must never send.
     if (imeActive) return;
@@ -1074,7 +1199,9 @@ inputEl.addEventListener("keydown", (e) => {
 inputEl.addEventListener("input", () => {
   autogrowComposer();
   applyGateWaiting();
+  updateMentions();
 });
+inputEl.addEventListener("blur", hideMentions);
 
 // ---- drag-resize (host owns stored width + clamp; panel only reports) ----
 // Pointer capture keeps move/up coming to the handle; blur/pointercancel
