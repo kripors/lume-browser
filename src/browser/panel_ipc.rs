@@ -41,10 +41,18 @@ pub enum PanelCommand {
     ListMentionTabs,
     Stop,
     NewConversation,
-    /// D-03 card answer (host-issued pending id only).
+    /// Gate card answer (host-issued pending id only).
+    /// `remember` defaults to false for backwards compatibility and is
+    /// ignored for kinds `tab` and `wake` (and `pay`).
     AnswerPermission {
         pending_id: u64,
         allow: bool,
+        #[serde(default)]
+        remember: bool,
+    },
+    /// Per-conversation read-only switch (S-06).
+    SetReadOnly {
+        on: bool,
     },
     /// "Allow this tab" by host-issued line id (never a tab id).
     AllowTabByLine {
@@ -164,13 +172,20 @@ pub enum PanelEvent {
     PanelOpened,
     /// Transcript cleared host-side (new conversation): panel resets.
     ConversationReset,
-    /// D-03 question became visible (host-snapshotted, sanitized text).
+    /// Gate question became visible (host-snapshotted, sanitized text).
     PermissionAsked {
         pending_id: u64,
         agent: String,
         verb: String,
         tab_title: String,
         host: String,
+        kind: String,
+        target: String,
+        can_remember: bool,
+    },
+    /// Per-conversation read-only state (S-06): emitted on Ready and change.
+    ReadOnlyState {
+        on: bool,
     },
     /// The visible question resolved (answered, expired, cancelled).
     PermissionResolved {
@@ -304,6 +319,48 @@ mod tests {
         assert_eq!(
             wire,
             r#"{"type":"assistant_markdown","seq":7,"message_id":"msg-1","complete":true,"nodes":{"t":"root","c":[]}}"#
+        );
+        // Phase 5 wire contract: answer_permission (with and without remember),
+        // set_read_only, read_only_state, and extended permission_asked.
+        assert_eq!(
+            parse_panel_command(r#"{"type":"answer_permission","pending_id":9,"allow":true}"#),
+            Some(PanelCommand::AnswerPermission {
+                pending_id: 9,
+                allow: true,
+                remember: false,
+            })
+        );
+        assert_eq!(
+            parse_panel_command(
+                r#"{"type":"answer_permission","pending_id":9,"allow":true,"remember":true}"#
+            ),
+            Some(PanelCommand::AnswerPermission {
+                pending_id: 9,
+                allow: true,
+                remember: true,
+            })
+        );
+        assert_eq!(
+            parse_panel_command(r#"{"type":"set_read_only","on":true}"#),
+            Some(PanelCommand::SetReadOnly { on: true })
+        );
+        assert_eq!(
+            serde_json::to_string(&PanelEvent::ReadOnlyState { on: true }).unwrap(),
+            r#"{"type":"read_only_state","on":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&PanelEvent::PermissionAsked {
+                pending_id: 4,
+                agent: "Claude".into(),
+                verb: "click".into(),
+                tab_title: "Shop".into(),
+                host: "shop.example".into(),
+                kind: "pay".into(),
+                target: "Pay now".into(),
+                can_remember: false,
+            })
+            .unwrap(),
+            r#"{"type":"permission_asked","pending_id":4,"agent":"Claude","verb":"click","tab_title":"Shop","host":"shop.example","kind":"pay","target":"Pay now","can_remember":false}"#
         );
     }
 }

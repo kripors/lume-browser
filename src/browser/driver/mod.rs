@@ -5,6 +5,7 @@
 #[cfg(debug_assertions)]
 pub mod harness;
 pub mod js;
+pub mod safety;
 pub mod trusted;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::tabs::TabId;
 
 pub use js::JsPageDriver;
+pub use safety::{ActionClass, ActionFacts, classify_click, classify_fill};
 
 /// D-03: hard snapshot budget. The Rust decoder re-enforces it because
 /// page JS output is untrusted input.
@@ -310,6 +312,10 @@ pub enum DriverError {
     TabAsleep,
     #[error("the tab changed while waiting for permission")]
     GateInvalidated,
+    #[error("the target element changed before the action ran")]
+    ActionChanged,
+    #[error("read-only mode is on")]
+    ReadOnly,
 }
 
 impl DriverError {
@@ -332,6 +338,8 @@ impl DriverError {
             Self::NoActiveTurn => "no_active_turn",
             Self::TabAsleep => "tab_asleep",
             Self::GateInvalidated => "gate_invalidated",
+            Self::ActionChanged => "action_changed",
+            Self::ReadOnly => "read_only",
         }
     }
 }
@@ -568,6 +576,9 @@ fn map_js_error(msg: &str) -> DriverError {
     if msg.starts_with("stale_ref") {
         return DriverError::StaleRef;
     }
+    if msg.starts_with("action_changed") {
+        return DriverError::ActionChanged;
+    }
     if msg.starts_with("fill_not_accepted") {
         return DriverError::FillNotAccepted;
     }
@@ -684,6 +695,17 @@ fn clean_snapshot_value(value: &mut serde_json::Value) {
 pub fn decode_snapshot(body: &str) -> Result<Snapshot, DriverError> {
     let value = decode_envelope(body)?;
     serde_json::from_value(value).map_err(|e| DriverError::Js(e.to_string()))
+}
+
+/// Decode `actionFacts(ref)` from the prelude, defensively capping string fields.
+pub fn decode_action_facts(body: &str) -> Result<ActionFacts, DriverError> {
+    let value = decode_envelope(body)?;
+    let mut facts: ActionFacts =
+        serde_json::from_value(value).map_err(|e| DriverError::Js(e.to_string()))?;
+    cap_name(&mut facts.name);
+    let (host, _) = cap_chars(&facts.form_action_host, STRING_CAP_CHARS);
+    facts.form_action_host = host;
+    Ok(facts)
 }
 
 #[cfg(test)]

@@ -378,6 +378,7 @@ const PT: &[(&str, &str)] = &[
     ("go back", "voltar"),
     ("go forward", "avançar"),
     ("Allow in this conversation", "Permitir nesta conversa"),
+    ("wake", "acordar"),
     ("Don't allow", "Não permitir"),
     (
         "Answer the question above first",

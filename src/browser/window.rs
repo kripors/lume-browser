@@ -1016,6 +1016,9 @@ struct State {
     panel_ready: bool,
     panel_early: Vec<String>,
     panel_width: f64,
+    /// Per-conversation read-only switch held before the first AcpClient
+    /// is spawned, and synced into the new conversation on spawn (S-06).
+    pending_read_only: bool,
     acp_client: Option<crate::acp::client::AcpClient>,
     /// (id, display name) of the agent the live `acp_client` was
     /// spawned with: text emitted for that client's in-flight events
@@ -1306,8 +1309,11 @@ fn chip_label_for(private: bool, tab: Option<(&str, &str, Option<&str>)>) -> Opt
     Some(format!("{}{page}", tr("For: ")))
 }
 
-/// Plain verb for the D-03 card body (UI-SPEC template).
-fn gate_verb(tool: &str) -> String {
+/// Plain verb for the permission card body (UI-SPEC template).
+fn gate_verb(tool: &str, kind: &str) -> String {
+    if kind == "wake" {
+        return tr("wake").to_string();
+    }
     tr(match tool {
         "navigate" => "open a page",
         "back" => "go back",
@@ -1514,6 +1520,7 @@ impl Shared {
             panel_ready: false,
             panel_early: Vec::new(),
             panel_width: PANEL_DEFAULT_WIDTH,
+            pending_read_only: false,
             acp_client: None,
             acp_client_agent: None,
             agent_picker: AgentPickerState::new(),
@@ -1849,6 +1856,7 @@ impl Shared {
             state.acp_client_agent = None;
             state.chat = None;
             state.resume_chat = false;
+            state.pending_read_only = false;
             state.acp_client.take()
         };
         // Graceful group shutdown on the client task (stdin
@@ -1863,6 +1871,7 @@ impl Shared {
         self.end_conversation();
         self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
         self.emit_gate_waiting(false);
+        self.emit_read_only_state(false);
         self.emit_summarize_state();
         self.emit_chats();
     }
@@ -1898,6 +1907,7 @@ impl Shared {
         self.emit_agent_list();
         self.emit_panel(&super::panel_ipc::PanelEvent::ChatOpened { events });
         self.emit_gate_waiting(false);
+        self.emit_read_only_state(false);
         self.emit_summarize_state();
         self.emit_chats();
     }
@@ -4289,7 +4299,11 @@ impl Shared {
             PanelCommand::CancelSwitch => self.cancel_agent_switch(),
             PanelCommand::ListModels => self.load_models(),
             PanelCommand::PickModel { value } => self.pick_model(value),
-            PanelCommand::AnswerPermission { pending_id, allow } => {
+            PanelCommand::AnswerPermission {
+                pending_id,
+                allow,
+                remember,
+            } => {
                 let (hub, conversation) = {
                     let state = self.0.lock().unwrap();
                     (
@@ -4298,8 +4312,22 @@ impl Shared {
                     )
                 };
                 if let (Some(hub), Some(conversation)) = (hub, conversation) {
-                    hub.answer_permission(conversation, pending_id, allow);
+                    hub.answer_permission(conversation, pending_id, allow, remember);
                 }
+            }
+            PanelCommand::SetReadOnly { on } => {
+                let (hub, conversation) = {
+                    let mut state = self.0.lock().unwrap();
+                    state.pending_read_only = on;
+                    (
+                        state.bridge_hub.clone(),
+                        state.acp_client.as_ref().and_then(|c| c.conversation()),
+                    )
+                };
+                if let (Some(hub), Some(conversation)) = (hub, conversation) {
+                    hub.set_read_only(conversation, on);
+                }
+                self.emit_read_only_state(on);
             }
             PanelCommand::AllowTabByLine { line_id } => {
                 let (hub, conversation) = {
@@ -4410,6 +4438,7 @@ impl Shared {
             // Transcript stays visible on restart: messages remain.
             state.agent_picker.pending_id = None;
             state.acp_client_agent = None;
+            state.pending_read_only = false;
             state.acp_client.take()
         };
         if let Some(client) = client {
@@ -4418,6 +4447,7 @@ impl Shared {
         }
         self.emit_panel(&super::panel_ipc::PanelEvent::NewConversationStarted);
         self.emit_gate_waiting(false);
+        self.emit_read_only_state(false);
         self.emit_summarize_state();
     }
 
@@ -4858,7 +4888,7 @@ impl Shared {
         let workdir = crate::acp::agent::lume_workdir().ok()?;
         let wake: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(wake_loop));
         let def = self.active_agent_def();
-        let (resume, model) = {
+        let (resume, model, read_only) = {
             let mut state = self.0.lock().unwrap();
             state.acp_client_agent = Some((def.id, def.display_name));
             let resume = state
@@ -4867,9 +4897,9 @@ impl Shared {
                 .filter(|_| state.resume_chat)
                 .and_then(|c| c.session_id.clone());
             let model = state.picked_models.get(def.id).map(|m| m.value.clone());
-            (resume, model)
+            (resume, model, state.pending_read_only)
         };
-        Some(crate::acp::client::AcpClient::new(
+        let client = crate::acp::client::AcpClient::new(
             runtime,
             def,
             AcpConfig {
@@ -4884,7 +4914,11 @@ impl Shared {
                 model,
                 app_data_dir: None,
             },
-        ))
+        );
+        if read_only && let Some(conv) = client.conversation() {
+            hub.set_read_only(conv, true);
+        }
+        Some(client)
     }
 
     /// Drain ACP events and bridge tool lines into the panel (main
@@ -5112,8 +5146,10 @@ impl Shared {
             if let Some(client) = client {
                 client.shutdown();
                 drop(client);
-                // Its open question died with it.
+                // Its open question and conversation read-only state died with it.
+                self.0.lock().unwrap().pending_read_only = false;
                 self.emit_gate_waiting(false);
+                self.emit_read_only_state(false);
             }
             // Prompts still outstanding when the process died (sent
             // during Stopping, then escalation kill/crash) are not
@@ -5147,34 +5183,43 @@ impl Shared {
         }
     }
 
+    fn emit_read_only_state(&self, on: bool) {
+        self.emit_panel(&super::panel_ipc::PanelEvent::ReadOnlyState { on });
+    }
+
     /// Drain finished; summarize availability follows the turn state.
     fn emit_gate_state(&self) {
-        let (hub, conversation) = {
+        let (hub, conversation, pending_ro) = {
             let state = self.0.lock().unwrap();
             (
                 state.bridge_hub.clone(),
                 state.acp_client.as_ref().and_then(|c| c.conversation()),
+                state.pending_read_only,
             )
         };
-        let waiting = match (&hub, conversation) {
-            (Some(hub), Some(c)) => hub.gate_waiting(c),
-            _ => false,
+        let (waiting, read_only) = match (&hub, conversation) {
+            (Some(hub), Some(c)) => (hub.gate_waiting(c), hub.is_read_only(c)),
+            _ => (false, pending_ro),
         };
         self.emit_gate_waiting(waiting);
+        self.emit_read_only_state(read_only);
         if let (Some(hub), Some(c)) = (hub, conversation)
-            && let Some((pending_id, _, tool, title, host)) = hub.gate_visible(c)
+            && let Some(vis) = hub.gate_visible(c)
         {
             self.emit_panel(&super::panel_ipc::PanelEvent::PermissionAsked {
-                pending_id,
+                pending_id: vis.pending_id,
                 agent: self.current_agent().1.to_string(),
-                verb: gate_verb(&tool),
-                tab_title: title,
-                host,
+                verb: gate_verb(&vis.tool, &vis.kind),
+                tab_title: vis.title,
+                host: vis.host,
+                kind: vis.kind,
+                target: vis.target,
+                can_remember: vis.can_remember,
             });
         }
     }
 
-    /// Drain D-03 gate notifications for this window's conversation
+    /// Drain D-03 / Phase 5 gate notifications for this window's conversation
     /// (the conversation's own window owns its questions).
     fn drain_gate_events(&self) {
         let (hub, conversation) = {
@@ -5199,14 +5244,19 @@ impl Shared {
                     tool,
                     title,
                     host,
-                    ..
+                    kind,
+                    target,
+                    can_remember,
                 } => {
                     self.emit_panel(&super::panel_ipc::PanelEvent::PermissionAsked {
                         pending_id,
                         agent: agent.clone(),
-                        verb: gate_verb(&tool),
+                        verb: gate_verb(&tool, &kind),
                         tab_title: title,
                         host,
+                        kind,
+                        target,
+                        can_remember,
                     });
                 }
                 super::bridge::GateNotification::Resolved { pending_id } => {

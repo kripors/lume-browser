@@ -14,11 +14,11 @@ use tao::window::Window;
 
 use super::super::tabs::TabId;
 use super::{
-    ClickOutcome, DriverError, ExtractLimits, Extracted, FillOutcome, NAV_TIMEOUT_DEFAULT,
-    NavOutcome, OPENED_TAB_HINT, PageDriver, RETRY_HINT_WINDOW, RETRY_TRUSTED_HINT, RefId,
-    ScrollOutcome, ScrollTarget, Snapshot, WAIT_POLL_INTERVAL, WaitCondition, clamp_extract_limit,
-    clamp_wait_timeout, decode_envelope, decode_extract, decode_snapshot, navigation_url_allowed,
-    strip_fragment,
+    ActionFacts, ClickOutcome, DriverError, ExtractLimits, Extracted, FillOutcome,
+    NAV_TIMEOUT_DEFAULT, NavOutcome, OPENED_TAB_HINT, PageDriver, RETRY_HINT_WINDOW,
+    RETRY_TRUSTED_HINT, RefId, ScrollOutcome, ScrollTarget, Snapshot, WAIT_POLL_INTERVAL,
+    WaitCondition, clamp_extract_limit, clamp_wait_timeout, decode_action_facts, decode_envelope,
+    decode_extract, decode_snapshot, navigation_url_allowed, strip_fragment,
 };
 
 /// Document-start prelude. On macOS this runs ONLY in the dedicated
@@ -112,6 +112,8 @@ pub struct BridgeCtx {
     /// D-03 answer epoch for (conversation, tab) at gate release;
     /// 0 = ungated. Re-checked at drain time in window.rs.
     pub gate_epoch: u64,
+    /// True for changing/create/close commands that read-only mode refuses.
+    pub mutating: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +242,9 @@ pub struct DriverShared {
     /// Active turn per launched bridge session (0 = no active turn);
     /// queued commands stamped with another turn are refused at drain.
     bridge_turns: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>,
+    /// Read-only flag per launched bridge session (S-06); queued mutating
+    /// commands are refused at drain time with `ReadOnly`.
+    bridge_read_only: Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl DriverShared {
@@ -306,12 +311,37 @@ impl DriverShared {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn bridge_read_only_cell(&self, session: u64) -> Arc<std::sync::atomic::AtomicBool> {
+        self.bridge_read_only
+            .lock()
+            .unwrap()
+            .entry(session)
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .clone()
+    }
+
+    pub fn set_bridge_read_only(&self, session: u64, on: bool) {
+        self.bridge_read_only_cell(session)
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn clear_bridge_read_only(&self, session: u64) {
+        self.bridge_read_only.lock().unwrap().remove(&session);
+    }
+
+    pub fn bridge_read_only(&self, session: u64) -> bool {
+        self.bridge_read_only_cell(session)
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Drain-time refusal for a stamped bridge command, if any.
     pub fn bridge_refusal(&self, ctx: &BridgeCtx) -> Option<DriverError> {
         if self.bridge_revoked(ctx.session, ctx.generation) {
             Some(DriverError::Revoked)
         } else if !ctx.external && self.bridge_turn(ctx.session) != ctx.turn {
             Some(DriverError::NoActiveTurn)
+        } else if !ctx.external && ctx.mutating && self.bridge_read_only(ctx.session) {
+            Some(DriverError::ReadOnly)
         } else {
             None
         }
@@ -600,6 +630,229 @@ impl JsPageDriver {
 
     pub fn clear_bridge_turn(&self, session: u64) {
         self.shared.clear_bridge_turn(session);
+    }
+
+    pub fn set_bridge_read_only(&self, session: u64, on: bool) {
+        self.shared.set_bridge_read_only(session, on);
+    }
+
+    pub fn clear_bridge_read_only(&self, session: u64) {
+        self.shared.clear_bridge_read_only(session);
+    }
+
+    /// Read-only element and form facts for S-05 classification.
+    pub fn action_facts(&self, tab: TabId, r: &RefId) -> Result<ActionFacts, DriverError> {
+        self.check_ref(tab, r)?;
+        let call = format!("actionFacts({})", serde_json::to_string(&r.0).unwrap());
+        let body = self.dispatch(tab, self.verb_script(call))?;
+        decode_action_facts(&body)
+    }
+
+    /// Wake a sleeping tab through the existing driver path (`no_wake: false`)
+    /// without mutating page state.
+    pub fn wake(&self, tab: TabId) -> Result<(), DriverError> {
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
+        let _ = self.dispatch(tab, "true".into())?;
+        Ok(())
+    }
+
+    /// Click with optional bound `ActionFacts` verification inside the same
+    /// page call (S-05).
+    pub fn click_checked(
+        &self,
+        tab: TabId,
+        r: &RefId,
+        trusted: bool,
+        expected: Option<&ActionFacts>,
+    ) -> Result<ClickOutcome, DriverError> {
+        self.check_ref(tab, r)?;
+        let ref_arg = serde_json::to_string(&r.0).unwrap();
+        let exp_arg = expected.map(|f| serde_json::to_string(f).unwrap());
+        if trusted {
+            let _guard = InFlightGuard::new(self.shared.clone(), tab);
+            // Gates in plan order; nothing is delivered on any failure.
+            self.trusted_pre_gates(tab)?;
+            let call = match &exp_arg {
+                Some(exp) => format!("prepareTrusted({ref_arg}, {exp})"),
+                None => format!("prepareTrusted({ref_arg})"),
+            };
+            let body = self.dispatch(tab, self.verb_script(call))?;
+            let v = decode_envelope(&body)?;
+            let cx = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let cy = v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            // A native <select> popup can enter a blocking tracking
+            // loop inside mouseDown: refuse trusted clicks on it (or
+            // inside it) and point the caller at fill instead.
+            let in_select = v
+                .get("in_select")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if trusted_click_select_refused(
+                v.get("tag").and_then(|x| x.as_str()).unwrap_or(""),
+                in_select,
+            ) {
+                return Err(DriverError::NotActionable {
+                    reason: "trusted_click_select_use_fill",
+                });
+            }
+            // Same evidence discipline as synthetic: arm a page-side
+            // observer, deliver, then require an observed mousedown/
+            // click at the target (or a navigation) before claiming
+            // success. No delivery evidence -> trusted_input_unavailable.
+            let href_before = self.top_href(tab, Duration::from_secs(3));
+            let arm = format!("armTrusted({ref_arg})");
+            let _ = self.dispatch(tab, self.verb_script(arm));
+            self.dispatch_trusted_post(
+                tab,
+                TrustedPost::Click {
+                    client_x: cx,
+                    client_y: cy,
+                },
+            )?;
+            let deadline = Instant::now() + Duration::from_millis(600);
+            loop {
+                if self.trusted_hit(tab) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    if self.href_moved(tab, href_before) {
+                        return Ok(ClickOutcome {
+                            clicked: true,
+                            hint: None,
+                        });
+                    }
+                    return Err(DriverError::TrustedInputUnavailable);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return Ok(ClickOutcome {
+                clicked: true,
+                hint: None,
+            });
+        }
+        // Hold the D-14 sleep exemption across the evidence window too.
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
+        let href_before = self.top_href(tab, Duration::from_secs(3));
+        let call = match &exp_arg {
+            Some(exp) => format!("click({ref_arg}, {exp})"),
+            None => format!("click({ref_arg})"),
+        };
+        let started = Instant::now();
+        let body = self.dispatch(tab, self.verb_script(call))?;
+        let mut outcome: ClickOutcome = self.decode_verb(&body)?;
+        let evidence = self.wait_for_evidence(tab, href_before);
+        if self.shared.opened_tab_since(tab, started) {
+            outcome.hint = Some(OPENED_TAB_HINT.into());
+        } else if !evidence && outcome.hint.is_none() {
+            outcome.hint = Some(RETRY_TRUSTED_HINT.into());
+        }
+        Ok(outcome)
+    }
+
+    /// Fill with optional bound `ActionFacts` verification inside the same
+    /// page call (S-05).
+    pub fn fill_checked(
+        &self,
+        tab: TabId,
+        r: &RefId,
+        value: &str,
+        trusted: bool,
+        expected: Option<&ActionFacts>,
+    ) -> Result<FillOutcome, DriverError> {
+        self.check_ref(tab, r)?;
+        let ref_arg = serde_json::to_string(&r.0).unwrap();
+        let exp_arg = expected.map(|f| serde_json::to_string(f).unwrap());
+        if trusted {
+            let _guard = InFlightGuard::new(self.shared.clone(), tab);
+            self.trusted_pre_gates(tab)?;
+            let href_before = self.top_href(tab, Duration::from_secs(3));
+            let call = match &exp_arg {
+                Some(exp) => format!("focusTrusted({ref_arg}, {exp})"),
+                None => format!("focusTrusted({ref_arg})"),
+            };
+            let body = self.dispatch(tab, self.verb_script(call))?;
+            let v = decode_envelope(&body)?;
+            let multiline = v
+                .get("multiline")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let pre_fill = v
+                .get("preValue")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            // Single-line fields never see a newline from trusted
+            // typing (no accidental Return/submit); existing content
+            // was selected page-side so typing replaces it.
+            let effective: String = if multiline {
+                value.to_string()
+            } else {
+                value.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+            };
+            // Empty request: typing "" is a no-op that would leave the
+            // selected text in place; Backspace clears it instead.
+            self.dispatch_trusted_post(tab, trusted_fill_post(&effective, multiline))?;
+            // NSEvent delivery may be asynchronous: poll the read-back on
+            // the caller thread (never the main thread) until the
+            // typed text lands or the bound elapses.
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut readback = self
+                .read_value(tab, r)
+                .ok_or_else(|| DriverError::Js("trusted fill: missing readback".into()))?;
+            while readback.trim() != effective.trim() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                match self.read_value(tab, r) {
+                    Some(v) => readback = v,
+                    None => break,
+                }
+            }
+            check_fill_readback(&effective, &readback, true)?;
+            let evidence = self.wait_for_evidence(tab, href_before);
+            if let (Some(pre), Some(late)) = (pre_fill, self.read_value(tab, r)) {
+                check_late_revert(&effective, &pre, &late)?;
+            }
+            return Ok(FillOutcome {
+                accepted: true,
+                hint: if evidence {
+                    None
+                } else {
+                    Some(RETRY_TRUSTED_HINT.into())
+                },
+            });
+        }
+        let _guard = InFlightGuard::new(self.shared.clone(), tab);
+        let href_before = self.top_href(tab, Duration::from_secs(3));
+        // Pre-fill value for the late-revert check after the evidence
+        // window; unreadable pre-value skips that check, never the fill.
+        let pre_fill = self.read_value(tab, r);
+        let val_arg = serde_json::to_string(value).unwrap();
+        let call = match &exp_arg {
+            Some(exp) => format!("fill({ref_arg}, {val_arg}, {exp})"),
+            None => format!("fill({ref_arg}, {val_arg})"),
+        };
+        let body = self.dispatch(tab, self.verb_script(call))?;
+        let v = decode_envelope(&body)?;
+        let readback = v
+            .get("readback")
+            .and_then(|x| x.as_str())
+            .ok_or(DriverError::Js("fill: missing readback".into()))?;
+        // Synchronous read-back decides acceptance; the D-06 hint is
+        // decided by the post-dispatch evidence window, not by our own
+        // focus()/value-set.
+        check_fill_readback(value, readback, true)?;
+        let evidence = self.wait_for_evidence(tab, href_before);
+        // A page that reverted the value inside the evidence window
+        // (back to the pre-fill value) did not accept the fill.
+        if let (Some(pre), Some(late)) = (&pre_fill, self.read_value(tab, r)) {
+            check_late_revert(value, pre, &late)?;
+        }
+        Ok(FillOutcome {
+            accepted: true,
+            hint: if evidence {
+                None
+            } else {
+                Some(RETRY_TRUSTED_HINT.into())
+            },
+        })
     }
 
     /// Current snapshot generation for a tab (0 before any snapshot).
@@ -1297,6 +1550,7 @@ mod tests {
             access: BridgeAccess::PageOps,
             external: false,
             gate_epoch: 0,
+            mutating: false,
         };
         assert!(shared.bridge_refusal(&ctx).is_none());
         shared.revoke_bridge_session(7);
@@ -1326,6 +1580,7 @@ mod tests {
             access: BridgeAccess::PageOps,
             external: false,
             gate_epoch: 0,
+            mutating: false,
         };
         shared.set_bridge_turn(9, 1);
         assert!(shared.bridge_refusal(&ctx).is_none(), "current turn runs");
@@ -1341,6 +1596,19 @@ mod tests {
         ));
         let fresh = BridgeCtx { turn: 2, ..ctx };
         assert!(shared.bridge_refusal(&fresh).is_none());
+        // Read-only refuses mutating commands at drain, never reads.
+        shared.set_bridge_read_only(9, true);
+        assert!(shared.bridge_refusal(&fresh).is_none());
+        let mutating = BridgeCtx {
+            mutating: true,
+            ..fresh
+        };
+        assert!(matches!(
+            shared.bridge_refusal(&mutating),
+            Some(DriverError::ReadOnly)
+        ));
+        shared.set_bridge_read_only(9, false);
+        assert!(shared.bridge_refusal(&mutating).is_none());
     }
 
     #[test]
@@ -1436,80 +1704,7 @@ impl PageDriver for JsPageDriver {
     }
 
     fn click(&self, tab: TabId, r: &RefId, trusted: bool) -> Result<ClickOutcome, DriverError> {
-        self.check_ref(tab, r)?;
-        if trusted {
-            let _guard = InFlightGuard::new(self.shared.clone(), tab);
-            // Gates in plan order; nothing is delivered on any failure.
-            self.trusted_pre_gates(tab)?;
-            let call = format!("prepareTrusted({})", serde_json::to_string(&r.0).unwrap());
-            let body = self.dispatch(tab, self.verb_script(call))?;
-            let v = decode_envelope(&body)?;
-            let cx = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let cy = v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            // A native <select> popup can enter a blocking tracking
-            // loop inside mouseDown: refuse trusted clicks on it (or
-            // inside it) and point the caller at fill instead.
-            let in_select = v
-                .get("in_select")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-            if trusted_click_select_refused(
-                v.get("tag").and_then(|x| x.as_str()).unwrap_or(""),
-                in_select,
-            ) {
-                return Err(DriverError::NotActionable {
-                    reason: "trusted_click_select_use_fill",
-                });
-            }
-            // Same evidence discipline as synthetic: arm a page-side
-            // observer, deliver, then require an observed mousedown/
-            // click at the target (or a navigation) before claiming
-            // success. No delivery evidence -> trusted_input_unavailable.
-            let href_before = self.top_href(tab, Duration::from_secs(3));
-            let arm = format!("armTrusted({})", serde_json::to_string(&r.0).unwrap());
-            let _ = self.dispatch(tab, self.verb_script(arm));
-            self.dispatch_trusted_post(
-                tab,
-                TrustedPost::Click {
-                    client_x: cx,
-                    client_y: cy,
-                },
-            )?;
-            let deadline = Instant::now() + Duration::from_millis(600);
-            loop {
-                if self.trusted_hit(tab) {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    if self.href_moved(tab, href_before) {
-                        return Ok(ClickOutcome {
-                            clicked: true,
-                            hint: None,
-                        });
-                    }
-                    return Err(DriverError::TrustedInputUnavailable);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            return Ok(ClickOutcome {
-                clicked: true,
-                hint: None,
-            });
-        }
-        // Hold the D-14 sleep exemption across the evidence window too.
-        let _guard = InFlightGuard::new(self.shared.clone(), tab);
-        let href_before = self.top_href(tab, Duration::from_secs(3));
-        let call = format!("click({})", serde_json::to_string(&r.0).unwrap());
-        let started = Instant::now();
-        let body = self.dispatch(tab, self.verb_script(call))?;
-        let mut outcome: ClickOutcome = self.decode_verb(&body)?;
-        let evidence = self.wait_for_evidence(tab, href_before);
-        if self.shared.opened_tab_since(tab, started) {
-            outcome.hint = Some(OPENED_TAB_HINT.into());
-        } else if !evidence && outcome.hint.is_none() {
-            outcome.hint = Some(RETRY_TRUSTED_HINT.into());
-        }
-        Ok(outcome)
+        self.click_checked(tab, r, trusted, None)
     }
 
     fn fill(
@@ -1519,95 +1714,7 @@ impl PageDriver for JsPageDriver {
         value: &str,
         trusted: bool,
     ) -> Result<FillOutcome, DriverError> {
-        self.check_ref(tab, r)?;
-        if trusted {
-            let _guard = InFlightGuard::new(self.shared.clone(), tab);
-            self.trusted_pre_gates(tab)?;
-            let href_before = self.top_href(tab, Duration::from_secs(3));
-            let call = format!("focusTrusted({})", serde_json::to_string(&r.0).unwrap());
-            let body = self.dispatch(tab, self.verb_script(call))?;
-            let v = decode_envelope(&body)?;
-            let multiline = v
-                .get("multiline")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-            let pre_fill = v
-                .get("preValue")
-                .and_then(|x| x.as_str())
-                .map(str::to_string);
-            // Single-line fields never see a newline from trusted
-            // typing (no accidental Return/submit); existing content
-            // was selected page-side so typing replaces it.
-            let effective: String = if multiline {
-                value.to_string()
-            } else {
-                value.chars().filter(|c| *c != '\n' && *c != '\r').collect()
-            };
-            // Empty request: typing "" is a no-op that would leave the
-            // selected text in place; Backspace clears it instead.
-            self.dispatch_trusted_post(tab, trusted_fill_post(&effective, multiline))?;
-            // NSEvent delivery may be asynchronous: poll the read-back on
-            // the caller thread (never the main thread) until the
-            // typed text lands or the bound elapses.
-            let deadline = Instant::now() + Duration::from_millis(1500);
-            let mut readback = self
-                .read_value(tab, r)
-                .ok_or_else(|| DriverError::Js("trusted fill: missing readback".into()))?;
-            while readback.trim() != effective.trim() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-                match self.read_value(tab, r) {
-                    Some(v) => readback = v,
-                    None => break,
-                }
-            }
-            check_fill_readback(&effective, &readback, true)?;
-            let evidence = self.wait_for_evidence(tab, href_before);
-            if let (Some(pre), Some(late)) = (pre_fill, self.read_value(tab, r)) {
-                check_late_revert(&effective, &pre, &late)?;
-            }
-            return Ok(FillOutcome {
-                accepted: true,
-                hint: if evidence {
-                    None
-                } else {
-                    Some(RETRY_TRUSTED_HINT.into())
-                },
-            });
-        }
-        let _guard = InFlightGuard::new(self.shared.clone(), tab);
-        let href_before = self.top_href(tab, Duration::from_secs(3));
-        // Pre-fill value for the late-revert check after the evidence
-        // window; unreadable pre-value skips that check, never the fill.
-        let pre_fill = self.read_value(tab, r);
-        let call = format!(
-            "fill({}, {})",
-            serde_json::to_string(&r.0).unwrap(),
-            serde_json::to_string(value).unwrap()
-        );
-        let body = self.dispatch(tab, self.verb_script(call))?;
-        let v = decode_envelope(&body)?;
-        let readback = v
-            .get("readback")
-            .and_then(|x| x.as_str())
-            .ok_or(DriverError::Js("fill: missing readback".into()))?;
-        // Synchronous read-back decides acceptance; the D-06 hint is
-        // decided by the post-dispatch evidence window, not by our own
-        // focus()/value-set.
-        check_fill_readback(value, readback, true)?;
-        let evidence = self.wait_for_evidence(tab, href_before);
-        // A page that reverted the value inside the evidence window
-        // (back to the pre-fill value) did not accept the fill.
-        if let (Some(pre), Some(late)) = (&pre_fill, self.read_value(tab, r)) {
-            check_late_revert(value, pre, &late)?;
-        }
-        Ok(FillOutcome {
-            accepted: true,
-            hint: if evidence {
-                None
-            } else {
-                Some(RETRY_TRUSTED_HINT.into())
-            },
-        })
+        self.fill_checked(tab, r, value, trusted, None)
     }
 
     fn scroll(&self, tab: TabId, target: ScrollTarget) -> Result<ScrollOutcome, DriverError> {

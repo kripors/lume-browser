@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 
 use super::driver::js::{BridgeAccess, BridgeCtx, JsPageDriver};
 use super::driver::{
-    DriverError, ExtractLimits, PageDriver, RefId, ScrollTarget, Snapshot, WaitCondition,
-    navigation_url_allowed,
+    ActionClass, ActionFacts, DriverError, ExtractLimits, PageDriver, RefId, ScrollTarget,
+    Snapshot, WaitCondition, classify_click, classify_fill, navigation_url_allowed,
 };
 use super::tabs::{TabId, TabOwner};
 use crate::i18n::{tr, trf};
@@ -74,6 +74,8 @@ pub enum GateDecision {
     Ask,
     /// Summary turn in progress: refused at once, nothing recorded.
     RefuseSummary,
+    /// Read-only mode is on for this conversation: refused at once.
+    RefuseReadOnly,
     /// No answer recorded for the tab (Don't allow / 60 s expiry).
     RefuseNoAnswer,
     /// Stop (or revocation) cancelled the wait; nothing recorded.
@@ -90,6 +92,7 @@ impl GateDecision {
     fn refusal(self) -> Option<BridgeError> {
         Some(match self {
             GateDecision::RefuseSummary => BridgeError::summary_read_only(),
+            GateDecision::RefuseReadOnly => BridgeError::read_only(),
             GateDecision::RefuseNoAnswer | GateDecision::RefuseHardDeadline => {
                 BridgeError::user_did_not_allow()
             }
@@ -222,6 +225,27 @@ impl BridgeError {
             "the tab changed while waiting for permission; nothing was changed",
         )
     }
+    fn read_only() -> Self {
+        Self::new("read_only", "read-only mode is on")
+    }
+    fn tab_awake() -> Self {
+        Self::new(
+            "tab_awake",
+            "the tab is now awake; look at the page again and retry if you still need to act",
+        )
+    }
+    fn approval_unavailable() -> Self {
+        Self::new(
+            "approval_unavailable",
+            "this action needs the user's approval, which is not available to external agents",
+        )
+    }
+    fn action_changed() -> Self {
+        Self::new(
+            "action_changed",
+            "the target element changed before the action ran",
+        )
+    }
 }
 
 /// What a call intends to do with the tab (Close is stricter, D-01).
@@ -270,17 +294,38 @@ pub fn resolve_tab(
     Ok(info.clone())
 }
 
+/// Resolve a tab for a page tool: identical to `resolve_tab`, except that a
+/// sleeping user tab returns `Ok(info)` for Launched sessions so the S-07
+/// wake gate can ask the user instead of failing immediately. External
+/// sessions still receive `tab_not_found`.
+fn resolve_tab_for_page(
+    kind: SessionKind,
+    tabs: &[BridgeTabInfo],
+    tab: TabId,
+) -> Result<BridgeTabInfo, BridgeError> {
+    let info = tabs
+        .iter()
+        .find(|t| t.id == tab)
+        .ok_or_else(BridgeError::not_found)?;
+    if kind.is_external() && info.owner != TabOwner::Agent(kind.session()) {
+        return Err(BridgeError::not_found());
+    }
+    Ok(info.clone())
+}
+
 /// One page operation, routed to the owning window's driver.
 #[derive(Debug, Clone)]
 pub enum PageOp {
     Click {
         reference: RefId,
         trusted: bool,
+        expected: Option<ActionFacts>,
     },
     Fill {
         reference: RefId,
         text: String,
         trusted: bool,
+        expected: Option<ActionFacts>,
     },
     Navigate {
         url: String,
@@ -305,6 +350,13 @@ pub enum PageOp {
 pub trait BridgeWindows: Send + Sync {
     fn tabs(&self) -> Vec<BridgeTabInfo>;
     fn snapshot(&self, tab: TabId, ctx: BridgeCtx) -> Result<Snapshot, BridgeError>;
+    fn action_facts(
+        &self,
+        tab: TabId,
+        ctx: BridgeCtx,
+        reference: &RefId,
+    ) -> Result<ActionFacts, BridgeError>;
+    fn wake_tab(&self, tab: TabId, ctx: BridgeCtx) -> Result<(), BridgeError>;
     fn page_op(&self, tab: TabId, ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError>;
     fn create_background(
         &self,
@@ -326,6 +378,13 @@ pub trait BridgeWindows: Send + Sync {
     /// Drop the turn mirror entry for a detached session.
     fn clear_bridge_turn(&self, session: u64) {
         self.set_bridge_turn(session, 0);
+    }
+    /// Mirror the conversation's read-only flag (S-06) so queued mutating
+    /// commands are refused at drain time with `read_only`.
+    fn set_bridge_read_only(&self, _session: u64, _on: bool) {}
+    /// Drop the read-only mirror entry for a detached session.
+    fn clear_bridge_read_only(&self, session: u64) {
+        self.set_bridge_read_only(session, false);
     }
 }
 
@@ -457,21 +516,53 @@ impl BridgeWindows for WindowRegistry {
             .map_err(|e| BridgeError::from_driver(&e))
     }
 
+    fn action_facts(
+        &self,
+        tab: TabId,
+        ctx: BridgeCtx,
+        reference: &RefId,
+    ) -> Result<ActionFacts, BridgeError> {
+        let driver = self.entry_for(tab).ok_or_else(BridgeError::not_found)?;
+        driver
+            .with_bridge_ctx(ctx)
+            .action_facts(tab, reference)
+            .map_err(|e| BridgeError::from_driver(&e))
+    }
+
+    fn wake_tab(&self, tab: TabId, ctx: BridgeCtx) -> Result<(), BridgeError> {
+        let driver = self.entry_for(tab).ok_or_else(BridgeError::not_found)?;
+        driver
+            .with_bridge_ctx(ctx)
+            .wake(tab)
+            .map_err(|e| BridgeError::from_driver(&e))
+    }
+
     fn page_op(&self, tab: TabId, ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError> {
         let driver = self.entry_for(tab).ok_or_else(BridgeError::not_found)?;
         let driver = driver.with_bridge_ctx(ctx);
         let de = |e: DriverError| BridgeError::from_driver(&e);
         let value = match op {
-            PageOp::Click { reference, trusted } => {
-                serde_json::to_value(driver.click(tab, &reference, trusted).map_err(de)?)
-                    .unwrap_or(Value::Null)
-            }
+            PageOp::Click {
+                reference,
+                trusted,
+                expected,
+            } => serde_json::to_value(
+                driver
+                    .click_checked(tab, &reference, trusted, expected.as_ref())
+                    .map_err(de)?,
+            )
+            .unwrap_or(Value::Null),
             PageOp::Fill {
                 reference,
                 text,
                 trusted,
-            } => serde_json::to_value(driver.fill(tab, &reference, &text, trusted).map_err(de)?)
-                .unwrap_or(Value::Null),
+                expected,
+            } => serde_json::to_value(
+                driver
+                    .fill_checked(tab, &reference, &text, trusted, expected.as_ref())
+                    .map_err(de)?,
+            )
+            .unwrap_or(Value::Null),
             PageOp::Navigate { url } => {
                 serde_json::to_value(driver.navigate(tab, &url).map_err(de)?).unwrap_or(Value::Null)
             }
@@ -561,6 +652,20 @@ impl BridgeWindows for WindowRegistry {
             e.driver.clear_bridge_turn(session);
         }
     }
+
+    fn set_bridge_read_only(&self, session: u64, on: bool) {
+        let entries = self.entries.lock().unwrap();
+        for e in entries.iter() {
+            e.driver.set_bridge_read_only(session, on);
+        }
+    }
+
+    fn clear_bridge_read_only(&self, session: u64) {
+        let entries = self.entries.lock().unwrap();
+        for e in entries.iter() {
+            e.driver.clear_bridge_read_only(session);
+        }
+    }
 }
 
 /// `$TMPDIR/lume-bridge-<uid>` — fixed per user so external clients
@@ -590,9 +695,6 @@ type TokenRegistry = Arc<Mutex<HashMap<String, TokenKind>>>;
 #[derive(Default)]
 struct ConversationState {
     active_turn: Option<ActiveTurn>,
-    /// D-03 answers per user tab (filled in 04-03).
-    #[allow(dead_code)]
-    answers: HashMap<TabId, bool>,
     last_turn: u64,
     /// Debug-only harness exemption; never settable from IPC or config.
     #[cfg(debug_assertions)]
@@ -600,6 +702,9 @@ struct ConversationState {
     /// Host-set summary-turn flag (04-03): set by AcpClient when it
     /// sends the summary prompt, cleared when that prompt resolves.
     summary_flag: bool,
+    /// Per-conversation read-only switch (S-06): starts off, survives Stop
+    /// and panel close, refuses all mutating tools across every tab.
+    read_only: bool,
 }
 
 #[derive(Default)]
@@ -642,16 +747,74 @@ pub fn card_host(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// One parked changing call. Outcomes land in
-/// `GateConv::outcomes` (keyed by entry id) so the waiting thread can
-/// read its result after the entry leaves the visible slot / queue.
+/// Unified key for gate answers, epochs and queued calls (Phase 5):
+/// - `Tab(tab)`: D-03 user-tab changes, lasts for the conversation.
+/// - `Wake(tab)`: S-07 sleeping user tab wake, lasts for the conversation.
+/// - `Action { class, host, tab }`: S-02/S-03 consequential actions,
+///   lasts at most one task (`pay` is never remembered).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GateKey {
+    Tab(TabId),
+    Wake(TabId),
+    Action {
+        class: ActionClass,
+        host: String,
+        tab: TabId,
+    },
+}
+
+impl GateKey {
+    pub fn tab(&self) -> TabId {
+        match self {
+            Self::Tab(t) | Self::Wake(t) | Self::Action { tab: t, .. } => *t,
+        }
+    }
+
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Tab(_) => "tab",
+            Self::Wake(_) => "wake",
+            Self::Action { class, .. } => class.as_str(),
+        }
+    }
+
+    pub fn can_remember(&self) -> bool {
+        match self {
+            Self::Action { class, .. } => class.can_remember(),
+            Self::Tab(_) | Self::Wake(_) => false,
+        }
+    }
+
+    pub fn is_task_scoped(&self) -> bool {
+        matches!(self, Self::Action { .. })
+    }
+}
+
+/// Snapshot of the currently visible gate question (re-rendered on panel reopen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleGateQuestion {
+    pub pending_id: u64,
+    pub tab: TabId,
+    pub tool: String,
+    pub title: String,
+    pub host: String,
+    pub kind: String,
+    pub target: String,
+    pub can_remember: bool,
+}
+
+/// One parked call. Outcomes land in `GateConv::outcomes` (keyed by entry id)
+/// so the waiting thread can read its result after the entry leaves the
+/// visible slot / queue.
 #[derive(Clone)]
 struct GateCall {
     id: u64,
-    tab: TabId,
+    key: GateKey,
     tool: String,
     title: String,
     host: String,
+    target: String,
+    is_changing: bool,
     arrived: Instant,
     visible_since: Option<Instant>,
     guard_since: Instant,
@@ -676,6 +839,9 @@ pub enum GateNotification {
         tool: String,
         title: String,
         host: String,
+        kind: String,
+        target: String,
+        can_remember: bool,
     },
     Resolved {
         pending_id: u64,
@@ -693,8 +859,8 @@ pub enum GateNotification {
 
 #[derive(Default)]
 struct GateConv {
-    answers: HashMap<TabId, bool>,
-    epochs: HashMap<TabId, u64>,
+    answers: HashMap<GateKey, bool>,
+    epochs: HashMap<GateKey, u64>,
     visible: Option<GateCall>,
     queue: VecDeque<GateCall>,
     lines: HashMap<u64, GateLine>,
@@ -787,22 +953,35 @@ impl GateConv {
     fn waiting(&self) -> bool {
         self.visible.is_some() || !self.queue.is_empty()
     }
-    fn record(&mut self, tab: TabId, allow: bool) -> u64 {
-        self.answers.insert(tab, allow);
-        let epoch = self.epochs.entry(tab).or_insert(0);
+    fn record(&mut self, key: GateKey, allow: bool) -> u64 {
+        self.answers.insert(key.clone(), allow);
+        let epoch = self.epochs.entry(key).or_insert(0);
         *epoch += 1;
         *epoch
     }
-    fn epoch(&self, tab: TabId) -> u64 {
-        self.epochs.get(&tab).copied().unwrap_or(0)
+    fn epoch(&self, key: &GateKey) -> u64 {
+        self.epochs.get(key).copied().unwrap_or(0)
     }
     fn finish(&mut self, call: GateCall, decision: GateDecision) {
-        let epoch = self.epoch(call.tab);
+        let epoch = self.epoch(&call.key);
         self.outcomes.insert(call.id, (decision, epoch));
     }
-    /// Release every queued call for `tab` under its recorded answer.
-    fn release_same_tab(&mut self, tab: TabId) {
-        let Some(answer) = self.answers.get(&tab).copied() else {
+    fn push_asked(&mut self, call: &GateCall) {
+        self.notifications.push_back(GateNotification::Asked {
+            pending_id: call.id,
+            tool: call.tool.clone(),
+            title: call.title.clone(),
+            host: call.host.clone(),
+            kind: call.key.kind_str().to_string(),
+            target: call.target.clone(),
+            can_remember: call.key.can_remember(),
+        });
+    }
+    /// Release every queued call matching `key` under its recorded answer.
+    /// Under S-04, recording a D-03 "no" on `GateKey::Tab(t)` also refuses
+    /// any queued consequential action on tab `t` without showing a card.
+    fn release_same_key(&mut self, key: &GateKey) {
+        let Some(answer) = self.answers.get(key).copied() else {
             return;
         };
         let decision = if answer {
@@ -810,10 +989,22 @@ impl GateConv {
         } else {
             GateDecision::RefuseNoAnswer
         };
+        let denied_tab = if !answer {
+            match key {
+                GateKey::Tab(t) => Some(*t),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut keep = VecDeque::new();
         for call in std::mem::take(&mut self.queue) {
-            if call.tab == tab {
+            if call.key == *key {
                 self.finish(call, decision);
+            } else if let Some(t) = denied_tab
+                && matches!(call.key, GateKey::Action { tab, .. } if tab == t)
+            {
+                self.finish(call, GateDecision::RefuseNoAnswer);
             } else {
                 keep.push_back(call);
             }
@@ -825,13 +1016,40 @@ impl GateConv {
         self.lines.insert(
             line_id,
             GateLine {
-                tab: call.tab,
+                tab: call.key.tab(),
                 title: call.title.clone(),
                 host: call.host.clone(),
                 guard_since: now,
             },
         );
         line_id
+    }
+    /// Drop all task-scoped (`Action`) answers and epochs (S-01: turn end / Stop).
+    fn clear_task_answers(&mut self) {
+        self.answers.retain(|k, _| !k.is_task_scoped());
+        self.epochs.retain(|k, _| !k.is_task_scoped());
+    }
+    /// S-06: refuse every parked changing call immediately with `read_only`
+    /// without recording any answer; read-tool wake cards stay.
+    fn refuse_changing_read_only(&mut self, now: Instant) {
+        if let Some(vis) = self.visible.as_ref()
+            && vis.is_changing
+        {
+            let vis = self.visible.take().expect("checked");
+            self.notifications
+                .push_back(GateNotification::Resolved { pending_id: vis.id });
+            self.finish(vis, GateDecision::RefuseReadOnly);
+        }
+        let mut keep = VecDeque::new();
+        for call in std::mem::take(&mut self.queue) {
+            if call.is_changing {
+                self.finish(call, GateDecision::RefuseReadOnly);
+            } else {
+                keep.push_back(call);
+            }
+        }
+        self.queue = keep;
+        self.promote(now);
     }
     /// Promote queued calls until one is visible or the queue drains.
     fn promote(&mut self, now: Instant) {
@@ -845,10 +1063,17 @@ impl GateConv {
                 self.finish(front, GateDecision::RefuseHardDeadline);
                 continue;
             }
-            if let Some(answer) = self.answers.get(&front.tab).copied() {
-                let tab = front.tab;
-                self.release_same_tab(tab);
-                let _ = answer;
+            // S-04: recorded D-03 "no" refuses any consequential action on that tab.
+            if let GateKey::Action { tab, .. } = &front.key
+                && self.answers.get(&GateKey::Tab(*tab)) == Some(&false)
+            {
+                self.queue.pop_front();
+                self.finish(front, GateDecision::RefuseNoAnswer);
+                continue;
+            }
+            if self.answers.contains_key(&front.key) {
+                let key = front.key.clone();
+                self.release_same_key(&key);
                 continue;
             }
             // Full 60 s visible question or refuse user_busy now.
@@ -863,18 +1088,13 @@ impl GateConv {
             let mut call = self.queue.pop_front().expect("front checked");
             call.visible_since = Some(now);
             call.guard_since = now;
-            self.notifications.push_back(GateNotification::Asked {
-                pending_id: call.id,
-                tool: call.tool.clone(),
-                title: call.title.clone(),
-                host: call.host.clone(),
-            });
+            self.push_asked(&call);
             self.visible = Some(call);
         }
     }
     /// Time-driven transitions, run on every gate event and every
     /// wait-loop tick: hard deadline (arrival + 95 s), visible expiry
-    /// (60 s, records no + issues an Allow-this-tab line), promotion.
+    /// (60 s, records no + issues an Allow-this-tab line for Tab), promotion.
     fn sweep(&mut self, now: Instant) {
         // Hard deadline first: in continuous time the 5 ms tick fires
         // expiry at 60 s long before 95 s; a discrete jump past both
@@ -902,18 +1122,20 @@ impl GateConv {
                 .is_some_and(|since| now.duration_since(since) >= GATE_VISIBLE)
         {
             self.visible = None;
-            self.record(vis.tab, false);
+            self.record(vis.key.clone(), false);
             self.finish(vis.clone(), GateDecision::RefuseNoAnswer);
-            let line_id = self.issue_line(&vis, now);
             self.notifications
                 .push_back(GateNotification::Resolved { pending_id: vis.id });
-            self.notifications
-                .push_back(GateNotification::NoAnswerLine {
-                    line_id,
-                    title: vis.title.clone(),
-                    expired: true,
-                });
-            self.release_same_tab(vis.tab);
+            if matches!(vis.key, GateKey::Tab(_)) {
+                let line_id = self.issue_line(&vis, now);
+                self.notifications
+                    .push_back(GateNotification::NoAnswerLine {
+                        line_id,
+                        title: vis.title.clone(),
+                        expired: true,
+                    });
+            }
+            self.release_same_key(&vis.key);
         }
         self.promote(now);
     }
@@ -974,15 +1196,13 @@ impl ConversationHub {
         let Some(windows) = self.windows.lock().unwrap().clone() else {
             return;
         };
-        let turn = inner
-            .conversations
-            .get(&conversation)
-            .and_then(|s| s.active_turn)
-            .map(|t| t.n)
-            .unwrap_or(0);
+        let state = inner.conversations.get(&conversation);
+        let turn = state.and_then(|s| s.active_turn).map(|t| t.n).unwrap_or(0);
+        let read_only = state.is_some_and(|s| s.read_only);
         for (session, conv) in inner.sessions.iter() {
             if *conv == conversation {
                 windows.set_bridge_turn(*session, turn);
+                windows.set_bridge_read_only(*session, read_only);
             }
         }
     }
@@ -992,13 +1212,11 @@ impl ConversationHub {
     fn mirror_all(&self, windows: &Arc<dyn BridgeWindows>) {
         let inner = self.inner.lock().unwrap();
         for (session, conv) in inner.sessions.iter() {
-            let turn = inner
-                .conversations
-                .get(conv)
-                .and_then(|s| s.active_turn)
-                .map(|t| t.n)
-                .unwrap_or(0);
+            let state = inner.conversations.get(conv);
+            let turn = state.and_then(|s| s.active_turn).map(|t| t.n).unwrap_or(0);
+            let read_only = state.is_some_and(|s| s.read_only);
             windows.set_bridge_turn(*session, turn);
+            windows.set_bridge_read_only(*session, read_only);
         }
     }
     pub fn mint_launched(&self) -> (ConversationId, String) {
@@ -1030,6 +1248,7 @@ impl ConversationHub {
         self.inner.lock().unwrap().sessions.remove(&session);
         if let Some(windows) = self.windows.lock().unwrap().clone() {
             windows.clear_bridge_turn(session);
+            windows.clear_bridge_read_only(session);
         }
     }
 
@@ -1073,8 +1292,8 @@ impl ConversationHub {
             self.write_mirror_locked(&inner, conversation);
         }
         // The agent gave up on a call that was still asking: its card
-        // must not outlive the turn.
-        self.cancel_gate(conversation);
+        // must not outlive the turn. S-01: task-scoped answers drop here.
+        self.cancel_gate_and_clear_task(conversation);
     }
 
     pub fn clear_turn_on_stop(&self, conversation: ConversationId) {
@@ -1087,8 +1306,47 @@ impl ConversationHub {
             self.write_mirror_locked(&inner, conversation);
         }
         // Stop resolves every parked question as cancelled (nothing
-        // recorded); the handler threads wake and refuse typed.
-        self.cancel_gate(conversation);
+        // recorded) and drops task-scoped action answers (S-01).
+        // Read-only survives Stop (S-06).
+        self.cancel_gate_and_clear_task(conversation);
+    }
+
+    /// S-06: set per-conversation read-only switch. Takes effect immediately,
+    /// including queued calls in the gate and driver drain.
+    pub fn set_read_only(&self, conversation: ConversationId, on: bool) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(state) = inner.conversations.get_mut(&conversation) {
+                state.read_only = on;
+            }
+            self.write_mirror_locked(&inner, conversation);
+        }
+        if on {
+            let now = self.gate.now();
+            {
+                let mut convs = self.gate.convs.lock().unwrap();
+                if let Some(state) = convs.get_mut(&conversation) {
+                    state.refuse_changing_read_only(now);
+                }
+            }
+            self.gate.cv.notify_all();
+            self.gate.wake(conversation);
+        }
+    }
+
+    pub fn is_read_only(&self, conversation: ConversationId) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .conversations
+            .get(&conversation)
+            .is_some_and(|s| s.read_only)
+    }
+
+    #[cfg(test)]
+    pub fn read_only_refusal(&self, session: u64) -> Option<BridgeError> {
+        let conversation = self.conversation_for(session)?;
+        self.is_read_only(conversation).then(BridgeError::read_only)
     }
 
     pub fn active_turn(&self, conversation: ConversationId) -> Option<ActiveTurn> {
@@ -1182,6 +1440,7 @@ impl ConversationHub {
         if let Some(windows) = self.windows.lock().unwrap().clone() {
             for session in &sessions {
                 windows.clear_bridge_turn(*session);
+                windows.clear_bridge_read_only(*session);
                 windows.revoke_session(*session);
             }
         }
@@ -1235,7 +1494,8 @@ impl ConversationHub {
 
     /// Classification only (no parking): External, reads, agent tabs,
     /// recorded answers and the harness allow-all proceed; a summary
-    /// turn refuses; anything else changing a user tab must ask.
+    /// turn or read-only switch refuses; anything else changing a user
+    /// tab must ask.
     pub fn gate_changing_call(
         &self,
         conversation: ConversationId,
@@ -1243,29 +1503,45 @@ impl ConversationHub {
         tool: &str,
         info: &BridgeTabInfo,
     ) -> GateDecision {
-        if kind.is_external() || !is_changing_tool(tool) || !info.owner.is_user() {
-            return GateDecision::Proceed;
-        }
-        if self.allows_user_changes(conversation) {
+        if kind.is_external() || !is_changing_tool(tool) {
             return GateDecision::Proceed;
         }
         if self.is_summary_turn(conversation) {
             return GateDecision::RefuseSummary;
         }
-        match self.recorded_answer(conversation, info.id) {
+        if self.is_read_only(conversation) {
+            return GateDecision::RefuseReadOnly;
+        }
+        if !info.owner.is_user() || self.allows_user_changes(conversation) {
+            return GateDecision::Proceed;
+        }
+        self.gate_decision_key(conversation, &GateKey::Tab(info.id))
+    }
+
+    pub fn gate_decision_key(&self, conversation: ConversationId, key: &GateKey) -> GateDecision {
+        if let GateKey::Action { tab, .. } = key
+            && self.recorded_answer_key(conversation, &GateKey::Tab(*tab)) == Some(false)
+        {
+            return GateDecision::RefuseNoAnswer;
+        }
+        match self.recorded_answer_key(conversation, key) {
             Some(true) => GateDecision::Proceed,
             Some(false) => GateDecision::RefuseNoAnswer,
             None => GateDecision::Ask,
         }
     }
 
-    pub fn recorded_answer(&self, conversation: ConversationId, tab: TabId) -> Option<bool> {
+    pub fn recorded_answer_key(&self, conversation: ConversationId, key: &GateKey) -> Option<bool> {
         self.gate
             .convs
             .lock()
             .unwrap()
             .get(&conversation)
-            .and_then(|s| s.answers.get(&tab).copied())
+            .and_then(|s| s.answers.get(key).copied())
+    }
+
+    pub fn recorded_answer(&self, conversation: ConversationId, tab: TabId) -> Option<bool> {
+        self.recorded_answer_key(conversation, &GateKey::Tab(tab))
     }
 
     pub fn gate_epoch(&self, conversation: ConversationId, tab: TabId) -> u64 {
@@ -1274,7 +1550,7 @@ impl ConversationHub {
             .lock()
             .unwrap()
             .get(&conversation)
-            .map(|s| s.epoch(tab))
+            .map(|s| s.epoch(&GateKey::Tab(tab)))
             .unwrap_or(0)
     }
 
@@ -1299,18 +1575,21 @@ impl ConversationHub {
     }
 
     /// The currently visible question (for card re-render on reopen).
-    pub fn gate_visible(
-        &self,
-        conversation: ConversationId,
-    ) -> Option<(u64, TabId, String, String, String)> {
+    pub fn gate_visible(&self, conversation: ConversationId) -> Option<VisibleGateQuestion> {
         let now = self.gate.now();
         let mut convs = self.gate.convs.lock().unwrap();
         let state = convs.get_mut(&conversation)?;
         state.sweep(now);
-        state
-            .visible
-            .as_ref()
-            .map(|v| (v.id, v.tab, v.tool.clone(), v.title.clone(), v.host.clone()))
+        state.visible.as_ref().map(|v| VisibleGateQuestion {
+            pending_id: v.id,
+            tab: v.key.tab(),
+            tool: v.tool.clone(),
+            title: v.title.clone(),
+            host: v.host.clone(),
+            kind: v.key.kind_str().to_string(),
+            target: v.target.clone(),
+            can_remember: v.key.can_remember(),
+        })
     }
 
     pub fn drain_gate_notifications(&self, conversation: ConversationId) -> Vec<GateNotification> {
@@ -1360,13 +1639,37 @@ impl ConversationHub {
         self.gate.wake(conversation);
     }
 
-    /// Park the calling handler thread until its question resolves.
-    /// Returns the answer epoch stamped at release (Allow only).
+    /// Convenience wrapper for a D-03 user-tab question (`GateKey::Tab`).
+    #[cfg(test)]
     pub fn gate_wait(
         &self,
         conversation: ConversationId,
         tool: &str,
         info: &BridgeTabInfo,
+        turn: u64,
+    ) -> Result<u64, BridgeError> {
+        self.gate_wait_key(
+            conversation,
+            GateKey::Tab(info.id),
+            tool,
+            info,
+            String::new(),
+            true,
+            turn,
+        )
+    }
+
+    /// Park the calling handler thread until its question resolves.
+    /// Returns the answer epoch stamped at release (Allow only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gate_wait_key(
+        &self,
+        conversation: ConversationId,
+        key: GateKey,
+        tool: &str,
+        info: &BridgeTabInfo,
+        target: String,
+        is_changing: bool,
         turn: u64,
     ) -> Result<u64, BridgeError> {
         let arrived = self.gate.now();
@@ -1375,8 +1678,21 @@ impl ConversationHub {
             let mut convs = self.gate.convs.lock().unwrap();
             let state = convs.entry(conversation).or_default();
             state.sweep(arrived);
-            if let Some(answer) = state.answers.get(&info.id).copied() {
-                let epoch = state.epoch(info.id);
+            if is_changing {
+                if self.is_summary_turn(conversation) {
+                    return Err(BridgeError::summary_read_only());
+                }
+                if self.is_read_only(conversation) {
+                    return Err(BridgeError::read_only());
+                }
+                if let GateKey::Action { tab, .. } = &key
+                    && state.answers.get(&GateKey::Tab(*tab)) == Some(&false)
+                {
+                    return Err(BridgeError::user_did_not_allow());
+                }
+            }
+            if let Some(answer) = state.answers.get(&key).copied() {
+                let epoch = state.epoch(&key);
                 return if answer {
                     Ok(epoch)
                 } else {
@@ -1394,24 +1710,21 @@ impl ConversationHub {
             id = next_gate_id();
             let mut call = GateCall {
                 id,
-                tab: info.id,
+                key,
                 tool: tool.to_string(),
                 title: Some(sanitize_card_title(&info.title))
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| tr("Untitled page").into()),
                 host: card_host(&info.url),
+                target,
+                is_changing,
                 arrived,
                 visible_since: None,
                 guard_since: arrived,
             };
             if state.visible.is_none() && state.queue.is_empty() {
                 call.visible_since = Some(arrived);
-                state.notifications.push_back(GateNotification::Asked {
-                    pending_id: call.id,
-                    tool: call.tool.clone(),
-                    title: call.title.clone(),
-                    host: call.host.clone(),
-                });
+                state.push_asked(&call);
                 state.visible = Some(call);
             } else {
                 state.queue.push_back(call);
@@ -1445,13 +1758,17 @@ impl ConversationHub {
     }
 
     /// Host-side answer validation: pending id must match the visible
-    /// slot and the 500 ms guard must have elapsed. Records the answer
-    /// for the tab/conversation and releases parked same-tab calls.
+    /// slot and the 500 ms guard must have elapsed.
+    /// - `Tab` / `Wake`: ignores `remember`; records for the conversation.
+    /// - `Action`: `allow: false` records task-scoped deny; `allow: true`
+    ///   with `remember: true` records task-scoped allow iff `can_remember`
+    ///   is true (`Pay` is never remembered even if the panel sends true).
     pub fn answer_permission(
         &self,
         conversation: ConversationId,
         pending_id: u64,
         allow: bool,
+        remember: bool,
     ) -> bool {
         let now = self.gate.now();
         let answered = {
@@ -1467,7 +1784,17 @@ impl ConversationHub {
                 return false;
             }
             state.visible = None;
-            state.record(vis.tab, allow);
+            let should_record = if !allow {
+                true
+            } else {
+                match &vis.key {
+                    GateKey::Tab(_) | GateKey::Wake(_) => true,
+                    GateKey::Action { class, .. } => remember && class.can_remember(),
+                }
+            };
+            if should_record {
+                state.record(vis.key.clone(), allow);
+            }
             state.finish(
                 vis.clone(),
                 if allow {
@@ -1479,7 +1806,7 @@ impl ConversationHub {
             state
                 .notifications
                 .push_back(GateNotification::Resolved { pending_id });
-            if !allow {
+            if !allow && matches!(vis.key, GateKey::Tab(_)) {
                 let line_id = state.issue_line(&vis, now);
                 state
                     .notifications
@@ -1489,7 +1816,9 @@ impl ConversationHub {
                         expired: false,
                     });
             }
-            state.release_same_tab(vis.tab);
+            if should_record {
+                state.release_same_key(&vis.key);
+            }
             state.promote(now);
             true
         };
@@ -1515,6 +1844,27 @@ impl ConversationHub {
                 for call in std::mem::take(&mut state.queue) {
                     state.finish(call, GateDecision::RefuseCancelled);
                 }
+            }
+        }
+        self.gate.cv.notify_all();
+        self.gate.wake(conversation);
+    }
+
+    /// Cancel parked calls and drop task-scoped (`Action`) answers (S-01).
+    fn cancel_gate_and_clear_task(&self, conversation: ConversationId) {
+        {
+            let mut convs = self.gate.convs.lock().unwrap();
+            if let Some(state) = convs.get_mut(&conversation) {
+                if let Some(vis) = state.visible.take() {
+                    state
+                        .notifications
+                        .push_back(GateNotification::Resolved { pending_id: vis.id });
+                    state.finish(vis, GateDecision::RefuseCancelled);
+                }
+                for call in std::mem::take(&mut state.queue) {
+                    state.finish(call, GateDecision::RefuseCancelled);
+                }
+                state.clear_task_answers();
             }
         }
         self.gate.cv.notify_all();
@@ -1565,12 +1915,13 @@ impl ConversationHub {
         if now.duration_since(line.guard_since) < GATE_GUARD {
             return None;
         }
-        if state.answers.get(&line.tab) == Some(&true) {
+        if state.answers.get(&GateKey::Tab(line.tab)) == Some(&true) {
             return None;
         }
         state.lines.remove(&line_id);
-        state.record(line.tab, true);
-        state.release_same_tab(line.tab);
+        let key = GateKey::Tab(line.tab);
+        state.record(key.clone(), true);
+        state.release_same_key(&key);
         Some((line.tab, line.title, line.host))
     }
 
@@ -1585,22 +1936,30 @@ impl ConversationHub {
         {
             let mut convs = self.gate.convs.lock().unwrap();
             for (conversation, state) in convs.iter_mut() {
-                let visible_here = state.visible.as_ref().is_some_and(|v| v.tab == tab);
-                let queued_here = state.queue.iter().any(|c| c.tab == tab);
+                let visible_here = state.visible.as_ref().is_some_and(|v| v.key.tab() == tab);
+                let queued_here = state.queue.iter().any(|c| c.key.tab() == tab);
                 if visible_here {
                     let vis = state.visible.take().expect("checked above");
-                    state.record(vis.tab, false);
+                    state.record(vis.key.clone(), false);
                     state.finish(vis.clone(), GateDecision::RefuseNoAnswer);
                     state
                         .notifications
                         .push_back(GateNotification::Resolved { pending_id: vis.id });
                     state.notifications.push_back(GateNotification::TabClosed);
-                    state.release_same_tab(vis.tab);
+                    let mut keep = VecDeque::new();
+                    for call in std::mem::take(&mut state.queue) {
+                        if call.key.tab() == tab {
+                            state.finish(call, GateDecision::RefuseNoAnswer);
+                        } else {
+                            keep.push_back(call);
+                        }
+                    }
+                    state.queue = keep;
                     state.promote(now);
                 } else if queued_here {
                     let mut keep = VecDeque::new();
                     for call in std::mem::take(&mut state.queue) {
-                        if call.tab == tab {
+                        if call.key.tab() == tab {
                             state.finish(call, GateDecision::RefuseNoAnswer);
                         } else {
                             keep.push_back(call);
@@ -1611,8 +1970,8 @@ impl ConversationHub {
                 if visible_here || queued_here {
                     affected.push(*conversation);
                 }
-                state.answers.remove(&tab);
-                state.epochs.remove(&tab);
+                state.answers.retain(|k, _| k.tab() != tab);
+                state.epochs.retain(|k, _| k.tab() != tab);
                 state.lines.retain(|_, l| l.tab != tab);
             }
         }
@@ -2273,6 +2632,7 @@ fn ctx_for(
     turn: u64,
     access: BridgeAccess,
     no_wake: bool,
+    mutating: bool,
 ) -> BridgeCtx {
     BridgeCtx {
         generation,
@@ -2282,6 +2642,7 @@ fn ctx_for(
         access,
         external: kind.is_external(),
         gate_epoch: 0,
+        mutating,
     }
 }
 
@@ -2622,17 +2983,34 @@ fn dispatch_inner(
     };
     let turn = launched.map(|(_, n)| n).unwrap_or(0);
     let tool = req.get("tool").and_then(|t| t.as_str()).unwrap_or("");
-    // A summary only reads. Agent tabs count too: text on the page
-    // could otherwise make the agent open an address of its choosing.
+    // A summary or read-only switch only reads. Agent tabs count too:
+    // text on the page could otherwise make the agent act of its choosing.
+    let mutating_tool = is_changing_tool(tool) || matches!(tool, "create_tab" | "close_tab");
     if let Some((conversation, _)) = launched
-        && (is_changing_tool(tool) || matches!(tool, "create_tab" | "close_tab"))
-        && hub.is_summary_turn(conversation)
+        && mutating_tool
     {
-        return Err(BridgeError::summary_read_only());
+        if hub.is_summary_turn(conversation) {
+            return Err(BridgeError::summary_read_only());
+        }
+        if hub.is_read_only(conversation) {
+            return Err(BridgeError::read_only());
+        }
     }
-    // In-flight admission for every path except the changing arm,
-    // which takes its slot after the gate (parked calls hold none).
-    let _admission = if is_changing_tool(tool) {
+    let is_page_tool = matches!(
+        tool,
+        "snapshot"
+            | "click"
+            | "type"
+            | "navigate"
+            | "back"
+            | "forward"
+            | "wait"
+            | "scroll"
+            | "extract"
+    );
+    // Page tools take their admission slot after any gate wait (parked
+    // calls hold none, including S-07 wake cards on read tools).
+    let _admission = if is_page_tool {
         None
     } else {
         Some(take_admission(inflight)?)
@@ -2664,13 +3042,18 @@ fn dispatch_inner(
             if let Some(u) = &url {
                 check_url(kind, u)?;
             }
+            if let Some((conversation, _)) = launched
+                && hub.is_read_only(conversation)
+            {
+                return Err(BridgeError::read_only());
+            }
             // Reserve BEFORE dispatch (guard dropped inside reserve);
             // the reservation converts once the tab exists in the
             // model and is released on pre-insert failure. A timeout
             // AFTER insertion leaves the model count carrying the tab,
             // so releasing the reservation neither leaks nor doubles.
             limiter.reserve(windows, kind, live_sessions)?;
-            let ctx = ctx_for(kind, generation, turn, BridgeAccess::PageOps, false);
+            let ctx = ctx_for(kind, generation, turn, BridgeAccess::PageOps, false, true);
             let result = windows.create_background(kind.session(), url, ctx);
             limiter.release();
             let id = result?;
@@ -2681,58 +3064,111 @@ fn dispatch_inner(
             resolve_tab(kind, &windows.tabs(), tab, Access::PageOps)?;
             Ok((json!({"selected": tab.0}), CurrentUpdate::Set(tab)))
         }
-        "snapshot" => {
-            let (tab, info) = resolve_page(windows, kind, req, current)?;
-            let ctx = ctx_for(
-                kind,
-                generation,
-                turn,
-                BridgeAccess::PageOps,
-                info.owner.is_user(),
-            );
-            let snap = windows.snapshot(tab, ctx);
-            recheck_owner(windows, kind, tab)?;
-            let snap = snap?;
-            Ok((
-                serde_json::to_value(&snap).unwrap_or(Value::Null),
-                CurrentUpdate::Keep,
-            ))
-        }
-        "click" | "type" | "navigate" | "back" | "forward" | "wait" | "scroll" | "extract" => {
-            let (tab, info) = resolve_page(windows, kind, req, current)?;
+        "snapshot" | "click" | "type" | "navigate" | "back" | "forward" | "wait" | "scroll"
+        | "extract" => {
+            let tab = pick_tab(req, current)?;
+            let info = resolve_tab_for_page(kind, &windows.tabs(), tab)?;
             let changing = is_changing_tool(tool);
-            // D-03 gate, host-side before any evaluation. Sleeping
-            // user tabs already refused tab_asleep in resolve_page.
-            let mut gate_epoch = 0u64;
             let mut parked = false;
-            if changing && !kind.is_external() && info.owner.is_user() {
-                let (conversation, _) = launched.expect("launched checked above");
-                match hub.gate_changing_call(conversation, kind, tool, &info) {
-                    GateDecision::Proceed => {
-                        gate_epoch = hub.gate_epoch(conversation, tab);
-                    }
-                    GateDecision::Ask => {
-                        gate_epoch = hub.gate_wait(conversation, tool, &info, turn)?;
-                        parked = true;
-                        // Execution-time re-check: tab still exists,
-                        // still user-owned, still awake.
-                        let now_info = resolve_tab(kind, &windows.tabs(), tab, Access::PageOps)?;
-                        if !now_info.owner.is_user() {
-                            return Err(BridgeError::gate_invalidated());
+            let mut woke_user_tab = false;
+
+            // S-04 fast refusal: a recorded D-03 "no" for a user tab refuses
+            // any changing call at once (even consequential or sleeping) with
+            // no card and no page access.
+            if changing
+                && let Some((conversation, _)) = launched
+                && info.owner.is_user()
+                && !hub.allows_user_changes(conversation)
+                && hub.recorded_answer(conversation, tab) == Some(false)
+            {
+                return Err(BridgeError::user_did_not_allow());
+            }
+
+            // S-07: sleeping user tab wakes only with the user's approval
+            // (Launched only; External already received tab_not_found above).
+            if let Some((conversation, _)) = launched
+                && info.owner.is_user()
+                && info.sleeping
+            {
+                if !hub.allows_user_changes(conversation) {
+                    let wake_key = GateKey::Wake(tab);
+                    match hub.gate_decision_key(conversation, &wake_key) {
+                        GateDecision::Proceed => {}
+                        GateDecision::Ask => {
+                            hub.gate_wait_key(
+                                conversation,
+                                wake_key,
+                                tool,
+                                &info,
+                                String::new(),
+                                changing,
+                                turn,
+                            )?;
+                            parked = true;
+                            if changing {
+                                if hub.is_summary_turn(conversation) {
+                                    return Err(BridgeError::summary_read_only());
+                                }
+                                if hub.is_read_only(conversation) {
+                                    return Err(BridgeError::read_only());
+                                }
+                                if hub.recorded_answer(conversation, tab) == Some(false) {
+                                    return Err(BridgeError::user_did_not_allow());
+                                }
+                            }
+                            let now_info = resolve_tab_for_page(kind, &windows.tabs(), tab)?;
+                            if !now_info.owner.is_user() {
+                                return Err(BridgeError::gate_invalidated());
+                            }
                         }
+                        decision => return Err(decision.refusal().expect("refusal")),
                     }
-                    decision => return Err(decision.refusal().expect("refusal")),
+                }
+                woke_user_tab = true;
+                if changing {
+                    let _wake_admission = if parked {
+                        take_admission_after_gate(inflight, hub)?
+                    } else {
+                        take_admission(inflight)?
+                    };
+                    if hub.is_summary_turn(conversation) {
+                        return Err(BridgeError::summary_read_only());
+                    }
+                    if hub.is_read_only(conversation) {
+                        return Err(BridgeError::read_only());
+                    }
+                    let wake_ctx =
+                        ctx_for(kind, generation, turn, BridgeAccess::PageOps, false, false);
+                    windows.wake_tab(tab, wake_ctx)?;
+                    // S-07: wake does not grant changes, and never shows a
+                    // second card in the same call.
+                    return Err(BridgeError::tab_awake());
                 }
             }
-            let _gate_admission = if !changing {
-                None // slot already taken above
-            } else if parked {
-                // Gate sits before the in-flight increment; the slot
-                // is taken only now, with at most GATE_ADMISSION_WAIT.
-                Some(take_admission_after_gate(inflight, hub)?)
-            } else {
-                Some(take_admission(inflight)?)
-            };
+
+            if tool == "snapshot" {
+                let _snap_admission = if parked {
+                    take_admission_after_gate(inflight, hub)?
+                } else {
+                    take_admission(inflight)?
+                };
+                let ctx = ctx_for(
+                    kind,
+                    generation,
+                    turn,
+                    BridgeAccess::PageOps,
+                    info.owner.is_user() && !woke_user_tab,
+                    false,
+                );
+                let snap = windows.snapshot(tab, ctx);
+                recheck_owner(windows, kind, tab)?;
+                let snap = snap?;
+                return Ok((
+                    serde_json::to_value(&snap).unwrap_or(Value::Null),
+                    CurrentUpdate::Keep,
+                ));
+            }
+
             let args = req.get("args").cloned().unwrap_or(Value::Null);
             let trusted = args
                 .get("trusted")
@@ -2746,10 +3182,13 @@ fn dispatch_inner(
                     .map(|s| RefId(s.to_string()))
                     .ok_or_else(|| invalid("ref is required"))
             };
-            let op = match tool {
+
+            // Validate tool arguments before reading facts or asking the gate.
+            let mut op = match tool {
                 "click" => PageOp::Click {
                     reference: reference(req)?,
                     trusted,
+                    expected: None,
                 },
                 "type" => PageOp::Fill {
                     reference: reference(req)?,
@@ -2759,6 +3198,7 @@ fn dispatch_inner(
                         .ok_or_else(|| invalid("text is required"))?
                         .to_string(),
                     trusted,
+                    expected: None,
                 },
                 "navigate" => {
                     let url = args
@@ -2793,12 +3233,176 @@ fn dispatch_inner(
                         .map(|m| m as usize),
                 },
             };
+
+            // S-05: read-only facts from the page for click/type, then classify
+            // on the host. If facts cannot be read, the action is not performed.
+            let mut action_class: Option<ActionClass> = None;
+            let mut action_target_name = String::new();
+            match &mut op {
+                PageOp::Click {
+                    reference,
+                    expected,
+                    ..
+                } => {
+                    let facts_ctx = ctx_for(
+                        kind,
+                        generation,
+                        turn,
+                        BridgeAccess::PageOps,
+                        info.owner.is_user(),
+                        false,
+                    );
+                    let facts = windows.action_facts(tab, facts_ctx, reference)?;
+                    recheck_owner(windows, kind, tab)?;
+                    action_class = classify_click(&facts);
+                    action_target_name = clean_title(&facts.name, 40);
+                    *expected = Some(facts);
+                }
+                PageOp::Fill {
+                    reference,
+                    text,
+                    trusted,
+                    expected,
+                } => {
+                    let facts_ctx = ctx_for(
+                        kind,
+                        generation,
+                        turn,
+                        BridgeAccess::PageOps,
+                        info.owner.is_user(),
+                        false,
+                    );
+                    let facts = windows.action_facts(tab, facts_ctx, reference)?;
+                    recheck_owner(windows, kind, tab)?;
+                    action_class = classify_fill(&facts, text, *trusted);
+                    action_target_name = clean_title(&facts.name, 40);
+                    *expected = Some(facts);
+                }
+                _ => {}
+            }
+
+            // S-08: external agents have no panel to ask in.
+            if kind.is_external() && action_class.is_some() {
+                return Err(BridgeError::approval_unavailable());
+            }
+
+            // S-01 / S-02 / S-03 / S-04 gate (host-side before execution).
+            let mut gate_epoch = 0u64;
+            if changing
+                && let Some((conversation, _)) = launched
+                && !hub.allows_user_changes(conversation)
+            {
+                if let Some(class) = action_class {
+                    // S-02: consequential actions ask in EVERY tab (agent tabs included).
+                    // Read live host at execution time, never from request args.
+                    let live_info = resolve_tab(kind, &windows.tabs(), tab, Access::PageOps)?;
+                    if info.owner.is_user() && !live_info.owner.is_user() {
+                        return Err(BridgeError::gate_invalidated());
+                    }
+                    let live_host = card_host(&live_info.url);
+                    let key = GateKey::Action {
+                        class,
+                        host: live_host.clone(),
+                        tab,
+                    };
+                    match hub.gate_decision_key(conversation, &key) {
+                        GateDecision::Proceed => {}
+                        GateDecision::Ask => {
+                            hub.gate_wait_key(
+                                conversation,
+                                key,
+                                tool,
+                                &live_info,
+                                action_target_name,
+                                true,
+                                turn,
+                            )?;
+                            parked = true;
+                            if hub.is_summary_turn(conversation) {
+                                return Err(BridgeError::summary_read_only());
+                            }
+                            if hub.is_read_only(conversation) {
+                                return Err(BridgeError::read_only());
+                            }
+                            let now_info =
+                                resolve_tab(kind, &windows.tabs(), tab, Access::PageOps)?;
+                            if info.owner.is_user() && !now_info.owner.is_user() {
+                                return Err(BridgeError::gate_invalidated());
+                            }
+                            if info.owner.is_user()
+                                && hub.recorded_answer(conversation, tab) == Some(false)
+                            {
+                                return Err(BridgeError::user_did_not_allow());
+                            }
+                            if card_host(&now_info.url) != live_host {
+                                return Err(BridgeError::action_changed());
+                            }
+                        }
+                        decision => return Err(decision.refusal().expect("refusal")),
+                    }
+                    if info.owner.is_user() && hub.recorded_answer(conversation, tab) == Some(true)
+                    {
+                        gate_epoch = hub.gate_epoch(conversation, tab);
+                    }
+                } else if info.owner.is_user() {
+                    // Non-consequential changing tool on a user tab: classic D-03.
+                    match hub.gate_changing_call(conversation, kind, tool, &info) {
+                        GateDecision::Proceed => {
+                            gate_epoch = hub.gate_epoch(conversation, tab);
+                        }
+                        GateDecision::Ask => {
+                            gate_epoch = hub.gate_wait_key(
+                                conversation,
+                                GateKey::Tab(tab),
+                                tool,
+                                &info,
+                                String::new(),
+                                true,
+                                turn,
+                            )?;
+                            parked = true;
+                            if hub.is_summary_turn(conversation) {
+                                return Err(BridgeError::summary_read_only());
+                            }
+                            if hub.is_read_only(conversation) {
+                                return Err(BridgeError::read_only());
+                            }
+                            // Execution-time re-check: tab still exists,
+                            // still user-owned, still awake.
+                            let now_info =
+                                resolve_tab(kind, &windows.tabs(), tab, Access::PageOps)?;
+                            if !now_info.owner.is_user() {
+                                return Err(BridgeError::gate_invalidated());
+                            }
+                        }
+                        decision => return Err(decision.refusal().expect("refusal")),
+                    }
+                }
+            }
+
+            let _gate_admission = if parked {
+                // Gate sits before the in-flight increment; the slot
+                // is taken only now, with at most GATE_ADMISSION_WAIT.
+                take_admission_after_gate(inflight, hub)?
+            } else {
+                take_admission(inflight)?
+            };
+
+            // S-06 execution-time re-check right before dispatching to the driver.
+            if changing
+                && let Some((conversation, _)) = launched
+                && hub.is_read_only(conversation)
+            {
+                return Err(BridgeError::read_only());
+            }
+
             let mut ctx = ctx_for(
                 kind,
                 generation,
                 turn,
                 BridgeAccess::PageOps,
-                info.owner.is_user(),
+                info.owner.is_user() && !woke_user_tab,
+                changing,
             );
             ctx.gate_epoch = gate_epoch;
             let value = windows.page_op(tab, ctx, op);
@@ -2809,7 +3413,12 @@ fn dispatch_inner(
             let tab = pick_tab(req, current)?;
             let tabs = windows.tabs();
             resolve_tab(kind, &tabs, tab, Access::Close)?;
-            let ctx = ctx_for(kind, generation, turn, BridgeAccess::Close, false);
+            if let Some((conversation, _)) = launched
+                && hub.is_read_only(conversation)
+            {
+                return Err(BridgeError::read_only());
+            }
+            let ctx = ctx_for(kind, generation, turn, BridgeAccess::Close, false, true);
             windows.close_tab(tab, ctx)?;
             Ok((json!({"closed": tab.0}), CurrentUpdate::Clear(tab)))
         }
@@ -2838,31 +3447,95 @@ mod tests {
         hub: Mutex<Option<ConversationHub>>,
         seen_turns: Mutex<Vec<u64>>,
         turn_mirror: Mutex<HashMap<u64, u64>>,
+        read_only_mirror: Mutex<HashMap<u64, bool>>,
+        /// Per-(tab, ref_id) ActionFacts returned by `action_facts` and
+        /// re-checked on `Click`/`Fill`. Defaults to a neutral button.
+        facts: Mutex<HashMap<(TabId, String), ActionFacts>>,
+        /// Optional one-shot mutation applied right after `action_facts`
+        /// returns (models an element mutating between classify and click).
+        mutate_after_facts: Mutex<HashMap<(TabId, String), ActionFacts>>,
+        /// If true, `action_facts` returns an error (S-05 unreadable facts).
+        fail_facts: AtomicBool,
     }
 
     struct FakeWindows {
         state: Arc<FakeState>,
     }
 
+    impl FakeWindows {
+        fn current_facts(&self, tab: TabId, reference: &RefId) -> Result<ActionFacts, BridgeError> {
+            if reference.0 == "stale" {
+                return Err(BridgeError::new("stale_ref", "stale ref"));
+            }
+            if self.state.fail_facts.load(Ordering::Relaxed) {
+                return Err(BridgeError::new("csp_blocked", "facts unreadable"));
+            }
+            let key = (tab, reference.0.clone());
+            Ok(self
+                .state
+                .facts
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| ActionFacts {
+                    tag: "button".into(),
+                    role: "button".into(),
+                    name: "Next".into(),
+                    ..Default::default()
+                }))
+        }
+
+        fn mark_awake_if_allowed(&self, tab: TabId, ctx: BridgeCtx) -> Result<(), BridgeError> {
+            let mut tabs = self.state.tabs.lock().unwrap();
+            let Some(t) = tabs.iter_mut().find(|t| t.id == tab) else {
+                return Err(BridgeError::not_found());
+            };
+            if t.sleeping {
+                if ctx.no_wake && t.owner.is_user() {
+                    return Err(BridgeError::tab_asleep());
+                }
+                t.sleeping = false;
+            }
+            Ok(())
+        }
+    }
+
     impl BridgeWindows for FakeWindows {
         fn tabs(&self) -> Vec<BridgeTabInfo> {
             self.state.tabs.lock().unwrap().clone()
         }
-        fn snapshot(&self, tab: TabId, _ctx: BridgeCtx) -> Result<Snapshot, BridgeError> {
+        fn snapshot(&self, tab: TabId, ctx: BridgeCtx) -> Result<Snapshot, BridgeError> {
             if self.state.slow_ms.load(Ordering::Relaxed) > 0 && tab.0 == 42 {
                 std::thread::sleep(Duration::from_millis(
                     self.state.slow_ms.load(Ordering::Relaxed),
                 ));
             }
-            if self.tabs().iter().any(|t| t.id == tab) {
-                Ok(Snapshot {
-                    nodes: vec![],
-                    truncated: None,
-                    unseen: vec![],
-                })
-            } else {
-                Err(BridgeError::not_found())
+            self.mark_awake_if_allowed(tab, ctx)?;
+            Ok(Snapshot {
+                nodes: vec![],
+                truncated: None,
+                unseen: vec![],
+            })
+        }
+        fn action_facts(
+            &self,
+            tab: TabId,
+            _ctx: BridgeCtx,
+            reference: &RefId,
+        ) -> Result<ActionFacts, BridgeError> {
+            if !self.tabs().iter().any(|t| t.id == tab) {
+                return Err(BridgeError::not_found());
             }
+            let facts = self.current_facts(tab, reference)?;
+            let key = (tab, reference.0.clone());
+            if let Some(next) = self.state.mutate_after_facts.lock().unwrap().remove(&key) {
+                self.state.facts.lock().unwrap().insert(key, next);
+            }
+            Ok(facts)
+        }
+        fn wake_tab(&self, tab: TabId, ctx: BridgeCtx) -> Result<(), BridgeError> {
+            self.mark_awake_if_allowed(tab, ctx)
         }
         fn bridge_generation(&self, session: u64) -> u64 {
             *self.state.gens.lock().unwrap().entry(session).or_insert(1)
@@ -2876,12 +3549,22 @@ mod tests {
         fn clear_bridge_turn(&self, session: u64) {
             self.state.turn_mirror.lock().unwrap().remove(&session);
         }
+        fn set_bridge_read_only(&self, session: u64, on: bool) {
+            self.state
+                .read_only_mirror
+                .lock()
+                .unwrap()
+                .insert(session, on);
+        }
+        fn clear_bridge_read_only(&self, session: u64) {
+            self.state.read_only_mirror.lock().unwrap().remove(&session);
+        }
         fn page_op(&self, tab: TabId, ctx: BridgeCtx, op: PageOp) -> Result<Value, BridgeError> {
             if !self.tabs().iter().any(|t| t.id == tab) {
                 return Err(BridgeError::not_found());
             }
             // Slow ops model time queued before the drain evaluates:
-            // revocation landing meanwhile refuses before any eval.
+            // revocation / turn end / read-only landing meanwhile refuse before any eval.
             if self.state.slow_ms.load(Ordering::Relaxed) > 0 {
                 std::thread::sleep(Duration::from_millis(
                     self.state.slow_ms.load(Ordering::Relaxed),
@@ -2892,9 +3575,36 @@ mod tests {
             }
             if !ctx.external
                 && let Some(hub) = self.state.hub.lock().unwrap().clone()
-                && let Some(e) = hub.turn_refusal(ctx.session, ctx.turn)
             {
-                return Err(e);
+                if let Some(e) = hub.turn_refusal(ctx.session, ctx.turn) {
+                    return Err(e);
+                }
+                if ctx.mutating
+                    && let Some(e) = hub.read_only_refusal(ctx.session)
+                {
+                    return Err(e);
+                }
+            }
+            self.mark_awake_if_allowed(tab, ctx)?;
+            match &op {
+                PageOp::Click {
+                    reference,
+                    expected,
+                    ..
+                }
+                | PageOp::Fill {
+                    reference,
+                    expected,
+                    ..
+                } => {
+                    if let Some(exp) = expected {
+                        let cur = self.current_facts(tab, reference)?;
+                        if cur != *exp {
+                            return Err(BridgeError::action_changed());
+                        }
+                    }
+                }
+                _ => {}
             }
             self.state.seen_turns.lock().unwrap().push(ctx.turn);
             self.state.evals.lock().unwrap().push(format!("{op:?}"));
@@ -2925,13 +3635,20 @@ mod tests {
             &self,
             owner_session: u64,
             _url: Option<String>,
-            _ctx: BridgeCtx,
+            ctx: BridgeCtx,
         ) -> Result<TabId, BridgeError> {
             if self.state.fail_create.load(Ordering::Relaxed) {
                 return Err(BridgeError::new("timeout", "timed out"));
             }
             if self.state.slow_create.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(150));
+            }
+            if !ctx.external
+                && ctx.mutating
+                && let Some(hub) = self.state.hub.lock().unwrap().clone()
+                && let Some(e) = hub.read_only_refusal(ctx.session)
+            {
+                return Err(e);
             }
             let id = TabId(100 + self.state.tabs.lock().unwrap().len() as u64);
             self.state.tabs.lock().unwrap().push(BridgeTabInfo {
@@ -2946,7 +3663,14 @@ mod tests {
             }
             Ok(id)
         }
-        fn close_tab(&self, tab: TabId, _ctx: BridgeCtx) -> Result<(), BridgeError> {
+        fn close_tab(&self, tab: TabId, ctx: BridgeCtx) -> Result<(), BridgeError> {
+            if !ctx.external
+                && ctx.mutating
+                && let Some(hub) = self.state.hub.lock().unwrap().clone()
+                && let Some(e) = hub.read_only_refusal(ctx.session)
+            {
+                return Err(e);
+            }
             self.state.tabs.lock().unwrap().retain(|t| t.id != tab);
             Ok(())
         }
@@ -3600,6 +4324,8 @@ mod tests {
 
     #[test]
     fn sleeping_user_tab_asleep_over_socket() {
+        // S-07: a sleeping user tab now asks with kind="wake" for Launched
+        // sessions; denying leaves it sleeping and refuses user_did_not_allow.
         let (server, state, sock) = fake_server(0);
         state
             .tabs
@@ -3607,15 +4333,26 @@ mod tests {
             .unwrap()
             .push(bt(88, TabOwner::User, true));
         let (conversation, token) = server.mint_launched_conversation();
+        let hub = server.conversation_hub();
+        let now = gate_clock(&hub);
         server.begin_turn(conversation, TurnKind::Message).unwrap();
         let (mut s, mut r) = connect(&sock, &token);
-        let v = call(
-            &mut s,
-            &mut r,
-            json!({"id":1,"tool":"snapshot","args":{"tab":88}}),
-        );
-        assert_eq!(v["error"]["code"], "tab_asleep", "{v}");
-        // Still listed (sleeping flag), never hidden.
+        let handle = std::thread::spawn(move || {
+            let v = call(
+                &mut s,
+                &mut r,
+                json!({"id":1,"tool":"snapshot","args":{"tab":88}}),
+            );
+            (s, r, v)
+        });
+        let vis = wait_visible_full(&hub, conversation);
+        assert_eq!(vis.kind, "wake");
+        assert!(!vis.can_remember);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conversation, vis.pending_id, false, false));
+        let (mut s, mut r, v) = handle.join().unwrap();
+        assert_eq!(v["error"]["code"], "user_did_not_allow", "{v}");
+        // Still listed (sleeping flag), never hidden or woken.
         let v = call(&mut s, &mut r, json!({"id":2,"tool":"list_tabs","args":{}}));
         let tabs = v["result"]["value"]["tabs"].as_array().unwrap();
         assert!(tabs.iter().any(|t| t["id"] == 88 && t["sleeping"] == true));
@@ -3681,7 +4418,7 @@ mod tests {
         let handle = spawn_click(&fake, &hub, 1, 1);
         let (pending_id, ..) = wait_visible(&hub, conv);
         advance(&now, GATE_GUARD);
-        assert!(hub.answer_permission(conv, pending_id, false));
+        assert!(hub.answer_permission(conv, pending_id, false, false));
         let v = handle.join().unwrap();
         assert!(v.get("error").is_some(), "{v}");
         // List tabs: no tab suffix.
@@ -3761,7 +4498,7 @@ mod tests {
         let handle = spawn_click(&fake, &hub, 1, 1);
         let (pending_id, ..) = wait_visible(&hub, conv);
         advance(&now, GATE_GUARD);
-        assert!(hub.answer_permission(conv, pending_id, true));
+        assert!(hub.answer_permission(conv, pending_id, true, false));
         let v = handle.join().unwrap();
         assert!(v.get("result").is_some(), "{v}");
         assert_eq!(hub.recorded_answer(conv, TabId(1)), Some(true));
@@ -3779,7 +4516,7 @@ mod tests {
         let handle = spawn_click(&fake, &hub, 42, 1);
         let (pending_id, ..) = wait_visible(&hub, conv2);
         advance(&now, GATE_GUARD);
-        assert!(hub.answer_permission(conv2, pending_id, false));
+        assert!(hub.answer_permission(conv2, pending_id, false, false));
         let v = handle.join().unwrap();
         assert!(v.get("error").is_some(), "{v}");
         assert_eq!(hub.recorded_answer(conv2, TabId(1)), Some(false));
@@ -3945,10 +4682,7 @@ mod tests {
         }
     }
 
-    fn wait_visible(
-        hub: &ConversationHub,
-        conv: ConversationId,
-    ) -> (u64, TabId, String, String, String) {
+    fn wait_visible_full(hub: &ConversationHub, conv: ConversationId) -> VisibleGateQuestion {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(v) = hub.gate_visible(conv) {
@@ -3957,6 +4691,14 @@ mod tests {
             assert!(Instant::now() < deadline, "no visible gate question");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn wait_visible(
+        hub: &ConversationHub,
+        conv: ConversationId,
+    ) -> (u64, TabId, String, String, String) {
+        let v = wait_visible_full(hub, conv);
+        (v.pending_id, v.tab, v.tool, v.title, v.host)
     }
 
     fn answer_visible(
@@ -3968,7 +4710,7 @@ mod tests {
         let (pending_id, ..) = wait_visible(hub, conv);
         advance(now, GATE_GUARD);
         assert!(
-            hub.answer_permission(conv, pending_id, allow),
+            hub.answer_permission(conv, pending_id, allow, false),
             "answer past the guard must land"
         );
         pending_id
@@ -4187,8 +4929,8 @@ mod tests {
             "nothing evaluates pre-Allow"
         );
         // Wrong pending id and an answer inside the 500 ms guard are ignored.
-        assert!(!hub.answer_permission(conv, pending_id + 999, true));
-        assert!(!hub.answer_permission(conv, pending_id, true));
+        assert!(!hub.answer_permission(conv, pending_id + 999, true, false));
+        assert!(!hub.answer_permission(conv, pending_id, true, false));
         assert!(hub.gate_visible(conv).is_some(), "still waiting");
         // Reads proceed while parked.
         let v = dispatch_req(
@@ -4217,7 +4959,7 @@ mod tests {
         assert_eq!(state.evals.lock().unwrap().len(), 1);
         // Allow past the guard: the parked call evaluates exactly once.
         advance(&now, GATE_GUARD);
-        assert!(hub.answer_permission(conv, pending_id, true));
+        assert!(hub.answer_permission(conv, pending_id, true, false));
         let v = handle.join().unwrap();
         assert!(v.get("result").is_some(), "{v}");
         assert_eq!(state.evals.lock().unwrap().len(), 2);
@@ -4240,7 +4982,7 @@ mod tests {
         let handle = spawn_click(&fake, &hub, 1, 79);
         let (pid79, ..) = wait_visible(&hub, conv);
         advance(&now, GATE_GUARD);
-        assert!(hub.answer_permission(conv, pid79, false));
+        assert!(hub.answer_permission(conv, pid79, false, false));
         let v = handle.join().unwrap();
         assert_eq!(v["error"]["code"], "user_did_not_allow", "{v}");
         let evals_before = state.evals.lock().unwrap().len();
@@ -4340,9 +5082,9 @@ mod tests {
         let (pending_id, ..) = wait_visible(&hub, conv);
         // 499 ms after first show: ignored; at 500 ms: accepted.
         advance(&now, Duration::from_millis(499));
-        assert!(!hub.answer_permission(conv, pending_id, true));
+        assert!(!hub.answer_permission(conv, pending_id, true, false));
         advance(&now, Duration::from_millis(1));
-        assert!(hub.answer_permission(conv, pending_id, false));
+        assert!(hub.answer_permission(conv, pending_id, false, false));
         let v = handle.join().unwrap();
         assert_eq!(v["error"]["code"], "user_did_not_allow", "{v}");
         assert!(state.evals.lock().unwrap().is_empty());
@@ -4378,10 +5120,10 @@ mod tests {
         advance(&now, GATE_GUARD);
         hub.restart_gate_guards(conv);
         advance(&now, Duration::from_millis(499));
-        assert!(!hub.answer_permission(conv, pending_id, true));
+        assert!(!hub.answer_permission(conv, pending_id, true, false));
         assert!(hub.gate_visible(conv).is_some());
         advance(&now, Duration::from_millis(1));
-        assert!(hub.answer_permission(conv, pending_id, true));
+        assert!(hub.answer_permission(conv, pending_id, true, false));
         let v = handle.join().unwrap();
         assert!(v.get("result").is_some(), "{v}");
         hub.end_turn(conv, 1);
@@ -4440,7 +5182,7 @@ mod tests {
         assert_eq!(tab_b, TabId(78));
         assert_eq!(state.evals.lock().unwrap().len(), 2);
         advance(&now, GATE_GUARD);
-        assert!(hub.answer_permission(conv, pid_b, false));
+        assert!(hub.answer_permission(conv, pid_b, false, false));
         let vb = b.join().unwrap();
         assert_eq!(vb["error"]["code"], "user_did_not_allow", "{vb}");
         assert_eq!(state.evals.lock().unwrap().len(), 2);
@@ -4509,7 +5251,7 @@ mod tests {
                 }
             })
         };
-        assert!(hub.answer_permission(conv, pending_id, true));
+        assert!(hub.answer_permission(conv, pending_id, true, false));
         assert!(handle.join().unwrap().get("result").is_some());
         done.store(true, Ordering::Relaxed);
         drain.join().unwrap();
@@ -4696,6 +5438,7 @@ mod tests {
             bt(77, TabOwner::User, false),
             bt(78, TabOwner::User, true),
         ]);
+        let now = gate_clock(&hub);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
         let live = LiveSessions::default();
@@ -4712,9 +5455,15 @@ mod tests {
                 1,
             )
         };
-        // Sleeping user tab: tab_asleep before any gate.
-        let v = click(78);
-        assert_eq!(v["error"]["code"], "tab_asleep", "{v}");
+        // S-07: sleeping user tab asks with kind="wake"; approving wakes it and
+        // returns `tab_awake` without granting D-03 changes or evaluating a click.
+        let h_sleep = spawn_click(&fake, &hub, 1, 78);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "wake");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        let v = h_sleep.join().unwrap();
+        assert_eq!(v["error"]["code"], "tab_awake", "{v}");
         assert!(hub.gate_visible(conv).is_none());
         assert_eq!(hub.recorded_answer(conv, TabId(78)), None);
         // Summary turn: refused at once, no card, nothing recorded.
@@ -5192,9 +5941,9 @@ mod tests {
             let conv = client.conversation().expect("launched conversation");
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
-                if let Some((pending_id, ..)) = hub.gate_visible(conv) {
+                if let Some(vis) = hub.gate_visible(conv) {
                     std::thread::sleep(Duration::from_millis(600));
-                    assert!(hub.answer_permission(conv, pending_id, false));
+                    assert!(hub.answer_permission(conv, vis.pending_id, false, false));
                     break;
                 }
                 assert!(Instant::now() < deadline, "gate question never appeared");
@@ -5248,9 +5997,9 @@ mod tests {
         assert!(client.prompt("click please"));
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            if let Some((pending_id, ..)) = hub.gate_visible(conv) {
+            if let Some(vis) = hub.gate_visible(conv) {
                 std::thread::sleep(Duration::from_millis(600));
-                assert!(hub.answer_permission(conv, pending_id, true));
+                assert!(hub.answer_permission(conv, vis.pending_id, true, false));
                 break;
             }
             assert!(Instant::now() < deadline, "gate question never appeared");
@@ -5566,5 +6315,599 @@ mod tests {
         let v = call(&mut s, &mut r, json!({"id":1,"tool":"snapshot","args":{}}));
         assert_eq!(v["error"]["code"], "no_tab_selected");
         server.end_turn(conversation, 1);
+    }
+
+    // ---- Phase 5 Plan 05-01 tests (S-01 .. S-08) ----
+
+    fn action_button(name: &str) -> ActionFacts {
+        ActionFacts {
+            tag: "button".into(),
+            role: "button".into(),
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn spawn_req(
+        fake: &Arc<FakeWindows>,
+        hub: &ConversationHub,
+        session: u64,
+        req: Value,
+    ) -> std::thread::JoinHandle<Value> {
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let hub = hub.clone();
+        std::thread::spawn(move || {
+            dispatch_req(
+                &windows,
+                &Arc::new(CreateLimiter::default()),
+                &LiveSessions::default(),
+                &hub,
+                SessionKind::Launched { session },
+                req,
+                None,
+                1,
+            )
+        })
+    }
+
+    #[test]
+    fn safety_action_scopes_once_task_deny_host_change_and_turn_end() {
+        let mut tab = bt(10, TabOwner::Agent(1), false);
+        tab.url = "https://shop.example/cart".into();
+        let (fake, state, hub, conv) = direct_fake(vec![tab]);
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(10), "e1".into()), action_button("Enviar"));
+        let now = gate_clock(&hub);
+
+        // 1) Allow once (remember=false): succeeds, next call asks again.
+        let h = spawn_click(&fake, &hub, 1, 10);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "send");
+        assert_eq!(vis.target, "Enviar");
+        assert!(vis.can_remember);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert!(h.join().unwrap().get("result").is_some());
+        assert_eq!(state.evals.lock().unwrap().len(), 1);
+
+        // 2) Allow until task ends (remember=true): succeeds, next call on same
+        //    (class, host, tab) proceeds unasked.
+        let h = spawn_click(&fake, &hub, 1, 10);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "send");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, true));
+        assert!(h.join().unwrap().get("result").is_some());
+        assert_eq!(state.evals.lock().unwrap().len(), 2);
+
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let v = dispatch_req(
+            &windows,
+            &Arc::new(CreateLimiter::default()),
+            &LiveSessions::default(),
+            &hub,
+            SessionKind::Launched { session: 1 },
+            click_req(10),
+            None,
+            1,
+        );
+        assert!(v.get("result").is_some(), "remembered for task: {v}");
+        assert!(hub.gate_visible(conv).is_none());
+        assert_eq!(state.evals.lock().unwrap().len(), 3);
+
+        // 3) Navigating to another host stops matching the remembered answer.
+        state.tabs.lock().unwrap()[0].url = "https://other.example/form".into();
+        let h = spawn_click(&fake, &hub, 1, 10);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "send");
+        assert_eq!(vis.host, "other.example");
+        // Deny on other.example: holds for this task so agent cannot nag.
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, false, false));
+        let v = h.join().unwrap();
+        assert_eq!(v["error"]["code"], "user_did_not_allow", "{v}");
+
+        let v = dispatch_req(
+            &windows,
+            &Arc::new(CreateLimiter::default()),
+            &LiveSessions::default(),
+            &hub,
+            SessionKind::Launched { session: 1 },
+            click_req(10),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "user_did_not_allow", "{v}");
+        assert!(
+            hub.gate_visible(conv).is_none(),
+            "deny holds without nagging"
+        );
+
+        // 4) Turn ends (S-01): both remembered allow (shop.example) and deny
+        //    (other.example) drop; next turn asks again.
+        hub.end_turn(conv, 1);
+        hub.begin_turn(conv, TurnKind::Message).unwrap();
+        let h = spawn_click(&fake, &hub, 1, 10);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "send");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, true));
+        assert!(h.join().unwrap().get("result").is_some());
+
+        // 5) Stop also clears task-scoped answers.
+        hub.clear_turn_on_stop(conv);
+        hub.begin_turn(conv, TurnKind::Message).unwrap();
+        let h = spawn_click(&fake, &hub, 1, 10);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "send");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, false, false));
+        assert_eq!(h.join().unwrap()["error"]["code"], "user_did_not_allow");
+        hub.end_turn(conv, 3);
+    }
+
+    #[test]
+    fn safety_pay_cannot_be_remembered_even_if_panel_requests_it() {
+        let mut tab = bt(11, TabOwner::Agent(1), false);
+        tab.url = "https://store.example/checkout".into();
+        let (fake, state, hub, conv) = direct_fake(vec![tab]);
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(11), "e1".into()), action_button("Finalizar compra"));
+        let now = gate_clock(&hub);
+
+        // Two pay clicks queued back to back.
+        let h1 = spawn_click(&fake, &hub, 1, 11);
+        let vis1 = wait_visible_full(&hub, conv);
+        assert_eq!(vis1.kind, "pay");
+        assert!(!vis1.can_remember, "pay never offers remember");
+        let h2 = spawn_click(&fake, &hub, 1, 11);
+        wait_parked(&hub, conv, 2);
+
+        // Even if the panel sends remember=true, pay is only allowed once.
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis1.pending_id, true, true));
+        assert!(h1.join().unwrap().get("result").is_some());
+
+        // Second pay click must still ask its own question!
+        let vis2 = wait_visible_full(&hub, conv);
+        assert_eq!(vis2.kind, "pay");
+        assert_ne!(vis2.pending_id, vis1.pending_id);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis2.pending_id, false, false));
+        assert_eq!(h2.join().unwrap()["error"]["code"], "user_did_not_allow");
+        assert_eq!(state.evals.lock().unwrap().len(), 1);
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn safety_agent_tab_asks_for_consequential_click_and_multiline_trusted_type() {
+        let mut tab = bt(12, TabOwner::Agent(1), false);
+        tab.url = "https://chat.example/room".into();
+        let (fake, state, hub, conv) = direct_fake(vec![tab]);
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(12), "e_del".into()), action_button("Excluir"));
+        state.facts.lock().unwrap().insert(
+            (TabId(12), "e_msg".into()),
+            ActionFacts {
+                tag: "textarea".into(),
+                role: "textbox".into(),
+                name: "Message".into(),
+                multiline: true,
+                ..Default::default()
+            },
+        );
+        let now = gate_clock(&hub);
+
+        // Consequential click on agent tab asks with kind=delete.
+        let h = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 1, "tool": "click", "args": {"tab": 12, "ref": "e_del"}}),
+        );
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "delete");
+        assert_eq!(vis.target, "Excluir");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert!(h.join().unwrap().get("result").is_some());
+
+        // Multiline trusted type with newline on agent tab asks with kind=send.
+        let h = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 2, "tool": "type", "args": {"tab": 12, "ref": "e_msg", "text": "hi\n", "trusted": true}}),
+        );
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "send");
+        assert_eq!(vis.target, "Message");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert!(h.join().unwrap().get("result").is_some());
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn safety_s04_one_card_action_allow_does_not_grant_tab_and_tab_no_refuses_cardless() {
+        let mut t1 = bt(20, TabOwner::User, false);
+        t1.url = "https://bank.example/transfer".into();
+        let mut t2 = bt(21, TabOwner::User, false);
+        t2.url = "https://bank.example/transfer".into();
+        let (fake, state, hub, conv) = direct_fake(vec![t1, t2]);
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(20), "e_pay".into()), action_button("Transferir"));
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(21), "e_pay".into()), action_button("Transferir"));
+        let now = gate_clock(&hub);
+
+        // User tab 20 with no D-03 answer: consequential action shows ONLY the
+        // action card, and allowing it does NOT grant the tab.
+        let h = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 1, "tool": "click", "args": {"tab": 20, "ref": "e_pay"}}),
+        );
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "pay");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert!(h.join().unwrap().get("result").is_some());
+        assert_eq!(hub.recorded_answer(conv, TabId(20)), None);
+
+        // Subsequent neutral click on user tab 20 must still ask the D-03 tab card.
+        let h = spawn_click(&fake, &hub, 1, 20);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "tab");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert!(h.join().unwrap().get("result").is_some());
+
+        // User tab 21: deny D-03 tab first, then consequential action refuses
+        // immediately without showing any action card.
+        let h = spawn_click(&fake, &hub, 1, 21);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "tab");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, false, false));
+        assert_eq!(h.join().unwrap()["error"]["code"], "user_did_not_allow");
+
+        let evals_before = state.evals.lock().unwrap().len();
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let v = dispatch_req(
+            &windows,
+            &Arc::new(CreateLimiter::default()),
+            &LiveSessions::default(),
+            &hub,
+            SessionKind::Launched { session: 1 },
+            json!({"id": 9, "tool": "click", "args": {"tab": 21, "ref": "e_pay"}}),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "user_did_not_allow", "{v}");
+        assert!(hub.gate_visible(conv).is_none(), "no card when tab denied");
+        assert_eq!(state.evals.lock().unwrap().len(), evals_before);
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn safety_s05_action_changed_when_facts_mutate_after_approval_or_classify() {
+        let mut tab = bt(30, TabOwner::Agent(1), false);
+        tab.url = "https://shop.example/pay".into();
+        let (fake, state, hub, conv) = direct_fake(vec![tab]);
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(30), "e_pay".into()), action_button("Pagar R$ 10"));
+        let now = gate_clock(&hub);
+
+        // Case 1: approved consequential action mutates while waiting for approval.
+        let h = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 1, "tool": "click", "args": {"tab": 30, "ref": "e_pay"}}),
+        );
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "pay");
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(30), "e_pay".into()), action_button("Pagar R$ 9999"));
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        let v = h.join().unwrap();
+        assert_eq!(v["error"]["code"], "action_changed", "{v}");
+        assert!(state.evals.lock().unwrap().is_empty(), "nothing clicked");
+
+        // Case 2: element classified non-consequential ("Next") turns into a
+        // Pay button between classification and click -> refused action_changed.
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(30), "e_morph".into()), action_button("Next"));
+        state
+            .mutate_after_facts
+            .lock()
+            .unwrap()
+            .insert((TabId(30), "e_morph".into()), action_button("Pay now"));
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let v = dispatch_req(
+            &windows,
+            &Arc::new(CreateLimiter::default()),
+            &LiveSessions::default(),
+            &hub,
+            SessionKind::Launched { session: 1 },
+            json!({"id": 2, "tool": "click", "args": {"tab": 30, "ref": "e_morph"}}),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "action_changed", "{v}");
+        assert!(state.evals.lock().unwrap().is_empty(), "nothing clicked");
+
+        // Case 3: unreadable facts -> action is not performed, no card.
+        state.fail_facts.store(true, Ordering::Relaxed);
+        let v = dispatch_req(
+            &windows,
+            &Arc::new(CreateLimiter::default()),
+            &LiveSessions::default(),
+            &hub,
+            SessionKind::Launched { session: 1 },
+            json!({"id": 3, "tool": "click", "args": {"tab": 30, "ref": "e_pay"}}),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "csp_blocked", "{v}");
+        assert!(state.evals.lock().unwrap().is_empty());
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn safety_s06_read_only_refuses_all_mutating_and_queued_calls_and_survives_stop() {
+        let (fake, state, hub, conv) = direct_fake(vec![
+            bt(40, TabOwner::User, false),
+            bt(41, TabOwner::Agent(1), false),
+        ]);
+        let _now = gate_clock(&hub);
+        assert!(!hub.is_read_only(conv), "new conversation starts off");
+
+        // Queue two changing calls in the gate (1 visible + 1 queued), then
+        // flip read-only ON: both must wake immediately and return read_only.
+        let h1 = spawn_click(&fake, &hub, 1, 40);
+        let _ = wait_visible_full(&hub, conv);
+        let h2 = spawn_click(&fake, &hub, 1, 40);
+        wait_parked(&hub, conv, 2);
+
+        hub.set_read_only(conv, true);
+        assert_eq!(h1.join().unwrap()["error"]["code"], "read_only");
+        assert_eq!(h2.join().unwrap()["error"]["code"], "read_only");
+        assert!(hub.gate_visible(conv).is_none());
+        assert!(state.evals.lock().unwrap().is_empty());
+
+        // Also refuses a call already queued in execution (slow_ms).
+        hub.set_read_only(conv, false);
+        state.slow_ms.store(120, Ordering::Relaxed);
+        let h_exec = spawn_click(&fake, &hub, 1, 41);
+        std::thread::sleep(Duration::from_millis(25));
+        hub.set_read_only(conv, true);
+        assert_eq!(h_exec.join().unwrap()["error"]["code"], "read_only");
+        assert!(state.evals.lock().unwrap().is_empty());
+        state.slow_ms.store(0, Ordering::Relaxed);
+
+        // Survives Stop.
+        hub.clear_turn_on_stop(conv);
+        assert!(hub.is_read_only(conv), "read-only survives Stop");
+        hub.begin_turn(conv, TurnKind::Message).unwrap();
+
+        // Refuses every mutating tool in both user and agent tabs; reads work.
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live = LiveSessions::default();
+        let launched = SessionKind::Launched { session: 1 };
+        for req in [
+            json!({"id":1,"tool":"click","args":{"tab":41,"ref":"e1"}}),
+            json!({"id":2,"tool":"type","args":{"tab":41,"ref":"e1","text":"x"}}),
+            json!({"id":3,"tool":"navigate","args":{"tab":41,"url":"https://example.com/"}}),
+            json!({"id":4,"tool":"back","args":{"tab":41}}),
+            json!({"id":5,"tool":"forward","args":{"tab":41}}),
+            json!({"id":6,"tool":"create_tab","args":{}}),
+            json!({"id":7,"tool":"close_tab","args":{"tab":41}}),
+        ] {
+            let v = dispatch_req(&windows, &limiter, &live, &hub, launched, req, None, 1);
+            assert_eq!(v["error"]["code"], "read_only", "{v}");
+        }
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id":8,"tool":"snapshot","args":{"tab":41}}),
+            None,
+            1,
+        );
+        assert!(v.get("result").is_some(), "reads allowed in read-only: {v}");
+        hub.end_turn(conv, 2);
+    }
+
+    #[test]
+    fn safety_s07_wake_yes_no_changing_tab_awake_and_external_hidden() {
+        let (fake, state, hub, conv) = direct_fake(vec![
+            bt(50, TabOwner::User, true),
+            bt(51, TabOwner::User, true),
+            bt(52, TabOwner::User, true),
+        ]);
+        let now = gate_clock(&hub);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live = LiveSessions::default();
+
+        // External still gets tab_not_found for sleeping user tab, no card.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            SessionKind::External { session: 99 },
+            json!({"id": 1, "tool": "snapshot", "args": {"tab": 50}}),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "tab_not_found", "{v}");
+        assert!(hub.gate_visible(conv).is_none());
+
+        // Launched read (snapshot) on sleeping tab 50: wake=no refuses and stays asleep.
+        let h = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 2, "tool": "snapshot", "args": {"tab": 50}}),
+        );
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "wake");
+        assert!(!vis.can_remember);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, false, false));
+        assert_eq!(h.join().unwrap()["error"]["code"], "user_did_not_allow");
+        assert!(state.tabs.lock().unwrap()[0].sleeping);
+
+        // Launched read (snapshot) on sleeping tab 51: wake=yes wakes & succeeds.
+        let h = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 3, "tool": "snapshot", "args": {"tab": 51}}),
+        );
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "wake");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert!(h.join().unwrap().get("result").is_some());
+        assert!(!state.tabs.lock().unwrap()[1].sleeping, "tab 51 woke");
+
+        // Launched changing (click) on sleeping tab 52: wake=yes wakes the tab
+        // and returns `tab_awake` with no second card and zero click evals.
+        let h = spawn_click(&fake, &hub, 1, 52);
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "wake");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        let v = h.join().unwrap();
+        assert_eq!(v["error"]["code"], "tab_awake", "{v}");
+        assert!(!state.tabs.lock().unwrap()[2].sleeping, "tab 52 woke");
+        assert!(hub.gate_visible(conv).is_none(), "no second card");
+        assert!(state.evals.lock().unwrap().is_empty(), "nothing clicked");
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn safety_s08_external_consequential_refused_approval_unavailable() {
+        let mut tab = bt(60, TabOwner::Agent(7), false);
+        tab.url = "https://shop.example/pay".into();
+        let (fake, state, hub, _conv) = direct_fake(vec![tab]);
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(60), "e_pay".into()), action_button("Pagar"));
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(60), "e_ok".into()), action_button("Next"));
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live = LiveSessions::default();
+        let ext = SessionKind::External { session: 7 };
+
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            ext,
+            json!({"id": 1, "tool": "click", "args": {"tab": 60, "ref": "e_pay"}}),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "approval_unavailable", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("user"),
+            "{v}"
+        );
+        assert!(state.evals.lock().unwrap().is_empty());
+
+        // Non-consequential click in external's own tab still works.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            ext,
+            json!({"id": 2, "tool": "click", "args": {"tab": 60, "ref": "e_ok"}}),
+            None,
+            1,
+        );
+        assert!(v.get("result").is_some(), "{v}");
+        assert_eq!(state.evals.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn safety_two_conversations_do_not_share_answers_or_read_only() {
+        let mut tab = bt(70, TabOwner::User, false);
+        tab.url = "https://mail.example/compose".into();
+        let (fake, state, hub, conv1) = direct_fake(vec![tab]);
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(70), "e1".into()), action_button("Enviar"));
+        let now = gate_clock(&hub);
+
+        let (conv2, _) = hub.mint_launched();
+        assert!(hub.attach_session(2, conv2));
+        hub.begin_turn(conv2, TurnKind::Message).unwrap();
+
+        // Remember Send in conv1 and turn read-only on in conv1.
+        let h1 = spawn_click(&fake, &hub, 1, 70);
+        let vis1 = wait_visible_full(&hub, conv1);
+        assert_eq!(vis1.kind, "send");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv1, vis1.pending_id, true, true));
+        assert!(h1.join().unwrap().get("result").is_some());
+        hub.set_read_only(conv1, true);
+        assert!(!hub.is_read_only(conv2), "read-only is per conversation");
+
+        // conv2 must still ask its own question (does not inherit conv1's allow).
+        let h2 = spawn_click(&fake, &hub, 2, 70);
+        let vis2 = wait_visible_full(&hub, conv2);
+        assert_eq!(vis2.kind, "send");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv2, vis2.pending_id, false, false));
+        assert_eq!(h2.join().unwrap()["error"]["code"], "user_did_not_allow");
+        hub.end_turn(conv1, 1);
+        hub.end_turn(conv2, 1);
     }
 }
