@@ -40,7 +40,8 @@ pub enum AcpEvent {
         complete: bool,
         nodes: serde_json::Value,
     },
-    /// Host-visible agent-start phase line (Finding/Starting/Waiting).
+    /// Host-visible agent-start phase line (Finding/Starting/Waiting);
+    /// empty once the agent is ready.
     StartingPhase {
         seq: u64,
         text: String,
@@ -140,110 +141,99 @@ pub fn build_summary_prompt(tab: &ActiveTabContext, system_language: &str) -> St
     )
 }
 
-/// Cap on accumulated text per agent message (T-04-19 DoS bound).
-const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Cap on accumulated text per turn (T-04-19 DoS bound).
+const MAX_TURN_BYTES: usize = 4 * 1024 * 1024;
 /// Streaming re-parse coalescing window.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Per-turn accumulation of agent message chunks, keyed by message id
-/// (synthesized when the agent omits it). Shared between the
-/// notification handler (push) and the connection loop (final flush).
+/// One rendered block of agent text.
+struct TextBlock {
+    /// Panel id: unique across turns and processes, because old blocks
+    /// stay in the transcript and must never be overwritten.
+    id: String,
+    /// The agent's own message id, when it sends one.
+    agent_id: Option<String>,
+    text: String,
+    dirty: bool,
+}
+
+/// Agent text of the running turn. The notification handler only
+/// appends; the connection loop alone emits, so an older snapshot can
+/// never arrive after a newer one.
 #[derive(Default)]
 struct ChunkAccum {
-    /// (message_id, text, dirty since last emit), in first-seen order.
-    msgs: Vec<(String, String, bool)>,
-    last_emit: Option<std::time::Instant>,
-    synth_current: Option<String>,
-    synth_counter: u64,
+    blocks: Vec<TextBlock>,
+    /// Index of the first block after the last page action: text that
+    /// follows an action starts a new block below its line.
+    segment: usize,
+    bytes: usize,
 }
 
 impl ChunkAccum {
-    /// Append a chunk; returns the message id and whether to emit now.
-    fn push(&mut self, message_id: Option<String>, text: &str) -> (String, bool) {
-        let id = match message_id {
-            Some(id) => {
-                self.synth_current = None;
-                id
-            }
-            None => {
-                if self.synth_current.is_none() {
-                    self.synth_counter += 1;
-                    self.synth_current = Some(format!("msg-{}", self.synth_counter));
-                }
-                self.synth_current.clone().expect("just set")
-            }
-        };
-        let now = std::time::Instant::now();
-        let pos = match self.msgs.iter().position(|(m, _, _)| *m == id) {
-            Some(p) => p,
-            None => {
-                self.msgs.push((id.clone(), String::new(), false));
-                self.msgs.len() - 1
-            }
-        };
-        let entry = &mut self.msgs[pos];
-        if entry.1.len() < MAX_MESSAGE_BYTES {
-            let room = MAX_MESSAGE_BYTES - entry.1.len();
-            let mut slice = text;
-            if slice.len() > room {
-                let mut end = room;
-                while !slice.is_char_boundary(end) {
-                    end -= 1;
-                }
-                slice = &slice[..end];
-            }
-            entry.1.push_str(slice);
+    fn push(&mut self, agent_id: Option<String>, text: &str) {
+        let mut end = text.len().min(MAX_TURN_BYTES - self.bytes);
+        while !text.is_char_boundary(end) {
+            end -= 1;
         }
-        entry.2 = true;
-        let due = match self.last_emit {
-            None => true,
-            Some(t) => now.duration_since(t) >= FLUSH_INTERVAL,
-        };
-        (id, due)
-    }
-
-    fn text_of(&self, id: &str) -> Option<String> {
-        self.msgs
+        if end == 0 {
+            return;
+        }
+        self.bytes += end;
+        let pos = self.blocks[self.segment..]
             .iter()
-            .find(|(m, _, _)| m == id)
-            .map(|(_, t, _)| t.clone())
+            .position(|b| b.agent_id == agent_id)
+            .map(|p| p + self.segment);
+        let pos = pos.unwrap_or_else(|| {
+            self.blocks.push(TextBlock {
+                id: format!("text-{}", crate::browser::bridge::next_panel_seq()),
+                agent_id,
+                text: String::new(),
+                dirty: false,
+            });
+            self.blocks.len() - 1
+        });
+        self.blocks[pos].text.push_str(&text[..end]);
+        self.blocks[pos].dirty = true;
     }
 
-    fn mark_emitted(&mut self, id: &str) {
-        self.last_emit = Some(std::time::Instant::now());
-        if let Some(e) = self.msgs.iter_mut().find(|(m, _, _)| m == id) {
-            e.2 = false;
-        }
+    fn page_action(&mut self) {
+        self.segment = self.blocks.len();
     }
 
-    /// Drain all messages for the final complete emit; resets turn.
     fn take_dirty(&mut self) -> Vec<(String, String)> {
-        let out: Vec<(String, String)> = self
-            .msgs
-            .iter()
-            .map(|(m, t, _)| (m.clone(), t.clone()))
-            .collect();
-        self.msgs.clear();
-        self.synth_current = None;
-        self.last_emit = None;
-        out
+        self.blocks
+            .iter_mut()
+            .filter_map(|b| std::mem::take(&mut b.dirty).then(|| (b.id.clone(), b.text.clone())))
+            .collect()
+    }
+
+    fn take_all(&mut self) -> Vec<(String, String)> {
+        std::mem::take(self)
+            .blocks
+            .into_iter()
+            .map(|b| (b.id, b.text))
+            .collect()
     }
 }
 
-async fn flush_final(accum: &Arc<std::sync::Mutex<ChunkAccum>>, tx: &EventTx) {
-    let dirty = accum.lock().unwrap().take_dirty();
-    for (message_id, text) in dirty {
+async fn send_blocks(blocks: Vec<(String, String)>, complete: bool, tx: &EventTx) {
+    for (message_id, text) in blocks {
         send_reliable_async(
             tx,
             AcpEvent::AssistantMarkdown {
                 seq: 0,
                 message_id,
-                complete: true,
+                complete,
                 nodes: markdown_to_nodes(&text),
             },
         )
         .await;
     }
+}
+
+async fn flush_final(accum: &Arc<std::sync::Mutex<ChunkAccum>>, tx: &EventTx) {
+    let blocks = accum.lock().unwrap().take_all();
+    send_blocks(blocks, true, tx).await;
 }
 
 /// The agent's own reason, sanitized to plain text and cut at 280
@@ -1101,7 +1091,6 @@ async fn run_client_inner(
     });
     let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
     let perm_def = def.clone();
-    let tx_notif = events.clone();
     let tx_main = events.clone();
     let accum = Arc::new(std::sync::Mutex::new(ChunkAccum::default()));
     let accum_notif = accum.clone();
@@ -1117,27 +1106,15 @@ async fn run_client_inner(
         .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
-                if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
-                    && let ContentBlock::Text(text) = chunk.content
-                {
-                    let message_id = chunk.message_id.map(|m| m.0.to_string());
-                    let (id, due) = accum_notif.lock().unwrap().push(message_id, &text.text);
-                    if due {
-                        let snapshot = accum_notif.lock().unwrap().text_of(&id);
-                        if let Some(text) = snapshot {
-                            accum_notif.lock().unwrap().mark_emitted(&id);
-                            send_reliable_async(
-                                &tx_notif,
-                                AcpEvent::AssistantMarkdown {
-                                    seq: 0,
-                                    message_id: id,
-                                    complete: false,
-                                    nodes: markdown_to_nodes(&text),
-                                },
-                            )
-                            .await;
+                match notification.update {
+                    SessionUpdate::AgentMessageChunk(chunk) => {
+                        if let ContentBlock::Text(text) = chunk.content {
+                            let agent_id = chunk.message_id.map(|m| m.0.to_string());
+                            accum_notif.lock().unwrap().push(agent_id, &text.text);
                         }
                     }
+                    SessionUpdate::ToolCall(_) => accum_notif.lock().unwrap().page_action(),
+                    _ => {}
                 }
                 Ok(())
             },
@@ -1177,27 +1154,18 @@ async fn run_client_inner(
                 cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
             );
-            if let Err(e) = init {
-                if is_connection_terminated(&e) || is_incoming_transport_closed(&e) {
-                    send_reliable_async(
-                        &tx_main,
-                        AcpEvent::AgentExited {
-                            seq: 0,
-                            code: AcpError::ConnectionLost.code().to_string(),
-                        },
-                    )
-                    .await;
-                } else {
-                    send_reliable_async(
-                        &tx_main,
-                        AcpEvent::AgentError {
-                            seq: 0,
-                            code: AcpError::InitializeFailed.code().to_string(),
-                            reason: None,
-                        },
-                    )
-                    .await;
-                }
+            if init.is_err() {
+                // Dead or alive, it never answered: with npx that is a
+                // failed download, not a crash (UI-SPEC States).
+                send_reliable_async(
+                    &tx_main,
+                    AcpEvent::AgentError {
+                        seq: 0,
+                        code: AcpError::InitializeFailed.code().to_string(),
+                        reason: None,
+                    },
+                )
+                .await;
                 return Ok(());
             }
             send_reliable_async(
@@ -1210,7 +1178,17 @@ async fn run_client_inner(
             .await;
             let session = await_start!(cx.send_request(session_request).block_task());
             let session_id = match session {
-                Ok(s) => s.session_id,
+                Ok(s) => {
+                    send_reliable_async(
+                        &tx_main,
+                        AcpEvent::StartingPhase {
+                            seq: 0,
+                            text: String::new(),
+                        },
+                    )
+                    .await;
+                    s.session_id
+                }
                 Err(e) => {
                     if is_connection_terminated(&e) || is_incoming_transport_closed(&e) {
                         send_reliable_async(
@@ -1226,8 +1204,13 @@ async fn run_client_inner(
                             &tx_main,
                             AcpEvent::AgentError {
                                 seq: 0,
-                                code: AcpError::SessionNewFailed.code().to_string(),
-                                reason: None,
+                                // Not signed in shows up here first.
+                                code: if i32::from(e.code) == -32000 {
+                                    "agent_error_-32000".to_string()
+                                } else {
+                                    AcpError::SessionNewFailed.code().to_string()
+                                },
+                                reason: sanitize_reason(&e.message),
                             },
                         )
                         .await;
@@ -1293,12 +1276,20 @@ async fn run_client_inner(
                     }
                     let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
                 }
+                // Text that trailed in after the previous turn ended.
+                *accum_main.lock().unwrap() = ChunkAccum::default();
+                let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);
+                flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let fut = cx.send_request(request).block_task();
                 tokio::pin!(fut);
                 let response = loop {
                     tokio::select! {
                         biased;
                         res = &mut fut => break res,
+                        _ = flush_tick.tick() => {
+                            let blocks = accum_main.lock().unwrap().take_dirty();
+                            send_blocks(blocks, false, &tx_main).await;
+                        }
                         _ = tokio::time::sleep_until(
                             cancel_deadline.unwrap_or_else(|| {
                                 tokio::time::Instant::now() + Duration::from_secs(86400)

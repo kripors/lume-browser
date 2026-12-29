@@ -2659,6 +2659,7 @@ impl Shared {
                 let client = {
                     let mut state = self.0.lock().unwrap();
                     state.acp_runs.reset();
+                    state.last_failed_prompt = None;
                     state.acp_client.take()
                 };
                 // Graceful group shutdown on the client task (stdin
@@ -2722,6 +2723,9 @@ impl Shared {
     fn retry_last_prompt(&self) {
         let stored = self.0.lock().unwrap().last_failed_prompt.clone();
         let Some((prompt_text, kind)) = stored else {
+            self.emit_panel(&super::panel_ipc::PanelEvent::TurnFinished {
+                stop_reason: "nothing_to_retry".into(),
+            });
             return;
         };
         let (hub, socket, runtime, window_arc) = {
@@ -2738,6 +2742,8 @@ impl Shared {
         };
         if self.prompt_agent(&hub, &socket, &runtime, window_arc, prompt_text, kind) {
             self.0.lock().unwrap().last_failed_prompt = None;
+        } else {
+            self.emit_error("connection_lost", None);
         }
     }
 
@@ -3103,6 +3109,10 @@ impl Shared {
             // of a newer prompt already sent (e.g. during Stopping).
             let suppress = {
                 let mut state = self.0.lock().unwrap();
+                if matches!(ev, AcpEvent::AgentError { .. }) {
+                    // `Try again` on its card resends this prompt.
+                    state.last_failed_prompt = state.acp_runs.texts.front().cloned();
+                }
                 if terminal {
                     state.acp_runs.on_terminal()
                 } else {
@@ -3159,10 +3169,9 @@ impl Shared {
                     complete,
                     nodes,
                 },
-                AcpEvent::StartingPhase { text, .. } => super::panel_ipc::PanelEvent::SystemLine {
-                    text,
-                    allow_line_id: None,
-                },
+                AcpEvent::StartingPhase { text, .. } => {
+                    super::panel_ipc::PanelEvent::StartingPhase { text }
+                }
                 AcpEvent::TurnFinished { stop_reason, .. } => {
                     super::panel_ipc::PanelEvent::TurnFinished { stop_reason }
                 }

@@ -21,6 +21,8 @@ Modes (--mode or FAKE_ACP_MODE):
   flood             emit 2000 chunks then end_turn
   crash-grandchild  spawn a grandchild then exit without answering
   stubborn          stream, then ignore stdin EOF and SIGTERM
+  split-tool        text, a tool_call notification, a pause, more text
+  auth-error        every prompt gets Authentication required
 
 Everything the tests inspect goes to --log / FAKE_ACP_LOG as JSON lines.
 """
@@ -338,6 +340,28 @@ def handle_prompt(req_id, session_id):
         send_chunk(session_id, "Hello ")
         send_chunk(session_id, "world")
         send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "split-tool":
+        send_chunk(session_id, "Hello ")
+        send_chunk(session_id, "there")
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "t1",
+                        "title": "act",
+                    },
+                },
+            }
+        )
+        time.sleep(0.5)
+        send_chunk(session_id, "after")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "auth-error":
+        send_error(req_id, -32000, "Authentication required")
     elif MODE == "flood":
         for i in range(2000):
             send_chunk(session_id, str(i))

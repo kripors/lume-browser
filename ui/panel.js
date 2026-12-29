@@ -68,13 +68,15 @@ function insertBySeq(el, seq) {
     return;
   }
   el.dataset.seq = String(seq);
-  let after = null;
+  // Only a later event goes above: user messages and system lines carry
+  // no sequence and keep their place.
   for (const child of messagesEl.children) {
-    const s = child.dataset ? child.dataset.seq : null;
-    if (s != null && Number(s) < seq) after = child;
+    if (child.dataset.seq && Number(child.dataset.seq) > seq) {
+      child.before(el);
+      return;
+    }
   }
-  if (after) after.after(el);
-  else messagesEl.appendChild(el);
+  messagesEl.appendChild(el);
 }
 
 // ---- small DOM helpers (no markup parsing anywhere) ----
@@ -215,6 +217,26 @@ function buildNode(node, parent) {
   parent.appendChild(el);
 }
 
+// Text for Copy: one blank line between blocks, one line per list item
+// or table row. Never read from the DOM, which also holds buttons.
+function plainText(nodes) {
+  const inline = new Set(["text", "code", "strong", "em", "a", "td", "th"]);
+  const lines = (list) => {
+    let out = "";
+    for (const node of list || []) {
+      if (inline.has(node.t)) {
+        out += plainOf(node);
+        if (node.t === "td" || node.t === "th") out += "\t";
+      } else {
+        const body = node.t === "pre" ? node.text || "" : lines(node.c);
+        out += (out && !out.endsWith("\n") ? "\n" : "") + body.replace(/[\t\n]+$/, "") + "\n";
+      }
+    }
+    return out;
+  };
+  return (nodes || []).map((n) => lines([n]).trimEnd()).join("\n\n");
+}
+
 function plainOf(node) {
   let out = "";
   if (node.t === "code" && node.text) out += node.text;
@@ -280,10 +302,10 @@ function renderAssistant(event) {
     const content = document.createElement("div");
     content.className = "agent-content";
     turn.appendChild(content);
-    const copyBtn = makeCopyButton("Copy message", () => content.textContent);
+    const copyBtn = makeCopyButton("Copy message", () => plainText(agentBlocks.get(event.message_id).nodes));
     turn.appendChild(copyBtn);
     insertBySeq(turn, event.seq);
-    block = { turn, content, copyBtn, complete: false, json: "" };
+    block = { turn, content, copyBtn, complete: false, json: "", nodes: [] };
     agentBlocks.set(event.message_id, block);
   }
   const json = JSON.stringify(event.nodes);
@@ -292,6 +314,7 @@ function renderAssistant(event) {
     block.content.textContent = "";
     buildNodes(event.nodes && event.nodes.c, block.content);
     block.json = json;
+    block.nodes = (event.nodes && event.nodes.c) || [];
     restoreSelection(block.content, offsets);
   }
   block.complete = !!event.complete;
@@ -398,6 +421,7 @@ function renderErrorCard(event) {
     if (wasCrash) {
       send({ type: "restart_agent" });
     } else {
+      setRunning(true);
       showThinking();
       send({ type: "retry_last" });
     }
@@ -661,6 +685,7 @@ function sendMessage() {
   const text = inputEl.value;
   if (!text.trim()) return;
   if (gateWaiting) return;
+  removeErrorCard();
   appendUserBubble(text, chipLabel);
   inputEl.value = "";
   setStuck(true);
@@ -704,7 +729,12 @@ window.__lume_receive = (event) => {
       appendStatus("New conversation started.", false);
       break;
     case "starting_phase":
-      showStarting(event.text || "");
+      if (event.text) {
+        showStarting(event.text);
+      } else {
+        clearStarting();
+        if (running && !stopping) showThinking();
+      }
       break;
     case "error_card":
       renderErrorCard(event);

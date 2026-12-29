@@ -1191,6 +1191,57 @@ fn acp_shutdown_kills_grandchild_group() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Text before a page action shows while the action runs, text after it
+/// is a separate block, and no block id returns in the next process.
+#[test]
+fn acp_text_splits_at_page_action_and_shows_during_a_pause() {
+    let blocks_of_one_process = || {
+        let dir = short_dir("split");
+        let rt = runtime();
+        let client = AcpClient::new(
+            rt.handle(),
+            fake_def("split-tool", &dir.join("fake.log"), 0),
+            test_config(&dir),
+        );
+        assert!(client.prompt("hello"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut streamed = Vec::new();
+        let mut complete = Vec::new();
+        loop {
+            assert!(Instant::now() < deadline);
+            match client.recv_timeout(Duration::from_secs(15)).unwrap() {
+                AcpEvent::AssistantMarkdown {
+                    message_id,
+                    complete: done,
+                    nodes,
+                    ..
+                } => {
+                    let text = crate::acp::markdown::plain_text_of(&nodes);
+                    if done { &mut complete } else { &mut streamed }.push((message_id, text));
+                }
+                AcpEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+        (streamed, complete)
+    };
+    let (streamed, complete) = blocks_of_one_process();
+    assert!(
+        streamed.iter().any(|(_, t)| t == "Hello there"),
+        "{streamed:?}"
+    );
+    let texts: Vec<&str> = complete.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts, ["Hello there", "after"]);
+    assert_ne!(complete[0].0, complete[1].0);
+    let (_, next) = blocks_of_one_process();
+    assert!(
+        next.iter()
+            .all(|(id, _)| complete.iter().all(|(c, _)| c != id))
+    );
+}
+
 /// Closing the last window starts the graceful shutdown and then quits
 /// at once: the runtime drops the task before it reached SIGKILL.
 #[test]

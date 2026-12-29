@@ -85,16 +85,14 @@ pub(crate) fn plain_text_of(v: &serde_json::Value) -> String {
 
 fn push_child(children: &mut Vec<serde_json::Value>, v: serde_json::Value) {
     // Merge adjacent text nodes so streaming re-parses stay small.
+    // Appends in place: a long paragraph arrives as many small events.
     if v.get("t").and_then(|t| t.as_str()) == Some("text")
+        && let Some(more) = v.get("text").and_then(|t| t.as_str())
         && let Some(last) = children.last_mut()
         && last.get("t").and_then(|t| t.as_str()) == Some("text")
-        && let Some(existing) = last
-            .get("text")
-            .and_then(|t| t.as_str())
-            .map(str::to_string)
-        && let Some(b) = v.get("text").and_then(|t| t.as_str()).map(str::to_string)
+        && let Some(serde_json::Value::String(existing)) = last.get_mut("text")
     {
-        last["text"] = serde_json::Value::String(format!("{existing}{b}"));
+        existing.push_str(more);
         return;
     }
     children.push(v);
