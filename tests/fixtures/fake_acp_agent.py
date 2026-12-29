@@ -18,6 +18,7 @@ Modes (--mode or FAKE_ACP_MODE):
   hang-init         never answer initialize (stays pending)
   flood             emit 2000 chunks then end_turn
   crash-grandchild  spawn a grandchild then exit without answering
+  stubborn          stream, then ignore stdin EOF and SIGTERM
 
 Everything the tests inspect goes to --log / FAKE_ACP_LOG as JSON lines.
 """
@@ -26,6 +27,7 @@ import argparse
 import json
 import os
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -235,6 +237,8 @@ mcp_servers = []
 
 def main():
     global mcp_servers
+    if MODE == "stubborn":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     log(
         "spawn",
         pid=os.getpid(),
@@ -249,6 +253,9 @@ def main():
         msg = read_message()
         if msg is None:
             log("stdin_eof", pid=os.getpid())
+            if MODE == "stubborn":
+                while True:
+                    time.sleep(1)
             return
         method = msg.get("method")
         req_id = msg.get("id")
@@ -333,7 +340,7 @@ def handle_prompt(req_id, session_id):
         for i in range(2000):
             send_chunk(session_id, str(i))
         send_result(req_id, {"stopReason": "end_turn"})
-    elif MODE == "stream":
+    elif MODE in ("stream", "stubborn"):
         send_chunk(session_id, "Hello ")
         send_chunk(session_id, "world")
         send_result(req_id, {"stopReason": "end_turn"})

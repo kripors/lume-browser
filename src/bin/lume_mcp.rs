@@ -455,7 +455,7 @@ fn spawn_stdin_watcher(shutdown: Arc<tokio::sync::Notify>) {
                     revents: 0,
                 };
                 loop {
-                    let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
                     if rc < 0 {
                         break;
                     }
@@ -463,6 +463,8 @@ fn spawn_stdin_watcher(shutdown: Arc<tokio::sync::Notify>) {
                         fire_shutdown(&shutdown);
                         return;
                     }
+                    // Unread input keeps poll ready: let rmcp read it.
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
             #[cfg(not(unix))]

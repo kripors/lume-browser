@@ -1134,6 +1134,44 @@ fn acp_shutdown_kills_grandchild_group() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Closing the last window starts the graceful shutdown and then quits
+/// at once: the runtime drops the task before it reached SIGKILL.
+#[test]
+fn acp_quit_during_graceful_shutdown_leaves_no_agent() {
+    let dir = short_dir("quitmid");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def("stubborn", &log, 0),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    wait_for(&client, Duration::from_secs(15));
+    let leader = client.pid().expect("leader");
+    client.shutdown();
+    drop(client);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(rt);
+    // The unreaped child of this process stays a zombie; running is the bug.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let running = || {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &leader.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+    while running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let survived = running();
+    unsafe { libc::kill(-(leader as i32), libc::SIGKILL) };
+    assert!(!survived, "agent {leader} outlived Lume");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn acp_stop_while_starting_then_new_client_works() {
     let dir = short_dir("starthang");

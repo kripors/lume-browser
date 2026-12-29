@@ -376,9 +376,13 @@ fn leader_exited_no_reap(pid: u32) -> bool {
                 libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
             )
         };
-        // rc == 0: exit reported (still unreaped). ECHILD: already
-        // reaped/gone, so the leader is certainly not running.
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+        // WNOHANG also returns 0 for a running child, with si_pid 0.
+        // ECHILD: already reaped, so the leader is not running.
+        if rc == 0 {
+            unsafe { info.si_pid() != 0 }
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+        }
     }
     #[cfg(not(unix))]
     {
@@ -478,7 +482,10 @@ impl Default for ProcessGroupGuard {
 }
 
 impl Drop for ProcessGroupGuard {
+    /// Last owner gone. A graceful shutdown that finished has disarmed
+    /// the guard; one cut short (quit drops the runtime) has not.
     fn drop(&mut self) {
+        self.state.lock().unwrap().graceful = false;
         self.kill_now();
     }
 }

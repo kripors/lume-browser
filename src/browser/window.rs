@@ -509,6 +509,12 @@ impl AcpRunTracker {
         }
     }
 
+    /// A newer prompt waits behind the running one, so text arriving
+    /// now belongs to the older, stopped turn.
+    fn is_stale_text(&self) -> bool {
+        self.sent - self.done > 1
+    }
+
     fn reset(&mut self) {
         self.sent = 0;
         self.done = 0;
@@ -2485,7 +2491,14 @@ impl Shared {
             }
             // A late end from an older turn must not flip the panel out
             // of a newer prompt already sent (e.g. during Stopping).
-            let suppress = terminal && self.0.lock().unwrap().acp_runs.on_terminal();
+            let suppress = {
+                let mut state = self.0.lock().unwrap();
+                if terminal {
+                    state.acp_runs.on_terminal()
+                } else {
+                    state.acp_runs.is_stale_text()
+                }
+            };
             if fresh_process {
                 self.0.lock().unwrap().acp_runs.new_line_pending = true;
             }
@@ -3729,9 +3742,12 @@ mod tests {
         let mut tracker = AcpRunTracker::default();
         tracker.on_send("one".into());
         // Second prompt sent during Stopping, before turn 1 ends.
+        assert!(!tracker.is_stale_text());
         tracker.on_send("two".into());
+        assert!(tracker.is_stale_text());
         // Turn 1's late end: suppressed (turn 2 outstanding).
         assert!(tracker.on_terminal());
+        assert!(!tracker.is_stale_text());
         assert!(!tracker.new_line_pending);
         tracker.new_line_pending = true;
         // Turn 2's end: delivered; nothing left over.
