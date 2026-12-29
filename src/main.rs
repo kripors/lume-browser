@@ -240,10 +240,32 @@ fn main() -> Result<()> {
             .unwrap_or(ControlFlow::Wait);
 
         if matches!(event, Event::LoopDestroyed) {
-            // The process exits without dropping this closure: drop the
-            // windows first (each Drop kills its agent group and revokes
-            // its conversation), then the bridge (socket + external.json
-            // removal), then the runtime. Quit must not hang.
+            // Quit paths: Cmd+Q (muda predefined Quit -> NSApp
+            // terminate -> tao runs LoopDestroyed), last window closed
+            // (CloseRequested/poll-close remove it and set Exit, which
+            // also lands here). The process exits without dropping
+            // this closure, and the runtime dies with it, so first
+            // synchronously SIGTERM every recorded agent group, wait
+            // at most 500 ms in total, then SIGKILL survivors — no
+            // tokio wait on this thread, no hang if an agent ignores
+            // SIGTERM, however many windows exist. Only pgids Lume
+            // recorded at spawn are signalled (0/1/own refused inside).
+            // A non-owner second instance holds no clients, so it
+            // signals nothing. SIGTERM to Lume itself runs no cleanup:
+            // the process dies, every pipe/socket closes, and agents
+            // exit on stdin EOF (kill -9 evidence: groups empty).
+            let guards: Vec<_> = windows.iter().filter_map(|w| w.agent_guard()).collect();
+            let pgids: Vec<i32> = guards.iter().map(|g| g.pgid()).collect();
+            crate::acp::client::terminate_groups_sync(
+                &pgids,
+                std::time::Duration::from_millis(500),
+            );
+            for guard in &guards {
+                guard.disarm();
+            }
+            // Then drop windows (each Drop shuts its client down and
+            // revokes its conversation), the bridge (socket +
+            // external.json removal), then the runtime.
             windows.clear();
             bridge_server = None;
             acp_runtime = None;
