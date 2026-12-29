@@ -1811,6 +1811,13 @@ mod tests {
     }
 
     fn fake_server(slow_ms: u64) -> (BridgeServer, Arc<FakeState>, PathBuf) {
+        fake_server_with_hello(slow_ms, Duration::from_millis(300))
+    }
+
+    fn fake_server_with_hello(
+        slow_ms: u64,
+        hello_timeout: Duration,
+    ) -> (BridgeServer, Arc<FakeState>, PathBuf) {
         let state = Arc::new(FakeState {
             tabs: Mutex::new(vec![
                 BridgeTabInfo {
@@ -1841,7 +1848,7 @@ mod tests {
                 state: state.clone(),
             }),
             sock.clone(),
-            Duration::from_millis(300),
+            hello_timeout,
         )
         .unwrap();
         *state.hub.lock().unwrap() = Some(server.conversation_hub());
@@ -2916,18 +2923,20 @@ mod tests {
     }
 
     fn token_from_fake_log(log: &std::path::Path) -> String {
+        // Latest session_new wins (new-conversation test reads token2).
         let body = std::fs::read_to_string(log).unwrap();
+        let mut found = None;
         for line in body.lines() {
             let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
             if v["event"] == "session_new" {
                 for e in v["mcpServers"][0]["env"].as_array().unwrap() {
                     if e["name"] == "LUME_BRIDGE_TOKEN" {
-                        return e["value"].as_str().unwrap().to_string();
+                        found = Some(e["value"].as_str().unwrap().to_string());
                     }
                 }
             }
         }
-        panic!("no token in fake log {log:?}");
+        found.unwrap_or_else(|| panic!("no token in fake log {log:?}"))
     }
 
     fn hello_ok(sock: &std::path::Path, token: &str) -> bool {
@@ -2970,6 +2979,7 @@ mod tests {
                     bridge_token: "unused".to_string(),
                     lume_mcp_path: Some(lume_mcp),
                     hub: Some(server.conversation_hub()),
+                    wake: None,
                 },
             );
             assert!(client.prompt("hello"));
@@ -3010,6 +3020,164 @@ mod tests {
             drop(server);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    fn hub_client(
+        server: &BridgeServer,
+        sock: &std::path::Path,
+        dir: &std::path::Path,
+        mode: &str,
+    ) -> (tokio::runtime::Runtime, crate::acp::client::AcpClient) {
+        use crate::acp::client::{AcpClient, AcpConfig};
+        let exe = std::env::current_exe().unwrap();
+        let lume_mcp = exe.parent().unwrap().parent().unwrap().join("lume-mcp");
+        assert!(lume_mcp.is_file(), "run cargo build --bins first");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = AcpClient::new(
+            rt.handle(),
+            fake_acp_def(mode, &dir.join("fake.log")),
+            AcpConfig {
+                workdir: dir.join("work"),
+                bridge_socket: sock.to_path_buf(),
+                bridge_token: "unused".to_string(),
+                lume_mcp_path: Some(lume_mcp),
+                hub: Some(server.conversation_hub()),
+                wake: None,
+            },
+        );
+        (rt, client)
+    }
+
+    fn prompt_until_finished(client: &crate::acp::client::AcpClient) {
+        use crate::acp::client::AcpEvent;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(AcpEvent::TurnFinished { .. }) => return,
+                Ok(AcpEvent::AgentExited { code }) => panic!("agent exited: {code}"),
+                Ok(_) => {}
+                Err(e) => panic!("prompt timed out: {e:?}"),
+            }
+        }
+    }
+
+    fn mcp_replies(log: &std::path::Path) -> Vec<Value> {
+        let body = std::fs::read_to_string(log).unwrap();
+        body.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["event"] == "mcp_result")
+            .map(|v| v["reply"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn tool_call_snapshot_on_agent_tab_and_user_tab_click_refused() {
+        // Agent tab: create + snapshot through real lume-mcp completes.
+        // (Generous hello timeout: real lume-mcp startup under parallel
+        // test load can exceed the usual 300 ms fake-server deadline.)
+        {
+            let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
+            let dir = PathBuf::from("/tmp").join(format!(
+                "lbt{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (rt, client) = hub_client(&server, &sock, &dir, "tool-call");
+            assert!(client.prompt("look"));
+            prompt_until_finished(&client);
+            let replies = mcp_replies(&dir.join("fake.log"));
+            assert_eq!(replies.len(), 2, "create+snapshot: {replies:?}");
+            for reply in &replies {
+                assert!(reply.get("error").is_none(), "mcp reply error: {reply}");
+            }
+            let snapshot = serde_json::to_string(&replies[1]).unwrap();
+            assert!(snapshot.contains("nodes"), "snapshot result: {snapshot}");
+            assert!(
+                state
+                    .tabs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|t| !t.owner.is_user()),
+                "agent tab created"
+            );
+            drop(client);
+            drop(rt);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // User tab: changing call refused approval_required, zero evals.
+        {
+            let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
+            let dir = PathBuf::from("/tmp").join(format!(
+                "lbt{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (rt, client) = hub_client(&server, &sock, &dir, "tool-call-user-click");
+            assert!(client.prompt("click"));
+            prompt_until_finished(&client);
+            let replies = mcp_replies(&dir.join("fake.log"));
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            let wire = serde_json::to_string(&replies[0]).unwrap();
+            assert!(wire.contains("approval_required"), "reply: {wire}");
+            assert!(state.evals.lock().unwrap().is_empty(), "zero page ops");
+            drop(client);
+            drop(rt);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn new_conversation_drops_process_revokes_token_fresh_session() {
+        let (server, _state, sock) = fake_server(0);
+        let dir = PathBuf::from("/tmp").join(format!(
+            "lbn{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("fake.log");
+        let (rt, client1) = hub_client(&server, &sock, &dir, "stream");
+        assert!(client1.prompt("first"));
+        prompt_until_finished(&client1);
+        let token1 = token_from_fake_log(&log);
+        let pid1 = client1.pid().expect("spawned");
+        drop(client1);
+        // Old process group dead.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let gone = unsafe { libc::kill(pid1 as i32, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if gone {
+                break;
+            }
+            assert!(Instant::now() < deadline, "old agent {pid1} survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!hello_ok(&sock, &token1), "old token revoked");
+        // Fresh client + conversation: second session/new, new token.
+        let (rt2, client2) = hub_client(&server, &sock, &dir, "stream");
+        assert!(client2.prompt("second"));
+        prompt_until_finished(&client2);
+        let token2 = token_from_fake_log(&log);
+        assert_ne!(token1, token2, "fresh token minted");
+        assert!(hello_ok(&sock, &token2), "new token authenticates");
+        let spawns = {
+            let body = std::fs::read_to_string(&log).unwrap();
+            body.lines()
+                .filter(|l| l.contains("\"event\": \"spawn\""))
+                .count()
+        };
+        assert_eq!(
+            spawns, 2,
+            "exactly two agent processes over both conversations"
+        );
+        drop(client2);
+        drop(rt2);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

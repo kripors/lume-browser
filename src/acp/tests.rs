@@ -70,6 +70,7 @@ fn test_config(dir: &Path) -> AcpConfig {
         bridge_token: "test-token".to_string(),
         lume_mcp_path: Some(lume_mcp_exe()),
         hub: None,
+        wake: None,
     }
 }
 
@@ -890,6 +891,55 @@ fn permission_hostile_fake_cancelled_and_selected() {
     let lume = &outcomes[1]["result"];
     assert_eq!(lume["outcome"]["outcome"], "selected", "{lume}");
     assert_eq!(lume["outcome"]["optionId"], "once-lume", "{lume}");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_stop_during_ignore_cancel_following_prompt_completes() {
+    use crate::browser::bridge::ConversationHub;
+    let dir = short_dir("stopfollow");
+    let log = dir.join("fake.log");
+    let hub = ConversationHub::default();
+    let mut cfg = test_config(&dir);
+    cfg.hub = Some(hub.clone());
+    let rt = runtime();
+    let client = AcpClient::new(rt.handle(), fake_def("ignore-cancel", &log, 0), cfg);
+    let conversation = client.conversation().unwrap();
+    assert!(client.prompt("first"));
+    // Wait for the first chunk, then Stop.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::AgentChunk(text)) => {
+                assert_eq!(text, "working ");
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => panic!("ignore-cancel: {e:?}"),
+        }
+    }
+    assert!(client.cancel());
+    assert!(
+        hub.active_turn(conversation).is_none(),
+        "composer usable at once: turn cleared by Stop"
+    );
+    assert!(
+        client.prompt("second"),
+        "following prompt accepted on a fresh turn"
+    );
+    let mut finished = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while finished < 2 && Instant::now() < deadline {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::TurnFinished { .. }) => finished += 1,
+            Ok(_) => {}
+            Err(e) => panic!("waiting for finishes: {e:?} (finished={finished})"),
+        }
+    }
+    assert_eq!(finished, 2, "both prompts complete");
+    assert!(hub.active_turn(conversation).is_none());
     drop(client);
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);

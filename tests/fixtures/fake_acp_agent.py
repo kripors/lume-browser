@@ -111,6 +111,10 @@ def send_cancel_wait(seconds):
 
 
 def call_mcp(server, tool_name, arguments):
+    return call_mcp_calls(server, [(tool_name, arguments)])
+
+
+def call_mcp_calls(server, calls):
     command = [server["command"]] + list(server.get("args", []))
     env = os.environ.copy()
     for item in server.get("env", []):
@@ -153,31 +157,33 @@ def call_mcp(server, tool_name, arguments):
             if msg.get("id") == 1:
                 init_reply = msg
                 break
-        call = {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": tool_name, "arguments": arguments},
-        }
-        proc.stdin.write(json.dumps(call) + "\n")
-        proc.stdin.flush()
         reply = None
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            readable, _, _ = select.select([proc.stdout], [], [], 1.0)
-            if not readable:
-                continue
-            line = proc.stdout.readline()
-            if not line:
-                break
-            try:
-                msg = json.loads(line)
-            except Exception:
-                continue
-            if msg.get("id") == 2:
-                reply = msg
-                break
-        log("mcp_result", init=init_reply, reply=reply)
+        for call_id, (tool_name, arguments) in enumerate(calls, start=2):
+            call = {
+                "jsonrpc": "2.0",
+                "id": call_id,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            }
+            proc.stdin.write(json.dumps(call) + "\n")
+            proc.stdin.flush()
+            reply = None
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                readable, _, _ = select.select([proc.stdout], [], [], 1.0)
+                if not readable:
+                    continue
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if msg.get("id") == call_id:
+                    reply = msg
+                    break
+            log("mcp_result", init=init_reply, reply=reply)
         return reply
     finally:
         try:
@@ -217,7 +223,11 @@ def request_permission(req_id, session_id, tool_call, options):
             log("method", method="session/cancel")
 
 
+mcp_servers = []
+
+
 def main():
+    global mcp_servers
     log(
         "spawn",
         pid=os.getpid(),
@@ -328,7 +338,19 @@ def handle_prompt(req_id, session_id):
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "tool-call":
         if mcp_servers:
-            call_mcp(mcp_servers[0], "snapshot", {})
+            call_mcp_calls(
+                mcp_servers[0],
+                [("create_tab", {}), ("snapshot", {})],
+            )
+        send_chunk(session_id, "tool done")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "tool-call-user-click":
+        if mcp_servers:
+            call_mcp(
+                mcp_servers[0],
+                "click",
+                {"tab": 1, "ref": "e1"},
+            )
         send_chunk(session_id, "tool done")
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "hostile-permission":
