@@ -124,7 +124,7 @@ fn recv_error(client: &AcpClient) -> (String, Option<String>) {
     loop {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(AcpEvent::StartingPhase { .. }) => continue,
-            Ok(AcpEvent::AgentError { code, reason }) => return (code, reason),
+            Ok(AcpEvent::AgentError { code, reason, .. }) => return (code, reason),
             other => panic!("expected AgentError, got {other:?}"),
         }
     }
@@ -399,7 +399,7 @@ fn acp_crash_mid_turn_reports_agent_exited() {
                 saw_chunk = true;
             }
             Ok(AcpEvent::StartingPhase { .. }) => {}
-            Ok(AcpEvent::AgentExited { code }) => {
+            Ok(AcpEvent::AgentExited { code, .. }) => {
                 assert_eq!(code, "connection_lost");
                 saw_exit = true;
             }
@@ -1003,7 +1003,7 @@ fn acp_stop_during_ignore_cancel_following_prompt_completes() {
     while finished + stopped < 2 && Instant::now() < deadline {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(AcpEvent::TurnFinished { .. }) => finished += 1,
-            Ok(AcpEvent::TurnStopped { killed }) => {
+            Ok(AcpEvent::TurnStopped { killed, .. }) => {
                 assert!(!killed, "agent ended the turn itself within escalation");
                 stopped += 1;
             }
@@ -1089,7 +1089,7 @@ fn acp_cooperative_cancel_turn_stopped_session_continues() {
     let mut stopped = false;
     while !stopped && Instant::now() < deadline {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(AcpEvent::TurnStopped { killed }) => {
+            Ok(AcpEvent::TurnStopped { killed, .. }) => {
                 assert!(!killed, "cooperative agent keeps its process");
                 stopped = true;
             }
@@ -1150,7 +1150,7 @@ fn acp_ignore_cancel_escalation_kills_group() {
     let mut killed = false;
     while !killed && Instant::now() < deadline {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(AcpEvent::TurnStopped { killed: k }) => killed = k,
+            Ok(AcpEvent::TurnStopped { killed: k, .. }) => killed = k,
             Ok(AcpEvent::AgentExited { .. }) => panic!("escalation reports TurnStopped"),
             Ok(_) => {}
             Err(e) => panic!("{e:?}"),

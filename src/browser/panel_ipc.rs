@@ -9,6 +9,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PanelCommand {
+    /// Link click in agent text: host validates http/https and opens
+    /// a new user tab. The panel never navigates itself.
+    OpenUserTab {
+        url: String,
+    },
+    /// Restart the agent after a crash (new conversation, D-03 reset).
+    RestartAgent,
+    /// Retry the last failed launch/prompt once.
+    RetryLast,
+    /// Dismiss the error card (host keeps no card state; for symmetry).
+    DismissError,
     /// panel.js finished loading and can receive events.
     Ready,
     SendMessage {
@@ -34,9 +45,18 @@ pub enum PanelCommand {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PanelEvent {
     AssistantMarkdown {
+        seq: u64,
         message_id: String,
         complete: bool,
         nodes: serde_json::Value,
+    },
+    /// Bridge tool line (host-mapped phrase; never tool arguments).
+    ToolLine {
+        seq: u64,
+        call_id: u64,
+        phrase: String,
+        done_phrase: String,
+        state: String,
     },
     TurnFinished {
         stop_reason: String,
@@ -81,6 +101,10 @@ pub enum PanelEvent {
     SystemLine {
         text: String,
         allow_line_id: Option<u64>,
+    },
+    /// Host confirmed an "Allow this tab" line: its button disappears.
+    AllowTabConfirmed {
+        line_id: u64,
     },
     /// Live context chip label for the next message (D-04).
     ChipState {
@@ -128,6 +152,7 @@ mod tests {
         );
         assert_eq!(parse_panel_command("not json"), None);
         let wire = serde_json::to_string(&PanelEvent::AssistantMarkdown {
+            seq: 7,
             message_id: "msg-1".to_string(),
             complete: true,
             nodes: serde_json::json!({"t":"root","c":[]}),

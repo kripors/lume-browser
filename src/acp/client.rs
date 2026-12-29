@@ -33,16 +33,20 @@ use crate::browser::bridge::{ConversationHub, ConversationId, TurnKind};
 pub enum AcpEvent {
     /// Accumulated agent text re-parsed host-side into a node tree
     /// (panel never sees raw agent HTML). `complete` at turn end.
+    /// `seq` is stamped at send (shared with bridge tool lines).
     AssistantMarkdown {
+        seq: u64,
         message_id: String,
         complete: bool,
         nodes: serde_json::Value,
     },
     /// Host-visible agent-start phase line (Finding/Starting/Waiting).
     StartingPhase {
+        seq: u64,
         text: String,
     },
     TurnFinished {
+        seq: u64,
         stop_reason: String,
     },
     /// Stop ended the turn host-side. `killed` is true when the agent
@@ -50,17 +54,45 @@ pub enum AcpEvent {
     /// terminated the whole process group (shared with the crash path:
     /// revoked, next prompt is a new process/conversation).
     TurnStopped {
+        seq: u64,
         killed: bool,
     },
     AgentExited {
+        seq: u64,
         code: String,
     },
     AgentError {
+        seq: u64,
         code: String,
         /// The agent's own sanitized reason (plain text, cut at 280
         /// chars) when it sent one; never SDK/local error text.
         reason: Option<String>,
     },
+}
+
+impl AcpEvent {
+    pub fn seq(&self) -> u64 {
+        match self {
+            AcpEvent::AssistantMarkdown { seq, .. }
+            | AcpEvent::StartingPhase { seq, .. }
+            | AcpEvent::TurnFinished { seq, .. }
+            | AcpEvent::TurnStopped { seq, .. }
+            | AcpEvent::AgentExited { seq, .. }
+            | AcpEvent::AgentError { seq, .. } => *seq,
+        }
+    }
+
+    fn stamp(&mut self) {
+        let seq = crate::browser::bridge::next_panel_seq();
+        match self {
+            AcpEvent::AssistantMarkdown { seq: s, .. }
+            | AcpEvent::StartingPhase { seq: s, .. }
+            | AcpEvent::TurnFinished { seq: s, .. }
+            | AcpEvent::TurnStopped { seq: s, .. }
+            | AcpEvent::AgentExited { seq: s, .. }
+            | AcpEvent::AgentError { seq: s, .. } => *s = seq,
+        }
+    }
 }
 
 /// D-04: the active tab's kind is decided host-side, never by the panel.
@@ -204,6 +236,7 @@ async fn flush_final(accum: &Arc<std::sync::Mutex<ChunkAccum>>, tx: &EventTx) {
         send_reliable_async(
             tx,
             AcpEvent::AssistantMarkdown {
+                seq: 0,
                 message_id,
                 complete: true,
                 nodes: markdown_to_nodes(&text),
@@ -254,7 +287,8 @@ impl EventTx {
 
     /// Blocking send for the few pre-spawn error emits (channel cannot
     /// be full then: no event has been sent yet).
-    fn send_blocking(&self, event: AcpEvent) {
+    fn send_blocking(&self, mut event: AcpEvent) {
+        event.stamp();
         if self.inner.send(event).is_ok() {
             self.wake();
         }
@@ -263,6 +297,7 @@ impl EventTx {
 
 async fn send_reliable_async(events: &EventTx, event: AcpEvent) {
     let mut event = event;
+    event.stamp();
     loop {
         match events.inner.try_send(event) {
             Ok(()) => {
@@ -967,6 +1002,7 @@ async fn run_client_inner(
     };
     let emit_error = |code: AcpError| {
         events.send_blocking(AcpEvent::AgentError {
+            seq: 0,
             code: code.code().to_string(),
             reason: None,
         });
@@ -981,6 +1017,7 @@ async fn run_client_inner(
         }
     };
     events.send_blocking(AcpEvent::StartingPhase {
+        seq: 0,
         text: format!(
             "Finding {}…",
             def.command.first().map(String::as_str).unwrap_or("")
@@ -1053,6 +1090,7 @@ async fn run_client_inner(
         return;
     };
     events.send_blocking(AcpEvent::StartingPhase {
+        seq: 0,
         text: format!("Starting {}…", def.display_name),
     });
     let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
@@ -1077,11 +1115,7 @@ async fn run_client_inner(
                     && let ContentBlock::Text(text) = chunk.content
                 {
                     let message_id = chunk.message_id.map(|m| m.0.to_string());
-                    let (id, due) = {
-                        let mut acc = accum_notif.lock().unwrap();
-                        let r = acc.push(message_id, &text.text);
-                        r
-                    };
+                    let (id, due) = accum_notif.lock().unwrap().push(message_id, &text.text);
                     if due {
                         let snapshot = accum_notif.lock().unwrap().text_of(&id);
                         if let Some(text) = snapshot {
@@ -1089,6 +1123,7 @@ async fn run_client_inner(
                             send_reliable_async(
                                 &tx_notif,
                                 AcpEvent::AssistantMarkdown {
+                                    seq: 0,
                                     message_id: id,
                                     complete: false,
                                     nodes: markdown_to_nodes(&text),
@@ -1141,6 +1176,7 @@ async fn run_client_inner(
                     send_reliable_async(
                         &tx_main,
                         AcpEvent::AgentExited {
+                            seq: 0,
                             code: AcpError::ConnectionLost.code().to_string(),
                         },
                     )
@@ -1149,6 +1185,7 @@ async fn run_client_inner(
                     send_reliable_async(
                         &tx_main,
                         AcpEvent::AgentError {
+                            seq: 0,
                             code: AcpError::InitializeFailed.code().to_string(),
                             reason: None,
                         },
@@ -1160,6 +1197,7 @@ async fn run_client_inner(
             send_reliable_async(
                 &tx_main,
                 AcpEvent::StartingPhase {
+                    seq: 0,
                     text: format!("Waiting for {display_name_main} to be ready…"),
                 },
             )
@@ -1172,6 +1210,7 @@ async fn run_client_inner(
                         send_reliable_async(
                             &tx_main,
                             AcpEvent::AgentExited {
+                                seq: 0,
                                 code: AcpError::ConnectionLost.code().to_string(),
                             },
                         )
@@ -1180,6 +1219,7 @@ async fn run_client_inner(
                         send_reliable_async(
                             &tx_main,
                             AcpEvent::AgentError {
+                                seq: 0,
                                 code: AcpError::SessionNewFailed.code().to_string(),
                                 reason: None,
                             },
@@ -1212,6 +1252,7 @@ async fn run_client_inner(
                             send_reliable_async(
                                 &tx_main,
                                 AcpEvent::AgentError {
+                                    seq: 0,
                                     code: AcpError::TurnActive.code().to_string(),
                                     reason: None,
                                 },
@@ -1271,7 +1312,7 @@ async fn run_client_inner(
                             flush_final(&accum_main, &tx_main).await;
                             send_reliable_async(
                                 &tx_main,
-                                AcpEvent::TurnStopped { killed: true },
+                                AcpEvent::TurnStopped { seq: 0, killed: true },
                             )
                             .await;
                             return Ok(());
@@ -1320,9 +1361,13 @@ async fn run_client_inner(
                         // never a plain TurnFinished the panel could
                         // mistake for the next turn's end.
                         let ev = if cancel_req {
-                            AcpEvent::TurnStopped { killed: false }
+                            AcpEvent::TurnStopped {
+                                seq: 0,
+                                killed: false,
+                            }
                         } else {
                             AcpEvent::TurnFinished {
+                                seq: 0,
                                 stop_reason: stop_reason_wire(&resp.stop_reason),
                             }
                         };
@@ -1338,6 +1383,7 @@ async fn run_client_inner(
                                 send_reliable_async(
                                     &tx_main,
                                     AcpEvent::AgentExited {
+                                        seq: 0,
                                         code: AcpError::ConnectionLost.code().to_string(),
                                     },
                                 )
@@ -1348,6 +1394,7 @@ async fn run_client_inner(
                         send_reliable_async(
                             &tx_main,
                             AcpEvent::AgentError {
+                                seq: 0,
                                 code: format!("agent_error_{}", e.code.value()),
                                 reason: sanitize_reason(&e.message),
                             },
@@ -1376,6 +1423,7 @@ async fn run_client_inner(
         send_reliable_async(
             &events,
             AcpEvent::AgentExited {
+                seq: 0,
                 code: AcpError::ConnectionLost.code().to_string(),
             },
         )

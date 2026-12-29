@@ -696,6 +696,84 @@ struct GateConv {
     lines: HashMap<u64, GateLine>,
     outcomes: HashMap<u64, (GateDecision, u64)>,
     notifications: VecDeque<GateNotification>,
+    tool_lines: VecDeque<ToolLineEvent>,
+}
+
+/// Shared host sequence for panel-bound events (ACP text and bridge
+/// tool lines): stamped at enqueue in arrival order so the window
+/// drain can merge both streams strictly by it.
+pub(crate) fn next_panel_seq() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One bridge tool call's panel line, emitted at dispatch start
+/// (running) and at outcome (done/failed, refusals included).
+/// Carries only the host-mapped phrase and tab label — never tool
+/// arguments (above all never typed text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLineEvent {
+    pub seq: u64,
+    pub call_id: u64,
+    pub phrase: String,
+    pub done_phrase: String,
+    pub state: ToolLineState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolLineState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// Host phrase mapping by bridge tool name (UI-SPEC Tool Activity).
+/// `{tab}` is the resolved tab label, `{host}` a bare hostname.
+pub fn tool_phrase(tool: &str, done: bool, tab: &str, host: &str) -> Option<String> {
+    let (running, finished) = match tool {
+        "snapshot" | "extract" => (format!("Looking at {tab}"), format!("Looked at {tab}")),
+        "click" => (format!("Clicking in {tab}"), format!("Clicked in {tab}")),
+        "type" => (format!("Typing in {tab}"), format!("Typed in {tab}")),
+        "navigate" => (
+            format!("Opening {host} in {tab}"),
+            format!("Opened {host} in {tab}"),
+        ),
+        "back" => (
+            format!("Going back in {tab}"),
+            format!("Went back in {tab}"),
+        ),
+        "forward" => (
+            format!("Going forward in {tab}"),
+            format!("Went forward in {tab}"),
+        ),
+        "scroll" => (format!("Scrolling in {tab}"), format!("Scrolled in {tab}")),
+        "wait" => (format!("Waiting in {tab}"), format!("Waited in {tab}")),
+        "list_tabs" => ("Listing tabs".into(), "Listed tabs".into()),
+        "create_tab" => ("Opening a new tab".into(), "Opened a new tab".into()),
+        "select_tab" => ("Selecting a tab".into(), "Selected a tab".into()),
+        "close_tab" => ("Closing a tab".into(), "Closed a tab".into()),
+        _ => return None,
+    };
+    Some(if done { finished } else { running })
+}
+
+/// Tab label for a tool line: cleaned title (24 chars), else bare
+/// hostname, prefixed for agent tabs. Never raw page text beyond that.
+fn tool_tab_label(info: &BridgeTabInfo) -> String {
+    let clean = clean_title(&info.title, 24);
+    let mut base = if clean.is_empty() {
+        card_host(&info.url)
+    } else {
+        clean
+    };
+    if base.is_empty() {
+        base = "this tab".into();
+    }
+    if info.owner.is_user() {
+        base
+    } else {
+        format!("Agent tab · {base}")
+    }
 }
 
 /// Question and line ids are unique across conversations: old lines
@@ -1095,6 +1173,7 @@ impl ConversationHub {
             state.answers.clear();
             state.epochs.clear();
             state.lines.clear();
+            state.tool_lines.clear();
         }
         let sessions = self.revoke(conversation);
         if let Some(windows) = self.windows.lock().unwrap().clone() {
@@ -1239,6 +1318,29 @@ impl ConversationHub {
         };
         state.sweep(now);
         state.notifications.drain(..).collect()
+    }
+
+    /// Queue a tool line for the owning window's panel (stamps the
+    /// shared panel sequence) and wake that window's poll loop.
+    pub fn enqueue_tool_line(&self, conversation: ConversationId, mut ev: ToolLineEvent) {
+        ev.seq = next_panel_seq();
+        self.gate
+            .convs
+            .lock()
+            .unwrap()
+            .entry(conversation)
+            .or_default()
+            .tool_lines
+            .push_back(ev);
+        self.gate.wake(conversation);
+    }
+
+    pub fn drain_tool_lines(&self, conversation: ConversationId) -> Vec<ToolLineEvent> {
+        let mut convs = self.gate.convs.lock().unwrap();
+        match convs.get_mut(&conversation) {
+            Some(state) => state.tool_lines.drain(..).collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Run the time-driven sweep now (tests advancing a fake clock).
@@ -2289,6 +2391,85 @@ fn take_admission_after_gate(
     }
 }
 
+struct ToolLineCtx {
+    conversation: ConversationId,
+    call_id: u64,
+    running_phrase: String,
+    done_phrase: String,
+}
+
+/// Resolve the tool-line context at dispatch start (running line
+/// takes its sequence here). Launched panel sessions only; the label
+/// comes from the resolved tab, never from tool arguments beyond a
+/// navigate target's bare hostname.
+fn tool_line_ctx(
+    windows: &Arc<dyn BridgeWindows>,
+    hub: &ConversationHub,
+    kind: SessionKind,
+    req: &Value,
+    current: Option<TabId>,
+    tool: &str,
+) -> Option<ToolLineCtx> {
+    if kind.is_external() {
+        return None;
+    }
+    let needs_tab = matches!(
+        tool,
+        "snapshot"
+            | "extract"
+            | "click"
+            | "type"
+            | "navigate"
+            | "back"
+            | "forward"
+            | "wait"
+            | "scroll"
+    );
+    let no_tab = matches!(
+        tool,
+        "list_tabs" | "create_tab" | "select_tab" | "close_tab"
+    );
+    if !needs_tab && !no_tab {
+        return None;
+    }
+    let conversation = hub.conversation_for(kind.session())?;
+    let mut label = String::new();
+    let mut host = String::new();
+    if needs_tab {
+        let info = resolve_page(windows, kind, req, current)
+            .map(|(_, info)| info)
+            .ok()
+            .or_else(|| {
+                pick_tab(req, current)
+                    .ok()
+                    .and_then(|tab| windows.tabs().into_iter().find(|t| t.id == tab))
+            });
+        label = info
+            .as_ref()
+            .map(tool_tab_label)
+            .unwrap_or_else(|| "this tab".into());
+    }
+    if tool == "navigate" {
+        let url = req
+            .get("args")
+            .and_then(|a| a.get("url"))
+            .and_then(|u| u.as_str())
+            .unwrap_or("");
+        host = card_host(url);
+        if host.is_empty() {
+            host = label.clone();
+        }
+    }
+    let running_phrase = tool_phrase(tool, false, &label, &host)?;
+    let done_phrase = tool_phrase(tool, true, &label, &host)?;
+    Some(ToolLineCtx {
+        conversation,
+        call_id: next_gate_id(),
+        running_phrase,
+        done_phrase,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     windows: &Arc<dyn BridgeWindows>,
@@ -2302,7 +2483,21 @@ fn dispatch(
     inflight: &Arc<AtomicUsize>,
 ) -> (Value, CurrentUpdate) {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
-    match dispatch_inner(
+    let tool = req.get("tool").and_then(|t| t.as_str()).unwrap_or("");
+    let line_ctx = tool_line_ctx(windows, hub, kind, req, current, tool);
+    if let Some(ctx) = &line_ctx {
+        hub.enqueue_tool_line(
+            ctx.conversation,
+            ToolLineEvent {
+                seq: 0,
+                call_id: ctx.call_id,
+                phrase: ctx.running_phrase.clone(),
+                done_phrase: ctx.done_phrase.clone(),
+                state: ToolLineState::Running,
+            },
+        );
+    }
+    let inner = dispatch_inner(
         windows,
         limiter,
         live_sessions,
@@ -2312,7 +2507,25 @@ fn dispatch(
         current,
         generation,
         inflight,
-    ) {
+    );
+    if let Some(ctx) = &line_ctx {
+        let (phrase, state) = if inner.is_ok() {
+            (ctx.done_phrase.clone(), ToolLineState::Done)
+        } else {
+            (ctx.done_phrase.clone(), ToolLineState::Failed)
+        };
+        hub.enqueue_tool_line(
+            ctx.conversation,
+            ToolLineEvent {
+                seq: 0,
+                call_id: ctx.call_id,
+                phrase,
+                done_phrase: ctx.done_phrase.clone(),
+                state,
+            },
+        );
+    }
+    match inner {
         Ok((v, update)) => {
             let reply = ok_reply(id.clone(), v);
             // Serialized replies are capped at 256 KiB.
@@ -3358,6 +3571,137 @@ mod tests {
         let tabs = v["result"]["value"]["tabs"].as_array().unwrap();
         assert!(tabs.iter().any(|t| t["id"] == 88 && t["sleeping"] == true));
         server.end_turn(conversation, 1);
+    }
+
+    #[test]
+    fn tool_phrase_table() {
+        let cases = [
+            ("snapshot", false, "Looking at T"),
+            ("extract", true, "Looked at T"),
+            ("click", false, "Clicking in T"),
+            ("type", true, "Typed in T"),
+            ("navigate", false, "Opening h.example in T"),
+            ("navigate", true, "Opened h.example in T"),
+            ("back", false, "Going back in T"),
+            ("forward", true, "Went forward in T"),
+            ("scroll", false, "Scrolling in T"),
+            ("wait", true, "Waited in T"),
+            ("list_tabs", false, "Listing tabs"),
+            ("list_tabs", true, "Listed tabs"),
+            ("create_tab", false, "Opening a new tab"),
+            ("select_tab", true, "Selected a tab"),
+            ("close_tab", false, "Closing a tab"),
+        ];
+        for (tool, done, want) in cases {
+            assert_eq!(
+                tool_phrase(tool, done, "T", "h.example").as_deref(),
+                Some(want),
+                "{tool} done={done}"
+            );
+        }
+        assert_eq!(tool_phrase("bogus", false, "T", "h"), None);
+    }
+
+    #[test]
+    fn tool_lines_running_done_failed_gate_refused_and_no_typed_text() {
+        let mut agent_tab = bt(3, TabOwner::Agent(1), false);
+        agent_tab.title = "Agent Page".into();
+        agent_tab.url = "https://agent.example/".into();
+        let mut user_tab = bt(1, TabOwner::User, false);
+        user_tab.title = "Example Page With A Very Long Title Indeed".into();
+        user_tab.url = "https://example.com/x".into();
+        let (fake, _state, hub, conv) = direct_fake(vec![user_tab, agent_tab]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
+        let kind = SessionKind::Launched { session: 1 };
+        let now = gate_clock(&hub);
+        let call = |req: Value| dispatch_req(&windows, &limiter, &live, &hub, kind, req, None, 1);
+        // Snapshot on the agent tab: running then done, same call id.
+        let v = call(json!({"id":1,"tool":"snapshot","args":{"tab":3}}));
+        assert!(v.get("result").is_some(), "{v}");
+        // Type on the agent tab: the typed secret must appear nowhere.
+        let v = call(
+            json!({"id":2,"tool":"type","args":{"tab":3,"ref":"e1","text":"SECRET-TYPED-TEXT"}}),
+        );
+        assert!(v.get("result").is_some(), "{v}");
+        // Missing tab: running then failed.
+        let v = call(json!({"id":3,"tool":"click","args":{"tab":999,"ref":"e1"}}));
+        assert!(v.get("error").is_some(), "{v}");
+        // Gate-refused click on the user tab: failed line, no ACP needed.
+        let handle = spawn_click(&fake, &hub, 1, 1);
+        let (pending_id, ..) = wait_visible(&hub, conv);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, pending_id, false));
+        let v = handle.join().unwrap();
+        assert!(v.get("error").is_some(), "{v}");
+        // List tabs: no tab suffix.
+        let v = call(json!({"id":5,"tool":"list_tabs","args":{}}));
+        assert!(v.get("result").is_some(), "{v}");
+
+        let lines = hub.drain_tool_lines(conv);
+        let wire = lines
+            .iter()
+            .map(|l| format!("{}:{:?}", l.phrase, l.state))
+            .collect::<Vec<_>>()
+            .join("|");
+        assert!(
+            !wire.contains("SECRET-TYPED-TEXT"),
+            "typed text leaked: {wire}"
+        );
+        let phrases: Vec<(&str, ToolLineState)> =
+            lines.iter().map(|l| (l.phrase.as_str(), l.state)).collect();
+        assert!(
+            phrases.contains(&("Looking at Agent tab · Agent Page", ToolLineState::Running)),
+            "{phrases:?}"
+        );
+        assert!(
+            phrases.contains(&("Looked at Agent tab · Agent Page", ToolLineState::Done)),
+            "{phrases:?}"
+        );
+        assert!(
+            phrases.contains(&("Typing in Agent tab · Agent Page", ToolLineState::Running)),
+            "{phrases:?}"
+        );
+        assert!(
+            phrases.contains(&("Typed in Agent tab · Agent Page", ToolLineState::Done)),
+            "{phrases:?}"
+        );
+        assert!(
+            phrases.contains(&("Clicked in this tab", ToolLineState::Failed)),
+            "{phrases:?}"
+        );
+        // User tab label is the title cut at 24 chars + ellipsis.
+        assert!(
+            phrases.contains(&(
+                "Clicking in Example Page With A Very…",
+                ToolLineState::Running
+            )),
+            "{phrases:?}"
+        );
+        assert!(
+            phrases.contains(&(
+                "Clicked in Example Page With A Very…",
+                ToolLineState::Failed
+            )),
+            "{phrases:?}"
+        );
+        assert!(
+            phrases.contains(&("Listing tabs", ToolLineState::Running)),
+            "{phrases:?}"
+        );
+        assert!(
+            phrases.contains(&("Listed tabs", ToolLineState::Done)),
+            "{phrases:?}"
+        );
+        // Running/done share a call id; sequences strictly increase.
+        assert_eq!(lines[0].call_id, lines[1].call_id);
+        assert_ne!(lines[0].call_id, lines[2].call_id);
+        assert!(
+            lines.windows(2).all(|w| w[0].seq < w[1].seq),
+            "seq order: {:?}",
+            lines.iter().map(|l| l.seq).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -4586,7 +4930,7 @@ mod tests {
         loop {
             match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(AcpEvent::TurnFinished { .. }) => return,
-                Ok(AcpEvent::AgentExited { code }) => panic!("agent exited: {code}"),
+                Ok(AcpEvent::AgentExited { code, .. }) => panic!("agent exited: {code}"),
                 Ok(_) => {}
                 Err(e) => panic!("prompt timed out: {e:?}"),
             }
@@ -4903,7 +5247,7 @@ mod tests {
         let mut killed = false;
         while !killed && Instant::now() < deadline {
             match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(AcpEvent::TurnStopped { killed: k }) => killed = k,
+                Ok(AcpEvent::TurnStopped { killed: k, .. }) => killed = k,
                 Ok(AcpEvent::AgentExited { .. }) => panic!("escalation is TurnStopped"),
                 Ok(_) => {}
                 Err(e) => panic!("{e:?}"),

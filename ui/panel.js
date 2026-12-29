@@ -1,7 +1,9 @@
 "use strict";
 // Panel behaviour. Agent/page text is only ever assigned via
-// textContent, never innerHTML. The panel never navigates and never
-// loads remote content (strict CSP in panel.html).
+// textContent/createTextNode — DOM is built exclusively with
+// createElement — so message content can never become markup.
+// The panel never navigates and never loads remote content
+// (strict CSP in panel.html); links ask the host to open a tab.
 const $ = (id) => document.getElementById(id);
 const messagesEl = $("messages");
 const emptyEl = $("empty-state");
@@ -9,6 +11,7 @@ const inputEl = $("composer-input");
 const sendBtn = $("send-btn");
 const sendIcon = $("send-icon");
 const stopIcon = $("stop-icon");
+const jumpBtn = $("jump-latest");
 
 let running = false;
 let stopping = false;
@@ -17,15 +20,534 @@ let pendingId = null;
 let chipLabel = "No page attached";
 const cardEl = $("permission-card");
 const chipEl = $("context-chip");
+let thinkingEl = null;
+let startingEl = null;
+let composing = false;
+let stuckToBottom = true;
+// message_id -> {turn, content, caret, copyBtn, complete, json}
+const agentBlocks = new Map();
+// call_id -> {line, icon, phraseEl, state, donePhrase}
+const toolCalls = new Map();
 
-function appendFrozenChip(label) {
-  const el = document.createElement("span");
-  el.className = "frozen-chip";
-  el.textContent = label;
+function send(cmd) {
+  window.ipc.postMessage(JSON.stringify(cmd));
+}
+
+function hideEmpty() {
+  if (emptyEl) emptyEl.hidden = true;
+}
+
+function distanceFromBottom() {
+  return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+}
+
+function scrollToBottom() {
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function afterAppend() {
+  if (stuckToBottom) scrollToBottom();
+  jumpBtn.hidden = stuckToBottom;
+}
+
+function setStuck(next) {
+  stuckToBottom = next;
+  jumpBtn.hidden = next;
+  if (next) scrollToBottom();
+}
+
+messagesEl.addEventListener("scroll", () => {
+  setStuck(distanceFromBottom() <= 48);
+});
+jumpBtn.addEventListener("click", () => setStuck(true));
+
+// Insert a top-level block by event sequence (null seq appends).
+function insertBySeq(el, seq) {
+  if (seq == null) {
+    messagesEl.appendChild(el);
+    return;
+  }
+  el.dataset.seq = String(seq);
+  let after = null;
+  for (const child of messagesEl.children) {
+    const s = child.dataset ? child.dataset.seq : null;
+    if (s != null && Number(s) < seq) after = child;
+  }
+  if (after) after.after(el);
+  else messagesEl.appendChild(el);
+}
+
+// ---- small DOM helpers (no markup parsing anywhere) ----
+
+function makeSvg(paths, cls) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  if (cls) svg.setAttribute("class", cls);
+  for (const d of paths) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.6");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
+function toolIcon(state) {
+  if (state === "running") return makeSvg(["M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3"], "spin");
+  if (state === "failed") return makeSvg(["M8 2.5 14 13H2Z", "M8 7v3.2", "M8 11.6v.1"], "destructive");
+  return makeSvg(["M3 8.5 6.5 12 13 4.5"]);
+}
+
+function makeCopyButton(label, getText) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "copy-btn";
+  btn.setAttribute("aria-label", label);
+  btn.textContent = "Copy";
+  btn.addEventListener("click", () => {
+    const text = getText();
+    const done = () => {
+      btn.textContent = "Copied";
+      setTimeout(() => {
+        btn.textContent = "Copy";
+      }, 1500);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+    } else {
+      fallbackCopy(text, done);
+    }
+  });
+  return btn;
+}
+
+function fallbackCopy(text, done) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+  } catch (e) {
+    // Clipboard unavailable; leave the label unchanged.
+    ta.remove();
+    return;
+  }
+  ta.remove();
+  done();
+}
+
+// ---- markdown node tree -> DOM (host-parsed, inert by construction) ----
+
+function buildNodes(nodes, parent) {
+  for (const node of nodes || []) buildNode(node, parent);
+}
+
+function buildNode(node, parent) {
+  const t = node.t || "text";
+  if (t === "text") {
+    parent.appendChild(document.createTextNode(node.text || ""));
+    return;
+  }
+  if (t === "code") {
+    const el = document.createElement("code");
+    el.textContent = node.text || plainOf(node);
+    parent.appendChild(el);
+    return;
+  }
+  if (t === "pre") {
+    const wrap = document.createElement("div");
+    wrap.className = "code-block";
+    const pre = document.createElement("pre");
+    pre.textContent = node.text != null ? node.text : plainOf(node);
+    const copy = makeCopyButton("Copy code", () => pre.textContent);
+    wrap.appendChild(pre);
+    wrap.appendChild(copy);
+    parent.appendChild(wrap);
+    return;
+  }
+  if (t === "a") {
+    const href = node.href || "";
+    // Defense in depth: the host only emits http/https anchors.
+    if (/^https?:\/\//i.test(href) && href.includes("://")) {
+      const a = document.createElement("a");
+      a.setAttribute("href", href);
+      a.setAttribute("title", href);
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        send({ type: "open_user_tab", url: href });
+      });
+      buildNodes(node.c, a);
+      parent.appendChild(a);
+    } else {
+      buildNodes(node.c, parent);
+    }
+    return;
+  }
+  if (t === "table") {
+    const wrap = document.createElement("div");
+    wrap.className = "table-scroll";
+    const table = document.createElement("table");
+    buildNodes(node.c, table);
+    wrap.appendChild(table);
+    parent.appendChild(wrap);
+    return;
+  }
+  const tagByType = {
+    p: "p", strong: "strong", em: "em", ul: "ul", ol: "ol", li: "li",
+    h1: "h1", h2: "h2", h3: "h3", blockquote: "blockquote",
+    tr: "tr", th: "th", td: "td",
+  };
+  const tag = tagByType[t] || "span";
+  const el = document.createElement(tag);
+  if (t === "ol" && node.start != null && node.start !== 1) {
+    el.setAttribute("start", String(node.start));
+  }
+  buildNodes(node.c, el);
+  parent.appendChild(el);
+}
+
+function plainOf(node) {
+  let out = "";
+  if (node.t === "code" && node.text) out += node.text;
+  if (node.t === "text" && node.text) out += node.text;
+  for (const c of node.c || []) out += plainOf(c);
+  return out;
+}
+
+// Selection save/restore across a streaming rebuild of one block.
+function offsetWithin(root, container, offset) {
+  const pre = document.createRange();
+  pre.selectNodeContents(root);
+  pre.setEnd(container, offset);
+  return pre.toString().length;
+}
+
+function selectionOffsetsWithin(root) {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
+    return null;
+  }
+  return [
+    offsetWithin(root, range.startContainer, range.startOffset),
+    offsetWithin(root, range.endContainer, range.endOffset),
+  ];
+}
+
+function restoreSelection(root, offsets) {
+  if (!offsets) return;
+  const locate = (offset) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let remaining = offset;
+    let node;
+    let last = null;
+    while ((node = walker.nextNode())) {
+      last = node;
+      if (remaining <= node.textContent.length) return [node, remaining];
+      remaining -= node.textContent.length;
+    }
+    return last ? [last, last.textContent.length] : null;
+  };
+  const start = locate(offsets[0]);
+  const end = locate(offsets[1]);
+  if (!start || !end) return;
+  const range = document.createRange();
+  range.setStart(start[0], start[1]);
+  range.setEnd(end[0], end[1]);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function renderAssistant(event) {
+  hideEmpty();
+  clearThinking();
+  clearStarting();
+  let block = agentBlocks.get(event.message_id);
+  if (!block) {
+    const turn = document.createElement("div");
+    turn.className = "turn agent-turn";
+    const content = document.createElement("div");
+    content.className = "agent-content";
+    turn.appendChild(content);
+    const copyBtn = makeCopyButton("Copy message", () => content.textContent);
+    turn.appendChild(copyBtn);
+    insertBySeq(turn, event.seq);
+    block = { turn, content, copyBtn, complete: false, json: "" };
+    agentBlocks.set(event.message_id, block);
+  }
+  const json = JSON.stringify(event.nodes);
+  if (json !== block.json) {
+    const offsets = selectionOffsetsWithin(block.content);
+    block.content.textContent = "";
+    buildNodes(event.nodes && event.nodes.c, block.content);
+    block.json = json;
+    restoreSelection(block.content, offsets);
+  }
+  block.complete = !!event.complete;
+  // Streaming caret lives in the copy-free content flow.
+  let caret = block.content.querySelector(".stream-caret");
+  if (!event.complete) {
+    if (!caret) {
+      caret = document.createElement("span");
+      caret.className = "stream-caret";
+      block.content.appendChild(caret);
+    }
+  } else if (caret) {
+    caret.remove();
+  }
+  afterAppend();
+}
+
+function appendUserBubble(text, frozenChip) {
+  hideEmpty();
+  const turn = document.createElement("div");
+  turn.className = "turn user-turn";
+  const bubble = document.createElement("div");
+  bubble.className = "bubble user";
+  bubble.textContent = text;
+  turn.appendChild(bubble);
+  if (frozenChip && frozenChip !== "No page attached") {
+    const chip = document.createElement("span");
+    chip.className = "frozen-chip";
+    chip.textContent = frozenChip;
+    turn.appendChild(chip);
+  }
+  turn.appendChild(makeCopyButton("Copy message", () => bubble.textContent));
+  messagesEl.appendChild(turn);
+  return turn;
+}
+
+function appendStatus(text, isError) {
+  hideEmpty();
+  const el = document.createElement("div");
+  el.className = "status-line" + (isError ? " error" : "");
+  el.setAttribute("role", "status");
+  el.textContent = text;
   messagesEl.appendChild(el);
-  scrollToBottom();
+  afterAppend();
   return el;
 }
+
+function clearThinking() {
+  if (thinkingEl) {
+    thinkingEl.remove();
+    thinkingEl = null;
+  }
+}
+
+function clearStarting() {
+  if (startingEl) {
+    startingEl.remove();
+    startingEl = null;
+  }
+}
+
+function showThinking() {
+  clearThinking();
+  thinkingEl = appendStatus("Thinking…", false);
+}
+
+function showStarting(text) {
+  clearThinking();
+  if (!startingEl) {
+    startingEl = appendStatus(text, false);
+  } else {
+    startingEl.textContent = text;
+  }
+  afterAppend();
+}
+
+// ---- tool lines and grouping ----
+
+function setLineState(entry, state, phrase) {
+  entry.state = state;
+  entry.phraseEl.textContent = phrase;
+  const old = entry.iconEl;
+  const fresh = toolIcon(state);
+  old.replaceWith(fresh);
+  entry.iconEl = fresh;
+  entry.line.classList.toggle("failed", state === "failed");
+  entry.line.dataset.state = state;
+  const word = entry.line.querySelector(".failed-word");
+  if (word) word.remove();
+  if (state === "failed") {
+    const span = document.createElement("span");
+    span.className = "failed-word";
+    span.textContent = " — failed";
+    entry.line.appendChild(span);
+  }
+}
+
+function renderToolLine(event) {
+  hideEmpty();
+  clearThinking();
+  clearStarting();
+  let entry = toolCalls.get(event.call_id);
+  if (entry) {
+    setLineState(entry, event.state, event.phrase);
+  } else {
+    const line = document.createElement("div");
+    line.className = "tool-line";
+    line.dataset.callId = String(event.call_id);
+    const icon = toolIcon(event.state);
+    const phraseEl = document.createElement("span");
+    phraseEl.className = "tool-phrase";
+    phraseEl.textContent = event.phrase;
+    line.appendChild(icon);
+    line.appendChild(phraseEl);
+    entry = {
+      line,
+      iconEl: icon,
+      phraseEl,
+      state: event.state,
+      donePhrase: event.done_phrase || event.phrase,
+    };
+    toolCalls.set(event.call_id, entry);
+    if (event.state === "failed") setLineState(entry, "failed", event.phrase);
+    insertBySeq(line, event.seq);
+  }
+  regroupTools();
+  afterAppend();
+}
+
+function failRunningTools() {
+  for (const entry of toolCalls.values()) {
+    if (entry.state === "running") {
+      setLineState(entry, "failed", entry.donePhrase);
+    }
+  }
+  regroupTools();
+}
+
+function groupLines(group) {
+  const box = group.querySelector(".tool-group-lines");
+  return box ? [...box.querySelectorAll(".tool-line")] : [];
+}
+
+function refreshGroup(group) {
+  const lines = groupLines(group);
+  const failed = lines.filter((l) => l.dataset.state === "failed").length;
+  const anyRunning = lines.some((l) => l.dataset.state === "running");
+  const head = group.querySelector(".tool-group-head");
+  head.textContent = "";
+  const icon = toolIcon(anyRunning ? "running" : failed ? "failed" : "done");
+  const label = document.createElement("span");
+  label.textContent = `Used ${lines.length} page actions`;
+  head.appendChild(icon);
+  head.appendChild(label);
+  if (failed > 0 && !anyRunning) {
+    const span = document.createElement("span");
+    span.className = "failed-word";
+    span.textContent = ` · ${failed} failed`;
+    head.appendChild(span);
+  }
+  const chev = document.createElement("span");
+  chev.className = "chevron";
+  chev.textContent = group.dataset.expanded === "true" ? "▾" : "▸";
+  head.appendChild(chev);
+}
+
+function makeGroup(firstLines) {
+  const group = document.createElement("div");
+  group.className = "tool-group";
+  group.dataset.expanded = "false";
+  group.dataset.seq = firstLines[0].dataset.seq || "";
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "tool-group-head";
+  head.setAttribute("aria-expanded", "false");
+  head.addEventListener("click", () => {
+    const expanded = group.dataset.expanded !== "true";
+    group.dataset.expanded = String(expanded);
+    head.setAttribute("aria-expanded", String(expanded));
+    group.querySelector(".tool-group-lines").hidden = !expanded;
+    refreshGroup(group);
+    afterAppend();
+  });
+  const box = document.createElement("div");
+  box.className = "tool-group-lines";
+  box.hidden = true;
+  group.appendChild(head);
+  group.appendChild(box);
+  return group;
+}
+
+// Collapse every run of 3+ consecutive tool lines (loose or already
+// grouped) into one group; runs never merge across other blocks.
+function regroupTools() {
+  let runUnits = [];
+  const flush = () => {
+    if (runUnits.length === 0) return;
+    let lines = [];
+    let group = null;
+    for (const unit of runUnits) {
+      if (unit.classList.contains("tool-group")) {
+        if (!group) group = unit;
+        lines.push(...groupLines(unit));
+      } else {
+        lines.push(unit);
+      }
+    }
+    // Remove any extra group shells merged into the first.
+    for (const unit of runUnits) {
+      if (unit.classList.contains("tool-group") && unit !== group) unit.remove();
+    }
+    if (lines.length >= 3) {
+      if (!group) {
+        group = makeGroup(lines);
+        runUnits[0].before(group);
+      }
+      const box = group.querySelector(".tool-group-lines");
+      for (const line of lines) box.appendChild(line);
+      refreshGroup(group);
+    } else if (group) {
+      // Fell below 3 (not expected in practice): unwrap.
+      const box = group.querySelector(".tool-group-lines");
+      for (const line of [...box.children]) group.before(line);
+      group.remove();
+    }
+    runUnits = [];
+  };
+  for (const child of [...messagesEl.children]) {
+    if (child.classList.contains("tool-line") || child.classList.contains("tool-group")) {
+      runUnits.push(child);
+    } else {
+      flush();
+    }
+  }
+  flush();
+  // Refresh counts on existing groups after state updates.
+  for (const g of messagesEl.querySelectorAll(".tool-group")) refreshGroup(g);
+}
+
+// ---- run state / composer ----
+
+function setRunning(next) {
+  running = next;
+  if (!next) stopping = false;
+  sendIcon.toggleAttribute("hidden", running);
+  stopIcon.toggleAttribute("hidden", !running);
+  sendBtn.classList.toggle("running", running);
+  sendBtn.classList.toggle("stopping", stopping);
+  sendBtn.title = stopping ? "Stopping…" : running ? "Stop reply" : errorCardPresent ? "Try again (Enter)" : "Send (Enter)";
+  sendBtn.setAttribute(
+    "aria-label",
+    stopping ? "Stopping…" : running ? "Stop reply" : "Send"
+  );
+}
+
+let errorCardPresent = false;
 
 function applyGateWaiting() {
   if (!running) {
@@ -33,7 +555,11 @@ function applyGateWaiting() {
       "aria-disabled",
       gateWaiting || !inputEl.value.trim() ? "true" : "false"
     );
-    sendBtn.title = gateWaiting ? "Answer the question above first" : "Send (Enter)";
+    sendBtn.title = gateWaiting
+      ? "Answer the question above first"
+      : errorCardPresent
+        ? "Try again (Enter)"
+        : "Send (Enter)";
     sendBtn.setAttribute("aria-label", gateWaiting ? "Answer the question above first" : "Send");
   }
 }
@@ -45,7 +571,7 @@ function showCard(event) {
     `${event.agent} wants to ${event.verb} in “${event.tab_title}” (${event.host}). ` +
     `Allow changes to this tab for this conversation?`;
   cardEl.hidden = false;
-  scrollToBottom();
+  afterAppend();
 }
 
 function hideCard() {
@@ -69,79 +595,14 @@ cardEl.addEventListener("keydown", (e) => {
     send({ type: "answer_permission", pending_id: pendingId, allow: false });
   }
 });
-let streamingBubble = null;
-let thinkingEl = null;
-let composing = false;
-
-function send(cmd) {
-  window.ipc.postMessage(JSON.stringify(cmd));
-}
-
-function scrollToBottom() {
-  messagesEl.scrollTop = messagesEl.scrollHeight;
-}
-
-function hideEmpty() {
-  if (emptyEl) emptyEl.hidden = true;
-}
-
-function setRunning(next) {
-  running = next;
-  if (!next) stopping = false;
-  sendIcon.toggleAttribute("hidden", running);
-  stopIcon.toggleAttribute("hidden", !running);
-  sendBtn.classList.toggle("running", running);
-  sendBtn.classList.toggle("stopping", stopping);
-  sendBtn.title = stopping ? "Stopping…" : running ? "Stop reply" : "Send (Enter)";
-  sendBtn.setAttribute(
-    "aria-label",
-    stopping ? "Stopping…" : running ? "Stop reply" : "Send"
-  );
-}
-
-function clearThinking() {
-  if (thinkingEl) {
-    thinkingEl.remove();
-    thinkingEl = null;
-  }
-}
-
-function appendBubble(cls, text) {
-  hideEmpty();
-  const el = document.createElement("div");
-  el.className = "bubble " + cls;
-  el.textContent = text;
-  messagesEl.appendChild(el);
-  scrollToBottom();
-  return el;
-}
-
-function appendStatus(text, isError) {
-  hideEmpty();
-  const el = document.createElement("div");
-  el.className = "status-line" + (isError ? " error" : "");
-  el.textContent = text;
-  messagesEl.appendChild(el);
-  scrollToBottom();
-  return el;
-}
-
-function showThinking() {
-  clearThinking();
-  thinkingEl = appendStatus("Thinking…", false);
-}
 
 function sendMessage() {
   const text = inputEl.value;
   if (!text.trim()) return;
   if (gateWaiting) return;
-  appendBubble("user", text);
-  appendFrozenChip(chipLabel);
+  appendUserBubble(text, chipLabel);
   inputEl.value = "";
-  // A message sent during Stopping queues host-side as the next turn;
-  // the old partial bubble stays, new chunks start a fresh bubble.
-  streamingBubble = null;
-  stopping = false;
+  setStuck(true);
   setRunning(true);
   showThinking();
   send({ type: "send_message", text });
@@ -159,40 +620,42 @@ function stopReply() {
 
 window.__lume_receive = (event) => {
   switch (event.type) {
-    case "assistant_chunk": {
-      clearThinking();
-      if (!streamingBubble) {
-        streamingBubble = appendBubble("agent", "");
-      }
-      streamingBubble.textContent += event.text || "";
-      scrollToBottom();
+    case "assistant_markdown":
+      renderAssistant(event);
       break;
-    }
+    case "tool_line":
+      renderToolLine(event);
+      break;
     case "turn_finished":
       clearThinking();
-      streamingBubble = null;
+      clearStarting();
+      failRunningTools();
       setRunning(false);
       break;
     case "turn_stopped":
-      // Partial text kept as-is; the host suppresses a stale stop
-      // when a newer prompt was already sent during Stopping.
       clearThinking();
-      streamingBubble = null;
+      clearStarting();
+      failRunningTools();
       setRunning(false);
       appendStatus("You stopped this reply.", false);
       break;
     case "new_conversation_started":
       appendStatus("New conversation started.", false);
       break;
+    case "starting_phase":
+      showStarting(event.text || "");
+      break;
     case "agent_error":
       clearThinking();
-      streamingBubble = null;
+      clearStarting();
+      failRunningTools();
       setRunning(false);
       appendStatus("The agent couldn't complete that reply.", true);
       break;
     case "agent_exited":
       clearThinking();
-      streamingBubble = null;
+      clearStarting();
+      failRunningTools();
       setRunning(false);
       appendStatus("The agent stopped unexpectedly. Send again to restart it.", true);
       break;
@@ -214,12 +677,21 @@ window.__lume_receive = (event) => {
       chipLabel = event.label || "No page attached";
       if (chipEl) chipEl.textContent = chipLabel;
       break;
+    case "allow_tab_confirmed": {
+      for (const btn of messagesEl.querySelectorAll("[data-allow-line]")) {
+        if (btn.dataset.allowLine === String(event.line_id)) btn.remove();
+      }
+      break;
+    }
     case "system_line": {
       const line = appendStatus(event.text || "", false);
+      line.classList.add("system-line");
+      // Replace the status role wiring: system lines are thread lines.
       if (event.allow_line_id != null) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "allow-this-tab-btn";
+        btn.dataset.allowLine = String(event.allow_line_id);
         btn.textContent = "Allow this tab";
         btn.addEventListener("click", () => {
           send({ type: "allow_tab_by_line", line_id: event.allow_line_id });
@@ -229,9 +701,8 @@ window.__lume_receive = (event) => {
       break;
     }
     case "summary_requested":
-      appendBubble("user", "Summarize this page");
-      appendFrozenChip(event.chip_label || chipLabel);
-      streamingBubble = null;
+      appendUserBubble("Summarize this page", event.chip_label || chipLabel);
+      setStuck(true);
       setRunning(true);
       showThinking();
       messagesEl.focus();
@@ -241,9 +712,13 @@ window.__lume_receive = (event) => {
       gateWaiting = false;
       applyGateWaiting();
       clearThinking();
-      streamingBubble = null;
+      clearStarting();
       stopping = false;
       setRunning(false);
+      agentBlocks.clear();
+      toolCalls.clear();
+      errorCardPresent = false;
+      setStuck(true);
       messagesEl.textContent = "";
       if (emptyEl) {
         emptyEl.hidden = false;

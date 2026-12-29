@@ -450,6 +450,8 @@ struct State {
     panel_width: f64,
     acp_client: Option<crate::acp::client::AcpClient>,
     acp_runs: AcpRunTracker,
+    /// Last prompt that failed to launch (retry-and-send source).
+    last_failed_prompt: Option<(String, super::bridge::TurnKind)>,
     runtime: Option<tokio::runtime::Handle>,
     bridge_hub: Option<super::bridge::ConversationHub>,
     bridge_socket: Option<std::path::PathBuf>,
@@ -489,6 +491,10 @@ struct State {
 struct AcpRunTracker {
     sent: u64,
     done: u64,
+    /// Highest terminal sequence processed: tool/text events at or
+    /// below it belong to a finished turn and are dropped even when
+    /// they arrive in a later drain batch.
+    seq_floor: u64,
     /// (prompt text, turn kind): a summary prompt relaunched after
     /// process death keeps its Summary kind.
     texts: VecDeque<(String, super::bridge::TurnKind)>,
@@ -529,6 +535,7 @@ impl AcpRunTracker {
         self.done = 0;
         self.texts.clear();
         self.new_line_pending = false;
+        self.seq_floor = 0;
     }
 
     /// Texts whose prompts never terminated (process died under them);
@@ -663,6 +670,7 @@ impl Shared {
             panel_width: 360.0,
             acp_client: None,
             acp_runs: AcpRunTracker::default(),
+            last_failed_prompt: None,
             runtime,
             bridge_hub: None,
             bridge_socket: None,
@@ -2501,6 +2509,9 @@ impl Shared {
                     if tab_live
                         && let Some((_, title, _)) = hub.allow_tab_by_line(conversation, line_id)
                     {
+                        self.emit_panel(&super::panel_ipc::PanelEvent::AllowTabConfirmed {
+                            line_id,
+                        });
                         self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
                             text: format!(
                                 "You allowed {} to change “{title}” in this conversation.",
@@ -2535,6 +2546,72 @@ impl Shared {
                 self.emit_summarize_state();
             }
             PanelCommand::ClosePanel => self.toggle_panel(Some(false)),
+            PanelCommand::OpenUserTab { url } => self.open_user_tab_url(&url),
+            PanelCommand::RestartAgent => self.restart_agent(),
+            PanelCommand::RetryLast => self.retry_last_prompt(),
+            PanelCommand::DismissError => {}
+        }
+    }
+
+    /// Open a validated http/https link as a new user tab (never the
+    /// popup path, never the agent's tab, never the panel itself).
+    fn open_user_tab_url(&self, url: &str) {
+        if self.0.lock().unwrap().kind == WindowKind::Private {
+            return;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return;
+        };
+        if !((parsed.scheme() == "http" || parsed.scheme() == "https")
+            && parsed.host_str().is_some_and(|h| !h.is_empty())
+            && url.contains("://"))
+        {
+            return;
+        }
+        let href = parsed.to_string();
+        if let Some(id) = self.spawn_user_tab(false) {
+            self.load_into(id, href, false);
+        }
+    }
+
+    /// Restart after a crash: transcript stays, D-03 answers reset
+    /// (the ended client drops via revoke_full), new conversation.
+    fn restart_agent(&self) {
+        let client = {
+            let mut state = self.0.lock().unwrap();
+            state.acp_runs.reset();
+            state.last_failed_prompt = None;
+            state.acp_client.take()
+        };
+        if let Some(client) = client {
+            client.shutdown();
+            drop(client);
+        }
+        self.emit_panel(&super::panel_ipc::PanelEvent::NewConversationStarted);
+        self.emit_gate_waiting(false);
+        self.emit_summarize_state();
+    }
+
+    /// Try again: resend the last prompt that failed to launch, once.
+    fn retry_last_prompt(&self) {
+        let stored = self.0.lock().unwrap().last_failed_prompt.clone();
+        let Some((prompt_text, kind)) = stored else {
+            return;
+        };
+        let (hub, socket, runtime, window_arc) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.bridge_hub.clone(),
+                state.bridge_socket.clone(),
+                state.runtime.clone(),
+                state.window.clone(),
+            )
+        };
+        let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
+            return;
+        };
+        if self.prompt_agent(&hub, &socket, &runtime, window_arc, prompt_text, kind) {
+            self.0.lock().unwrap().last_failed_prompt = None;
         }
     }
 
@@ -2586,6 +2663,7 @@ impl Shared {
         if gate_blocked {
             return;
         }
+        let retry_text = prompt_text.clone();
         if !self.prompt_agent(
             &hub,
             &socket,
@@ -2594,6 +2672,8 @@ impl Shared {
             prompt_text,
             super::bridge::TurnKind::Message,
         ) {
+            self.0.lock().unwrap().last_failed_prompt =
+                Some((retry_text, super::bridge::TurnKind::Message));
             self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
                 code: "connection_lost".to_string(),
                 reason: None,
@@ -2763,6 +2843,7 @@ impl Shared {
             self.toggle_panel(Some(true));
         }
         self.emit_panel(&super::panel_ipc::PanelEvent::SummaryRequested { chip_label });
+        let retry_text = prompt_text.clone();
         if !self.prompt_agent(
             &hub,
             &socket,
@@ -2771,6 +2852,8 @@ impl Shared {
             prompt_text,
             super::bridge::TurnKind::Summary,
         ) {
+            self.0.lock().unwrap().last_failed_prompt =
+                Some((retry_text, super::bridge::TurnKind::Summary));
             self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
                 code: "connection_lost".to_string(),
                 reason: None,
@@ -2804,10 +2887,26 @@ impl Shared {
         ))
     }
 
-    /// Drain ACP events into the panel (main loop, beside confirm_rx).
+    /// Drain ACP events and bridge tool lines into the panel (main
+    /// loop, beside confirm_rx). Both streams carry the shared panel
+    /// sequence stamped at enqueue; the merged batch is processed in
+    /// strict sequence order so tool lines land between the text
+    /// flushes that preceded and follow the call.
     fn drain_acp_events(&self) {
         use crate::acp::client::AcpEvent;
-        let (events, ended, parts) = {
+        enum Item {
+            Acp(AcpEvent),
+            Tool(super::bridge::ToolLineEvent),
+        }
+        impl Item {
+            fn seq(&self) -> u64 {
+                match self {
+                    Item::Acp(ev) => ev.seq(),
+                    Item::Tool(ev) => ev.seq,
+                }
+            }
+        }
+        let (mut items, ended, parts) = {
             let state = self.0.lock().unwrap();
             let Some(client) = &state.acp_client else {
                 return;
@@ -2815,21 +2914,55 @@ impl Shared {
             // Read before draining: an event sent just before the end
             // must not be dropped with the client.
             let ended = client.is_ended();
-            let mut events = Vec::new();
+            let mut items: Vec<Item> = Vec::new();
             while let Ok(ev) = client.try_recv() {
-                events.push(ev);
+                items.push(Item::Acp(ev));
             }
             let parts = (
                 state.bridge_hub.clone(),
                 state.bridge_socket.clone(),
                 state.runtime.clone(),
                 state.window.clone(),
+                client.conversation(),
             );
-            (events, ended, parts)
+            (items, ended, parts)
         };
+        let (hub, _, _, _, conversation) = &parts;
+        if let (Some(hub), Some(conversation)) = (hub, conversation) {
+            for ev in hub.drain_tool_lines(*conversation) {
+                items.push(Item::Tool(ev));
+            }
+        }
+        items.sort_by_key(Item::seq);
         let mut saw_exit = false;
         let mut saw_terminal = false;
-        for ev in events {
+        for item in items {
+            // Tool lines share the stopped-turn suppression: a stale
+            // line must never land in the next reply.
+            if let Item::Tool(ev) = &item {
+                let suppress = {
+                    let state = self.0.lock().unwrap();
+                    ev.seq <= state.acp_runs.seq_floor || state.acp_runs.is_stale_text()
+                };
+                if suppress {
+                    continue;
+                }
+                let panel_ev = super::panel_ipc::PanelEvent::ToolLine {
+                    seq: ev.seq,
+                    call_id: ev.call_id,
+                    phrase: ev.phrase.clone(),
+                    done_phrase: ev.done_phrase.clone(),
+                    state: match ev.state {
+                        super::bridge::ToolLineState::Running => "running".into(),
+                        super::bridge::ToolLineState::Done => "done".into(),
+                        super::bridge::ToolLineState::Failed => "failed".into(),
+                    },
+                };
+                self.emit_panel(&panel_ev);
+                continue;
+            }
+            let Item::Acp(ev) = item else { unreachable!() };
+            let ev_seq = ev.seq();
             let terminal = matches!(
                 ev,
                 AcpEvent::TurnFinished { .. }
@@ -2839,13 +2972,15 @@ impl Shared {
             );
             let fresh_process = matches!(
                 ev,
-                AcpEvent::TurnStopped { killed: true } | AcpEvent::AgentExited { .. }
+                AcpEvent::TurnStopped { killed: true, .. } | AcpEvent::AgentExited { .. }
             );
             if matches!(ev, AcpEvent::AgentExited { .. }) {
                 saw_exit = true;
             }
             if terminal {
                 saw_terminal = true;
+                let mut state = self.0.lock().unwrap();
+                state.acp_runs.seq_floor = state.acp_runs.seq_floor.max(ev_seq);
             }
             // A late end from an older turn must not flip the panel out
             // of a newer prompt already sent (e.g. during Stopping).
@@ -2854,7 +2989,7 @@ impl Shared {
                 if terminal {
                     state.acp_runs.on_terminal()
                 } else {
-                    state.acp_runs.is_stale_text()
+                    state.acp_runs.is_stale_text() || ev_seq <= state.acp_runs.seq_floor
                 }
             };
             if fresh_process {
@@ -2865,28 +3000,30 @@ impl Shared {
             }
             let panel_ev = match ev {
                 AcpEvent::AssistantMarkdown {
+                    seq,
                     message_id,
                     complete,
                     nodes,
                 } => super::panel_ipc::PanelEvent::AssistantMarkdown {
+                    seq,
                     message_id,
                     complete,
                     nodes,
                 },
-                AcpEvent::StartingPhase { text } => super::panel_ipc::PanelEvent::SystemLine {
+                AcpEvent::StartingPhase { text, .. } => super::panel_ipc::PanelEvent::SystemLine {
                     text,
                     allow_line_id: None,
                 },
-                AcpEvent::TurnFinished { stop_reason } => {
+                AcpEvent::TurnFinished { stop_reason, .. } => {
                     super::panel_ipc::PanelEvent::TurnFinished { stop_reason }
                 }
-                AcpEvent::TurnStopped { killed } => {
+                AcpEvent::TurnStopped { killed, .. } => {
                     super::panel_ipc::PanelEvent::TurnStopped { killed }
                 }
-                AcpEvent::AgentError { code, reason } => {
+                AcpEvent::AgentError { code, reason, .. } => {
                     super::panel_ipc::PanelEvent::AgentError { code, reason }
                 }
-                AcpEvent::AgentExited { code } => {
+                AcpEvent::AgentExited { code, .. } => {
                     super::panel_ipc::PanelEvent::AgentExited { code }
                 }
             };
@@ -2911,7 +3048,7 @@ impl Shared {
             // during Stopping, then escalation kill/crash) are not
             // lost: relaunch them once on a fresh process.
             if !leftovers.is_empty() {
-                let (Some(hub), Some(socket), Some(runtime), window_arc) = parts else {
+                let (Some(hub), Some(socket), Some(runtime), window_arc, _) = parts else {
                     return;
                 };
                 let mut new_client = self.make_acp_client(&hub, &socket, &runtime, window_arc);
