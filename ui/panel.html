@@ -8,6 +8,12 @@
 </head>
 <body>
   <div id="resize-handle" aria-hidden="true"></div>
+  <nav id="home-side" aria-label="Conversations">
+    <button id="home-new" type="button">New conversation</button>
+    <div id="home-side-title">Conversations</div>
+    <div id="chat-list" role="list"></div>
+    <div id="chat-list-empty">Your conversations will appear here.</div>
+  </nav>
   <div id="panel-head">
     <span id="agent-picker-wrap">
       <label class="visually-hidden" for="agent-picker">Agent</label>
@@ -28,6 +34,10 @@
     <span id="switch-bar-text">Start a new conversation with the picked agent? The current conversation will end.</span>
     <button id="switch-start" type="button">Start new conversation</button>
     <button id="switch-keep" type="button">Keep Claude Code</button>
+  </div>
+  <div id="home-hero">
+    <h1>What can I help with?</h1>
+    <p>To visit a site instead, type its address above.</p>
   </div>
   <div id="messages-wrap">
     <div id="messages" role="log" aria-label="Conversation" aria-live="off" tabindex="0">

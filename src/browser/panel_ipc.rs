@@ -26,6 +26,16 @@ pub enum PanelCommand {
         text: String,
         #[serde(default)]
         mentions: Vec<Mention>,
+        /// Sent from the new-tab start view: begins a new conversation.
+        #[serde(default)]
+        fresh: bool,
+    },
+    /// Reopen a saved conversation (new-tab list).
+    OpenChat {
+        id: String,
+    },
+    DeleteChat {
+        id: String,
     },
     /// The user typed "@": the host answers with `MentionTabs`.
     ListMentionTabs,
@@ -51,6 +61,10 @@ pub enum PanelCommand {
     /// switch warning bar; the picker is not authoritative).
     PickAgent {
         id: String,
+        /// Picked on the start view, where no conversation is on screen:
+        /// nothing to warn about.
+        #[serde(default)]
+        fresh: bool,
     },
     /// Warning-bar confirmation: end the current agent process
     /// group and start the picked agent's conversation.
@@ -79,6 +93,15 @@ pub struct MentionTab {
     pub id: u64,
     pub label: String,
     pub host: String,
+}
+
+/// One saved conversation in the new-tab list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatItem {
+    pub id: String,
+    pub title: String,
+    pub agent: String,
+    pub updated_at: i64,
 }
 
 /// Host -> panel events, pushed via `evaluate_script`.
@@ -164,6 +187,25 @@ pub enum PanelEvent {
     ChipState {
         label: String,
     },
+    /// The new tab in front, which the chat fills; None beside a page.
+    HomeState {
+        tab: Option<u64>,
+    },
+    /// Saved conversations, newest first.
+    Chats {
+        items: Vec<ChatItem>,
+        current: Option<String>,
+    },
+    /// A saved conversation was reopened: show these events again.
+    ChatOpened {
+        events: Vec<PanelEvent>,
+    },
+    /// A message the user sent earlier (only inside `ChatOpened`; the
+    /// panel draws a new one itself).
+    UserMessage {
+        text: String,
+        chip: String,
+    },
     /// Open tabs of this window for the "@" list.
     MentionTabs {
         tabs: Vec<MentionTab>,
@@ -205,6 +247,7 @@ mod tests {
             Some(PanelCommand::SendMessage {
                 text: "hi".to_string(),
                 mentions: vec![],
+                fresh: false,
             })
         );
         assert_eq!(
@@ -217,6 +260,7 @@ mod tests {
                     id: 3,
                     label: "A".to_string()
                 }],
+                fresh: false,
             })
         );
         assert_eq!(

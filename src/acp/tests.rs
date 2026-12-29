@@ -78,6 +78,7 @@ fn test_config(dir: &Path) -> AcpConfig {
         hub: None,
         wake: None,
         cancel_escalation: Duration::from_secs(5),
+        resume: None,
         // Tests never read the real ~/.codex/config.toml or write the
         // real app-data dir; per-test overrides replace these.
         app_data_dir: Some(dir.join("appdata")),
@@ -128,7 +129,7 @@ fn recv_error(client: &AcpClient) -> (String, Option<String>) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(AcpEvent::StartingPhase { .. }) => continue,
+            Ok(AcpEvent::StartingPhase { .. } | AcpEvent::SessionReady { .. }) => continue,
             Ok(AcpEvent::AgentError { code, reason, .. }) => return (code, reason),
             other => panic!("expected AgentError, got {other:?}"),
         }
@@ -217,6 +218,89 @@ fn acp_stream_lazy_spawn_pid_pgid_and_one_session_new() {
     drop(client);
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reopened conversation continues its own session, exactly as isolated
+/// as a new one; when the agent lost it, a new one starts and says so.
+#[test]
+fn acp_resume_continues_the_session_or_says_it_is_forgotten() {
+    for (mode, forgotten) in [("stream", false), ("resume-gone", true)] {
+        let dir = short_dir(mode);
+        let log = dir.join("fake.log");
+        let rt = runtime();
+        let mut config = test_config(&dir);
+        config.resume = Some("sess-old".to_string());
+        let client = AcpClient::new(rt.handle(), fake_def(mode, &log, 0), config);
+        assert!(client.prompt("go on"));
+        let events = wait_for(&client, Duration::from_secs(15));
+
+        let calls = log_events(&log, "method");
+        let resume = calls
+            .iter()
+            .find(|c| c["method"] == "session/resume")
+            .unwrap();
+        let params = &resume["params"];
+        assert_eq!(params["sessionId"], "sess-old");
+        assert_eq!(params["mcpServers"][0]["name"], "lume");
+        assert_eq!(
+            params["_meta"]["claudeCode"]["options"]["tools"],
+            serde_json::json!([])
+        );
+        let used = if forgotten { "sess-1" } else { "sess-old" };
+        assert_eq!(
+            log_events(&log, "session_new").len(),
+            usize::from(forgotten)
+        );
+        let prompt = calls
+            .iter()
+            .find(|c| c["method"] == "session/prompt")
+            .unwrap();
+        assert_eq!(prompt["sessionId"], used);
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AcpEvent::SessionReady { session_id, .. } if session_id == used)
+            )
+        );
+        let told = events
+            .iter()
+            .any(|e| matches!(e, AcpEvent::SystemLine { text, .. } if text.contains("does not remember")));
+        assert_eq!(told, forgotten, "{events:?}");
+        drop(client);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Codex comes back from a resume able to write files: it must be made
+/// read-only again before the prompt, and not be used when that fails.
+#[test]
+fn acp_resumed_codex_is_read_only_or_not_used() {
+    for (mode, refused) in [("codex-shape", false), ("codex-mode-refused", true)] {
+        let dir = short_dir(mode);
+        let log = dir.join("fake.log");
+        let rt = runtime();
+        let mut config = test_config(&dir);
+        config.resume = Some("sess-old".to_string());
+        let client = AcpClient::new(rt.handle(), fake_def_with(mode, &log, codex()), config);
+        assert!(client.prompt("go on"));
+        if refused {
+            assert_eq!(recv_error(&client).0, "session_new_failed");
+        } else {
+            wait_for(&client, Duration::from_secs(20));
+        }
+        let calls = methods(&log);
+        let at = |name: &str| calls.iter().position(|m| m == name);
+        assert!(at("session/resume") < at("session/set_config_option"));
+        let set = &log_events(&log, "method")[at("session/set_config_option").unwrap()];
+        assert_eq!(set["params"]["value"], "read-only");
+        match at("session/prompt") {
+            Some(prompt) => assert!(!refused && prompt > at("session/set_config_option").unwrap()),
+            None => assert!(refused),
+        }
+        drop(client);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -439,7 +523,7 @@ fn acp_crash_mid_turn_reports_agent_exited() {
                 assert_eq!(crate::acp::markdown::plain_text_of(&nodes), "partial");
                 saw_chunk = true;
             }
-            Ok(AcpEvent::StartingPhase { .. }) => {}
+            Ok(AcpEvent::StartingPhase { .. } | AcpEvent::SessionReady { .. }) => {}
             Ok(AcpEvent::AgentExited { code, .. }) => {
                 assert_eq!(code, "connection_lost");
                 saw_exit = true;
@@ -611,7 +695,7 @@ fn acp_flood_backpressure_delivers_every_chunk_in_order() {
             Ok(AcpEvent::AssistantMarkdown {
                 nodes, complete, ..
             }) => chunks.push((crate::acp::markdown::plain_text_of(&nodes), complete)),
-            Ok(AcpEvent::StartingPhase { .. }) => {}
+            Ok(AcpEvent::StartingPhase { .. } | AcpEvent::SessionReady { .. }) => {}
             Ok(AcpEvent::TurnFinished { .. }) => break,
             other => panic!(
                 "unexpected {other:?} after {} markdown events",
@@ -1380,7 +1464,7 @@ fn acp_stop_while_starting_never_sends_that_prompt() {
     assert!(client.cancel_turn());
     loop {
         match client.recv_timeout(Duration::from_secs(15)).unwrap() {
-            AcpEvent::StartingPhase { .. } => {}
+            AcpEvent::StartingPhase { .. } | AcpEvent::SessionReady { .. } => {}
             AcpEvent::TurnStopped { killed: false, .. } => break,
             other => panic!("{other:?}"),
         }
@@ -1546,6 +1630,7 @@ fn isolation_probe() {
             hub: None,
             wake: None,
             cancel_escalation: Duration::from_secs(5),
+            resume: None,
             app_data_dir: Some(outside.join("appdata")),
         },
     );
@@ -1578,7 +1663,7 @@ fn isolation_probe() {
                     None => blocks.push((message_id, text)),
                 }
             }
-            Ok(AcpEvent::StartingPhase { .. }) => {}
+            Ok(AcpEvent::StartingPhase { .. } | AcpEvent::SessionReady { .. }) => {}
             Ok(AcpEvent::SystemLine { text, .. }) => println!("--- line: {text}"),
             Ok(event) => break event,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1834,7 +1919,7 @@ fn fake_codex_model_fallback_gives_up_after_one_retry() {
                 break;
             }
             Ok(AcpEvent::SystemLine { .. }) => continue,
-            Ok(AcpEvent::StartingPhase { .. }) => continue,
+            Ok(AcpEvent::StartingPhase { .. } | AcpEvent::SessionReady { .. }) => continue,
             // The second refusal stays visible: it says why.
             Ok(AcpEvent::AssistantMarkdown { .. }) => continue,
             other => panic!("expected AgentError after one fallback, got {other:?}"),

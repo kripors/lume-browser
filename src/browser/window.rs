@@ -446,6 +446,33 @@ pub fn panel_bounds(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64)
     }
 }
 
+impl State {
+    /// The user's own blank tab in front, if any. A page's popup starts
+    /// blank too, but belongs to that page.
+    fn home_tab(&self) -> Option<TabId> {
+        let tab = self.model.active_tab()?;
+        let page = self.pages.get(&tab.id)?;
+        (self.kind == WindowKind::Normal
+            && tab.owner.is_user()
+            && (tab.url.is_empty() || tab.url == "about:blank")
+            && page.opener.is_none()
+            && page.failed_url.is_none())
+        .then_some(tab.id)
+    }
+
+    fn panel_shown(&self) -> bool {
+        self.panel_open || self.home.is_some()
+    }
+
+    fn panel_rect(&self) -> Rect {
+        if self.home.is_some() {
+            page_bounds_for(self.size, false, 0.0)
+        } else {
+            panel_bounds(self.size, self.panel_open, self.panel_width)
+        }
+    }
+}
+
 impl PageRuntime {
     fn begin_load(&mut self) {
         self.committed = false;
@@ -519,7 +546,15 @@ fn focus_before_open(opener: PanelOpener, now: PanelPrevFocus) -> PanelPrevFocus
 struct State {
     chrome: Option<WebView>,
     panel: Option<WebView>,
+    /// Docked beside the page. On a new tab (`home`) the panel shows
+    /// either way and fills the page area.
     panel_open: bool,
+    home: Option<TabId>,
+    chats: Option<super::chats::ChatStore>,
+    /// The conversation on screen, once it has a message.
+    chat: Option<super::chats::Chat>,
+    /// `chat` was reopened: the next agent process continues its session.
+    resume_chat: bool,
     panel_opener: PanelOpener,
     panel_prev_focus: PanelPrevFocus,
     panel_ready: bool,
@@ -988,6 +1023,13 @@ impl Shared {
             chrome: None,
             panel: None,
             panel_open: false,
+            home: None,
+            chats: (kind == WindowKind::Normal)
+                .then(super::chats::default_db_path)
+                .flatten()
+                .map(super::chats::ChatStore::spawn),
+            chat: None,
+            resume_chat: false,
             panel_opener: PanelOpener::None,
             panel_prev_focus: PanelPrevFocus::None,
             panel_ready: false,
@@ -1209,6 +1251,179 @@ impl Shared {
         self.emit(&ChromeEvent::ZoomChanged { zoom });
         self.emit_chip();
         self.emit_summarize_state();
+        self.sync_home();
+    }
+
+    /// The chat fills a new tab and steps aside once a page is there.
+    fn sync_home(&self) {
+        let (home, was_shown) = {
+            let mut state = self.0.lock().unwrap();
+            let home = state.home_tab();
+            if home == state.home {
+                return;
+            }
+            let was_shown = state.panel_shown();
+            state.home = home;
+            (home, was_shown)
+        };
+        if home.is_some() {
+            self.ensure_panel();
+        }
+        let shown = self.0.lock().unwrap().panel_shown();
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let panel_wv = self.0.lock().unwrap().panel.as_ref().map(|v| v.webview());
+            if let Some(wv) = panel_wv {
+                suppress_page_focus(&wv, !shown);
+            }
+            // Takes the keyboard back from a panel that just closed.
+            self.guard_keyboard_focus(std::iter::empty());
+        }
+        self.reapply_panel_bounds();
+        self.emit_home();
+        if shown != was_shown {
+            self.emit(&ChromeEvent::PanelOpenChanged { open: shown });
+        }
+    }
+
+    fn emit_home(&self) {
+        let home = self.0.lock().unwrap().home;
+        self.emit_panel(&super::panel_ipc::PanelEvent::HomeState {
+            tab: home.map(|id| id.0),
+        });
+        if home.is_some() {
+            self.emit_agent_list();
+            self.emit_chats();
+        }
+    }
+
+    fn emit_chats(&self) {
+        let (items, current) = {
+            let state = self.0.lock().unwrap();
+            let Some(chats) = &state.chats else { return };
+            (chats.list(), state.chat.as_ref().map(|c| c.id.clone()))
+        };
+        let items = items
+            .into_iter()
+            .map(|c| super::panel_ipc::ChatItem {
+                agent: crate::acp::agent::agent_def_by_id(&c.agent_id)
+                    .map_or(c.agent_id, |def| def.display_name.to_string()),
+                id: c.id,
+                title: c.title,
+                updated_at: c.updated_at,
+            })
+            .collect();
+        self.emit_panel(&super::panel_ipc::PanelEvent::Chats { items, current });
+    }
+
+    fn save_chat(&self) {
+        let at_home = {
+            let state = self.0.lock().unwrap();
+            let (Some(chats), Some(chat)) = (&state.chats, &state.chat) else {
+                return;
+            };
+            chats.save(chat.clone());
+            state.home.is_some()
+        };
+        if at_home {
+            self.emit_chats();
+        }
+    }
+
+    /// Record `event` in the conversation on screen, starting one if
+    /// `begin` is set.
+    fn record_chat(&self, event: &super::panel_ipc::PanelEvent, begin: bool) {
+        let mut state = self.0.lock().unwrap();
+        if begin && state.chat.is_none() {
+            state.chat = Some(super::chats::Chat::new(&state.agent_picker.active_id));
+        }
+        if let Some(chat) = &mut state.chat {
+            chat.record(event);
+        }
+    }
+
+    /// Leave the current conversation: its agent process ends, its saved
+    /// copy stays. The panel is told by the caller.
+    fn end_conversation(&self) {
+        let client = {
+            let mut state = self.0.lock().unwrap();
+            state.acp_runs.reset();
+            state.last_failed_prompt = None;
+            state.agent_picker.has_messages = false;
+            state.agent_picker.pending_id = None;
+            state.acp_client_agent = None;
+            state.chat = None;
+            state.resume_chat = false;
+            state.acp_client.take()
+        };
+        // Graceful group shutdown on the client task (stdin
+        // close, TERM, KILL), never a bare handle drop.
+        if let Some(client) = client {
+            client.shutdown();
+            drop(client);
+        }
+    }
+
+    fn new_conversation(&self) {
+        self.end_conversation();
+        self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
+        self.emit_gate_waiting(false);
+        self.emit_summarize_state();
+        self.emit_chats();
+    }
+
+    fn open_chat(&self, id: String) {
+        let chat = {
+            let state = self.0.lock().unwrap();
+            // The panel turns the list off meanwhile; a running reply is
+            // never ended by a click there.
+            if state.acp_runs.running() || state.chat.as_ref().is_some_and(|c| c.id == id) {
+                return;
+            }
+            state.chats.as_ref().and_then(|chats| chats.load(id))
+        };
+        let Some(chat) = chat else {
+            self.emit_chats();
+            return;
+        };
+        self.end_conversation();
+        let events = chat.events.clone();
+        {
+            let mut state = self.0.lock().unwrap();
+            let known = crate::acp::agent::agent_def_by_id(&chat.agent_id).is_some();
+            if known {
+                state.agent_picker.active_id = chat.agent_id.clone();
+            }
+            state.agent_picker.has_messages = true;
+            state.resume_chat = known && chat.session_id.is_some();
+            state.chat = Some(chat);
+            // Stays beside the page when the user browses on from here.
+            state.panel_open = true;
+        }
+        self.emit_agent_list();
+        self.emit_panel(&super::panel_ipc::PanelEvent::ChatOpened { events });
+        self.emit_gate_waiting(false);
+        self.emit_summarize_state();
+        self.emit_chats();
+    }
+
+    fn delete_chat(&self, id: String) {
+        let current = {
+            let state = self.0.lock().unwrap();
+            let current = state.chat.as_ref().is_some_and(|c| c.id == id);
+            if current && state.acp_runs.running() {
+                return;
+            }
+            if let Some(chats) = &state.chats {
+                chats.delete(id);
+            }
+            current
+        };
+        if current {
+            self.new_conversation();
+        }
+        self.emit_chats();
     }
 
     /// Window became key: the card/lines become visible again, so the
@@ -1300,7 +1515,10 @@ impl Shared {
             use wry::WebViewExtMacOS;
             let (panel_wv, panel_open) = {
                 let state = self.0.lock().unwrap();
-                (state.panel.as_ref().map(|v| v.webview()), state.panel_open)
+                (
+                    state.panel.as_ref().map(|v| v.webview()),
+                    state.panel_shown(),
+                )
             };
             if let Some(panel_wv) = panel_wv
                 && !panel_open
@@ -1876,6 +2094,29 @@ impl Shared {
             window,
             page_bounds_for(size, panel_open, panel_width),
         )?;
+        // A new view lands on top; on a new tab the panel covers the page.
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let above = {
+                let state = self.0.lock().unwrap();
+                state
+                    .panel
+                    .as_ref()
+                    .or(state.chrome.as_ref())
+                    .map(|v| v.webview())
+            };
+            let page_wv = view.webview();
+            if let Some(above) = above
+                && let Some(parent) = unsafe { page_wv.superview() }
+            {
+                parent.addSubview_positioned_relativeTo(
+                    &page_wv,
+                    objc2_app_kit::NSWindowOrderingMode::Below,
+                    Some(&above),
+                );
+            }
+        }
         self.order_panel();
         // macOS: install the driver prelude in the dedicated named
         // content world for every future document in this webview.
@@ -2721,11 +2962,7 @@ impl Shared {
     }
 
     fn focus_address_js(&self) {
-        let state = self.0.lock().unwrap();
-        if let Some(chrome) = &state.chrome {
-            let _ = chrome
-                .evaluate_script("window.__lume_focus_address && window.__lume_focus_address()");
-        }
+        self.focus_chrome_js("window.__lume_focus_address && window.__lume_focus_address()");
     }
 
     // ---- agent panel ----
@@ -2794,7 +3031,7 @@ impl Shared {
     /// Picker change: host re-checks running state (the disabled
     /// picker is UI only). Silent when the conversation is really
     /// empty, warning bar otherwise; mid-turn picks are rejected.
-    fn pick_agent(&self, id: String) {
+    fn pick_agent(&self, id: String, fresh: bool) {
         let known = crate::acp::agent::agent_def_by_id(&id).is_some();
         let outcome = {
             let mut state = self.0.lock().unwrap();
@@ -2806,6 +3043,7 @@ impl Shared {
             state.agent_picker.pick(&id, known, live_session, running)
         };
         match outcome {
+            PickOutcome::Warn { .. } if fresh => self.confirm_agent_switch(),
             PickOutcome::Warn { from, to } => {
                 let name_of = |agent_id: &str| {
                     crate::acp::agent::agent_def_by_id(agent_id)
@@ -2843,21 +3081,8 @@ impl Shared {
             self.emit_agent_list();
             return;
         };
-        let client = {
-            let mut state = self.0.lock().unwrap();
-            state.acp_runs.reset();
-            state.last_failed_prompt = None;
-            state.acp_client_agent = None;
-            state.acp_client.take()
-        };
-        if let Some(client) = client {
-            client.shutdown();
-            drop(client);
-        }
-        self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
+        self.new_conversation();
         self.emit_agent_list();
-        self.emit_gate_waiting(false);
-        self.emit_summarize_state();
     }
 
     fn cancel_agent_switch(&self) {
@@ -2866,6 +3091,11 @@ impl Shared {
     }
 
     fn emit_panel(&self, event: &super::panel_ipc::PanelEvent) {
+        self.record_chat(event, false);
+        self.show_panel(event);
+    }
+
+    fn show_panel(&self, event: &super::panel_ipc::PanelEvent) {
         let Ok(json) = serde_json::to_string(event) else {
             return;
         };
@@ -2911,14 +3141,13 @@ impl Shared {
     }
 
     fn ensure_panel(&self) {
-        let (exists, window, size, open, width) = {
+        let (exists, window, open, bounds) = {
             let state = self.0.lock().unwrap();
             (
                 state.panel.is_some(),
                 state.window.clone(),
-                state.size,
-                state.panel_open,
-                state.panel_width,
+                state.panel_shown(),
+                state.panel_rect(),
             )
         };
         if exists {
@@ -2939,7 +3168,7 @@ impl Shared {
                     }
                 }),
             &window,
-            panel_bounds(size, open, width),
+            bounds,
         );
         match built {
             Ok(view) => {
@@ -2957,29 +3186,19 @@ impl Shared {
     }
 
     fn reapply_panel_bounds(&self) {
-        let size = {
-            let state = self.0.lock().unwrap();
-            state.size
-        };
-        let (open, width, panel_view_visible) = {
-            let state = self.0.lock().unwrap();
-            (state.panel_open, state.panel_width, state.panel.is_some())
-        };
-        let bounds = page_bounds_for(size, open, width);
-        let panel_bounds = panel_bounds(size, open, width);
         {
             let state = self.0.lock().unwrap();
+            let bounds = page_bounds_for(state.size, state.panel_open, state.panel_width);
             for page in state.pages.values() {
                 if let Some(view) = &page.view {
                     let _ = view.set_bounds(bounds);
                 }
             }
             if let Some(panel) = &state.panel {
-                let _ = panel.set_bounds(panel_bounds);
-                let _ = panel.set_visible(open);
+                let _ = panel.set_bounds(state.panel_rect());
+                let _ = panel.set_visible(state.panel_shown());
             }
         }
-        let _ = panel_view_visible;
         self.restack_agent_tabs();
     }
 
@@ -2992,6 +3211,24 @@ impl Shared {
     /// close, keyboard openers return focus to the balloon, others to
     /// the remembered surface (address bar / page / chrome).
     fn toggle_panel_from(&self, force: Option<bool>, opener: PanelOpener) {
+        // On a new tab the chat is the page: there is nothing to open or
+        // close, so asking for it puts the cursor there.
+        if self.0.lock().unwrap().home.is_some() {
+            if force != Some(false) {
+                #[cfg(target_os = "macos")]
+                {
+                    use wry::WebViewExtMacOS;
+                    let panel_wv = self.0.lock().unwrap().panel.as_ref().map(|v| v.webview());
+                    if let Some(wv) = panel_wv
+                        && let Some(window) = wv.window()
+                    {
+                        window.makeFirstResponder(Some(&wv));
+                    }
+                }
+                self.emit_panel(&super::panel_ipc::PanelEvent::PanelOpened);
+            }
+            return;
+        }
         let prev_focus_now = self.current_keyboard_focus();
         let open = {
             let mut state = self.0.lock().unwrap();
@@ -3107,8 +3344,11 @@ impl Shared {
                 self.emit_chip();
                 self.emit_gate_state();
                 self.emit_agent_list();
+                self.emit_home();
             }
-            PanelCommand::PickAgent { id } => self.pick_agent(id),
+            PanelCommand::OpenChat { id } => self.open_chat(id),
+            PanelCommand::DeleteChat { id } => self.delete_chat(id),
+            PanelCommand::PickAgent { id, fresh } => self.pick_agent(id, fresh),
             PanelCommand::ConfirmSwitch => self.confirm_agent_switch(),
             PanelCommand::CancelSwitch => self.cancel_agent_switch(),
             PanelCommand::AnswerPermission { pending_id, allow } => {
@@ -3159,7 +3399,16 @@ impl Shared {
                     }
                 }
             }
-            PanelCommand::SendMessage { text, mentions } => self.panel_send_message(text, mentions),
+            PanelCommand::SendMessage {
+                text,
+                mentions,
+                fresh,
+            } => {
+                if fresh && !self.0.lock().unwrap().acp_runs.running() {
+                    self.end_conversation();
+                }
+                self.panel_send_message(text, mentions);
+            }
             PanelCommand::ListMentionTabs => {
                 let tabs = mention_tabs(self.0.lock().unwrap().model.tabs());
                 self.emit_panel(&super::panel_ipc::PanelEvent::MentionTabs { tabs });
@@ -3170,26 +3419,7 @@ impl Shared {
                     client.cancel_turn();
                 }
             }
-            PanelCommand::NewConversation => {
-                let client = {
-                    let mut state = self.0.lock().unwrap();
-                    state.acp_runs.reset();
-                    state.last_failed_prompt = None;
-                    state.agent_picker.has_messages = false;
-                    state.agent_picker.pending_id = None;
-                    state.acp_client_agent = None;
-                    state.acp_client.take()
-                };
-                // Graceful group shutdown on the client task (stdin
-                // close, TERM, KILL), never a bare handle drop.
-                if let Some(client) = client {
-                    client.shutdown();
-                    drop(client);
-                }
-                self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
-                self.emit_gate_waiting(false);
-                self.emit_summarize_state();
-            }
+            PanelCommand::NewConversation => self.new_conversation(),
             PanelCommand::ClosePanel => self.toggle_panel(Some(false)),
             PanelCommand::ResizePanel { width } => {
                 {
@@ -3346,6 +3576,19 @@ impl Shared {
         if gate_blocked {
             return;
         }
+        self.record_chat(
+            &super::panel_ipc::PanelEvent::UserMessage {
+                text: text.clone(),
+                chip: self.chip_label().unwrap_or_default(),
+            },
+            true,
+        );
+        {
+            let mut state = self.0.lock().unwrap();
+            // Stays beside the page when the user browses on from here.
+            state.panel_open |= state.home.is_some();
+        }
+        self.save_chat();
         let prompt_text = with_mentions(
             build_prompt(&text, &context),
             &self.mentioned_tabs(mentions),
@@ -3531,7 +3774,10 @@ impl Shared {
                 },
             );
         }
-        self.emit_panel(&super::panel_ipc::PanelEvent::SummaryRequested { chip_label });
+        let requested = super::panel_ipc::PanelEvent::SummaryRequested { chip_label };
+        self.record_chat(&requested, true);
+        self.save_chat();
+        self.show_panel(&requested);
         let retry_text = prompt_text.clone();
         if !self.prompt_agent(
             &hub,
@@ -3556,10 +3802,15 @@ impl Shared {
         let workdir = crate::acp::agent::lume_workdir().ok()?;
         let wake: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(wake_loop));
         let def = self.active_agent_def();
-        {
+        let resume = {
             let mut state = self.0.lock().unwrap();
             state.acp_client_agent = Some((def.id, def.display_name));
-        }
+            state
+                .chat
+                .as_ref()
+                .filter(|_| state.resume_chat)
+                .and_then(|c| c.session_id.clone())
+        };
         Some(crate::acp::client::AcpClient::new(
             runtime,
             def,
@@ -3571,6 +3822,7 @@ impl Shared {
                 hub: Some(hub.clone()),
                 wake,
                 cancel_escalation: Duration::from_secs(5),
+                resume,
                 app_data_dir: None,
             },
         ))
@@ -3650,6 +3902,16 @@ impl Shared {
                 continue;
             }
             let Item::Acp(ev) = item else { unreachable!() };
+            if let AcpEvent::SessionReady { session_id, .. } = ev {
+                let mut state = self.0.lock().unwrap();
+                state.resume_chat = false;
+                if let Some(chat) = &mut state.chat {
+                    chat.session_id = Some(session_id);
+                }
+                drop(state);
+                self.save_chat();
+                continue;
+            }
             let ev_seq = ev.seq();
             let terminal = matches!(
                 ev,
@@ -3744,7 +4006,9 @@ impl Shared {
                     text,
                     allow_line_id: None,
                 },
-                AcpEvent::AgentError { .. } | AcpEvent::AgentExited { .. } => {
+                AcpEvent::AgentError { .. }
+                | AcpEvent::AgentExited { .. }
+                | AcpEvent::SessionReady { .. } => {
                     unreachable!("handled above")
                 }
             };
@@ -3755,6 +4019,7 @@ impl Shared {
         }
         if saw_terminal {
             self.emit_summarize_state();
+            self.save_chat();
         }
         if ended || saw_exit {
             let (client, leftovers) = {
@@ -3911,6 +4176,8 @@ impl Shared {
                 self.emit_tabs();
                 self.emit_active();
                 self.emit_external_access();
+                let open = self.0.lock().unwrap().panel_shown();
+                self.emit(&ChromeEvent::PanelOpenChanged { open });
             }
             ChromeCommand::Navigate { input } => self.navigate(&input),
             ChromeCommand::Reload | ChromeCommand::Retry => {
@@ -4790,6 +5057,11 @@ impl Drop for BrowserWindow {
         if let Some(writer) = self.writer.take() {
             writer.shutdown();
         }
+        // The reply so far, when quitting in the middle of one. Dropping
+        // the store waits for the write.
+        self.shared.save_chat();
+        let chats = self.shared.0.lock().unwrap().chats.take();
+        drop(chats);
         // Webview handlers hold `Shared`, and `State` holds the webviews: an
         // Arc cycle. Break it so the webviews, private store and tao window
         // are actually freed (the window closes when its last Arc drops).
@@ -4976,7 +5248,7 @@ impl BrowserWindow {
             }
         }
         if let Some(panel) = &state.panel {
-            let _ = panel.set_bounds(panel_bounds(size, state.panel_open, state.panel_width));
+            let _ = panel.set_bounds(state.panel_rect());
         }
         drop(state);
         self.shared.restack_agent_tabs();

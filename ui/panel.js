@@ -302,7 +302,7 @@ function renderAssistant(event) {
     const content = document.createElement("div");
     content.className = "agent-content";
     turn.appendChild(content);
-    const copyBtn = makeCopyButton("Copy message", () => plainText(agentBlocks.get(event.message_id).nodes));
+    const copyBtn = makeCopyButton("Copy message", () => plainText(block.nodes));
     turn.appendChild(copyBtn);
     insertBySeq(turn, event.seq);
     block = { turn, content, copyBtn, complete: false, json: "", nodes: [] };
@@ -513,6 +513,8 @@ function renderErrorCard(event) {
   setRunning(false);
   // One card at a time: a new failure replaces the old card node.
   removeErrorCard();
+  if (homeTab != null) shownIn.add(homeTab);
+  updateHome();
   const card = document.createElement("div");
   card.className = "error-card";
   card.setAttribute("role", "alert");
@@ -748,6 +750,119 @@ function regroupTools() {
   for (const g of messagesEl.querySelectorAll(".tool-group")) refreshGroup(g);
 }
 
+// ---- new tab: the chat fills the page area ----
+let homeTab = null; // id of the new tab in front, or null beside a page
+const shownIn = new Set(); // new tabs showing the conversation, not the start view
+const chatListEl = $("chat-list");
+const homeNewBtn = $("home-new");
+
+function onStart() {
+  return homeTab != null && !shownIn.has(homeTab);
+}
+
+function updateHome() {
+  // A running reply is always shown: it can ask a question.
+  if (homeTab != null && running) shownIn.add(homeTab);
+  document.body.classList.toggle("home", homeTab != null);
+  document.body.classList.toggle("start", onStart());
+  autogrowComposer();
+  const reason = running ? "Stop the current reply first" : "";
+  for (const btn of [homeNewBtn, ...chatListEl.querySelectorAll("button")]) {
+    btn.setAttribute("aria-disabled", String(running));
+    btn.title = reason || btn.dataset.hint || "";
+  }
+  if (!onStart() && stuckToBottom) scrollToBottom();
+}
+
+function newConversation() {
+  if (running) return;
+  send({ type: "new_conversation" });
+  inputEl.focus();
+}
+
+function renderChats(event) {
+  chatListEl.textContent = "";
+  for (const chat of event.items) {
+    const item = document.createElement("div");
+    item.className = "chat-item";
+    item.setAttribute("role", "listitem");
+    const current = chat.id === event.current;
+    if (current) item.setAttribute("aria-current", "true");
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "chat-open";
+    open.textContent = chat.title;
+    open.dataset.hint = `${chat.title}\n${chat.agent} · ${new Date(chat.updated_at).toLocaleString()}`;
+    open.addEventListener("click", () => {
+      if (running) return;
+      if (current) {
+        shownIn.add(homeTab);
+        updateHome();
+      } else send({ type: "open_chat", id: chat.id });
+      inputEl.focus();
+    });
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "chat-delete";
+    del.textContent = "×";
+    // Deleting cannot be undone: the first press only asks.
+    const ask = (sure) => {
+      del.classList.toggle("sure", sure);
+      del.textContent = sure ? "Delete?" : "×";
+      del.setAttribute("aria-label", `${sure ? "Confirm: delete" : "Delete"} ${chat.title}`);
+    };
+    ask(false);
+    del.addEventListener("click", () => {
+      if (running) return;
+      if (!del.classList.contains("sure")) return ask(true);
+      send({ type: "delete_chat", id: chat.id });
+      inputEl.focus();
+    });
+    del.addEventListener("blur", () => ask(false));
+    item.addEventListener("mouseleave", () => ask(false));
+    item.append(open, del);
+    chatListEl.appendChild(item);
+  }
+  updateHome();
+}
+
+function resetConversation() {
+  hideCard();
+  hideSwitchBar();
+  gateWaiting = false;
+  applyGateWaiting();
+  clearThinking();
+  clearStarting();
+  stopping = false;
+  setRunning(false);
+  agentBlocks.clear();
+  toolCalls.clear();
+  removeErrorCard();
+  setStuck(true);
+  messagesEl.textContent = "";
+  if (emptyEl) {
+    emptyEl.hidden = false;
+    messagesEl.appendChild(emptyEl);
+  }
+  shownIn.clear();
+  updateHome();
+}
+
+// Show a saved conversation again. Its numbering belongs to an old
+// process: without it, everything new lands below.
+function openChat(events) {
+  resetConversation();
+  for (const event of events) window.__lume_receive({ ...event, seq: null });
+  failRunningTools();
+  agentBlocks.clear();
+  toolCalls.clear();
+  if (homeTab != null) shownIn.add(homeTab);
+  updateHome();
+  setStuck(true);
+}
+
+homeNewBtn.addEventListener("click", newConversation);
+
 // ---- run state / composer ----
 
 function setRunning(next) {
@@ -764,6 +879,7 @@ function setRunning(next) {
     stopping ? "Stopping…" : running ? "Stop reply" : "Send"
   );
   applyHeaderDisabled();
+  updateHome();
 }
 
 let errorCardPresent = false;
@@ -865,7 +981,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (cardEl.contains(document.activeElement)) return;
-  send({ type: "close_panel" });
+  if (homeTab == null) send({ type: "close_panel" });
 });
 document.addEventListener("compositionstart", () => { composing = true; });
 document.addEventListener("compositionend", () => { composing = false; });
@@ -995,6 +1111,13 @@ function sendMessage() {
   const text = inputEl.value;
   if (!text.trim()) return;
   if (gateWaiting) return;
+  // From the start view a message begins a new conversation; the one
+  // before it stays in the list.
+  const fresh = onStart();
+  if (fresh) {
+    resetConversation();
+    shownIn.add(homeTab);
+  }
   removeErrorCard();
   appendUserBubble(text, chipLabel);
   inputEl.value = "";
@@ -1004,7 +1127,7 @@ function sendMessage() {
   setStuck(true);
   setRunning(true);
   showThinking();
-  send({ type: "send_message", text, mentions });
+  send({ type: "send_message", text, mentions, fresh });
 }
 
 function stopReply() {
@@ -1071,6 +1194,19 @@ window.__lume_receive = (event) => {
       if (!gateWaiting) hideCard();
       applyGateWaiting();
       break;
+    case "home_state":
+      homeTab = event.tab;
+      updateHome();
+      break;
+    case "chats":
+      renderChats(event);
+      break;
+    case "chat_opened":
+      openChat(event.events);
+      break;
+    case "user_message":
+      appendUserBubble(event.text, event.chip);
+      break;
     case "chip_state":
       chipLabel = event.label || "No page attached";
       if (chipEl) chipEl.textContent = chipLabel;
@@ -1122,23 +1258,7 @@ window.__lume_receive = (event) => {
       messagesEl.focus();
       break;
     case "conversation_reset":
-      hideCard();
-      hideSwitchBar();
-      gateWaiting = false;
-      applyGateWaiting();
-      clearThinking();
-      clearStarting();
-      stopping = false;
-      setRunning(false);
-      agentBlocks.clear();
-      toolCalls.clear();
-      removeErrorCard();
-      setStuck(true);
-      messagesEl.textContent = "";
-      if (emptyEl) {
-        emptyEl.hidden = false;
-        messagesEl.appendChild(emptyEl);
-      }
+      resetConversation();
       break;
   }
 };
@@ -1153,7 +1273,7 @@ sendBtn.addEventListener("click", () => {
 if (newConvBtn) {
   newConvBtn.addEventListener("click", () => {
     if (newConvBtn.getAttribute("aria-disabled") === "true") return;
-    send({ type: "new_conversation" });
+    newConversation();
   });
 }
 const closePanelBtn = $("close-panel-btn");
@@ -1166,7 +1286,7 @@ if (pickerEl) {
   // The host decides silent switch vs warning bar and owns the
   // active id; it answers with AgentList (revert or confirm).
   pickerEl.addEventListener("change", () => {
-    send({ type: "pick_agent", id: pickerEl.value });
+    send({ type: "pick_agent", id: pickerEl.value, fresh: onStart() });
   });
 }
 const switchStartBtn = $("switch-start");
@@ -1240,5 +1360,6 @@ window.addEventListener("keydown", (e) => {
 });
 
 setRunning(false);
-inputEl.focus();
+// No focus here: on a new tab the address bar has the keyboard.
+// "panel_opened" asks for it.
 send({ type: "ready" });

@@ -16,9 +16,9 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    StopReason, TextContent,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, is_connection_terminated, is_incoming_transport_closed,
@@ -115,6 +115,11 @@ pub enum AcpEvent {
         seq: u64,
         text: String,
     },
+    /// The agent's own id for this conversation, needed to resume it.
+    SessionReady {
+        seq: u64,
+        session_id: String,
+    },
 }
 
 impl AcpEvent {
@@ -126,7 +131,8 @@ impl AcpEvent {
             | AcpEvent::TurnStopped { seq, .. }
             | AcpEvent::AgentExited { seq, .. }
             | AcpEvent::AgentError { seq, .. }
-            | AcpEvent::SystemLine { seq, .. } => *seq,
+            | AcpEvent::SystemLine { seq, .. }
+            | AcpEvent::SessionReady { seq, .. } => *seq,
         }
     }
 
@@ -139,7 +145,8 @@ impl AcpEvent {
             | AcpEvent::TurnStopped { seq: s, .. }
             | AcpEvent::AgentExited { seq: s, .. }
             | AcpEvent::AgentError { seq: s, .. }
-            | AcpEvent::SystemLine { seq: s, .. } => *s = seq,
+            | AcpEvent::SystemLine { seq: s, .. }
+            | AcpEvent::SessionReady { seq: s, .. } => *s = seq,
         }
     }
 }
@@ -779,6 +786,8 @@ pub struct AcpConfig {
     /// How long a cancelled turn may run before Lume terminates the
     /// group itself. Production: 5 s.
     pub cancel_escalation: Duration,
+    /// Agent session to continue instead of starting a new one.
+    pub resume: Option<String>,
     /// Test seam: app-data dir override (the Lume app-data dir; the
     /// opencode config dir is `<app_data>/opencode-config`).
     /// `None` = `<data_dir>/lume`.
@@ -1306,6 +1315,14 @@ async fn run_client_inner(
     let mut first_prompt = Some(first);
     let mut pending: VecDeque<(String, TurnKind)> = VecDeque::new();
     let cancel_escalation = config.cancel_escalation;
+    // Same servers and options as a new session: a resumed one must be
+    // just as isolated.
+    let resume_request = config.resume.clone().map(|id| {
+        let mut request = ResumeSessionRequest::new(id, &params.cwd)
+            .mcp_servers(session_request.mcp_servers.clone());
+        request.meta = session_request.meta.clone();
+        request
+    });
 
     let result = Client
         .v1()
@@ -1400,9 +1417,24 @@ async fn run_client_inner(
                 },
             )
             .await;
-            let session = await_start!(cx.send_request(session_request).block_task());
+            let resuming = resume_request.is_some();
+            let mut resumed = None;
+            if let Some(request) = resume_request {
+                let id = request.session_id.clone();
+                if let Ok(r) = await_start!(cx.send_request(request).block_task()) {
+                    resumed = Some((id, r.config_options));
+                }
+            }
+            // A failed resume falls back to a new session, whose own
+            // error (signed out, dead process) is the one to report.
+            let forgotten = resuming && resumed.is_none();
+            let session = match resumed {
+                Some(session) => Ok(session),
+                None => await_start!(cx.send_request(session_request).block_task())
+                    .map(|s| (s.session_id, s.config_options)),
+            };
             let (session_id, mut session_config_options) = match session {
-                Ok(s) => {
+                Ok((session_id, config_options)) => {
                     send_reliable_async(
                         &tx_main,
                         AcpEvent::StartingPhase {
@@ -1411,7 +1443,27 @@ async fn run_client_inner(
                         },
                     )
                     .await;
-                    (s.session_id, s.config_options.unwrap_or_default())
+                    if forgotten {
+                        send_reliable_async(
+                            &tx_main,
+                            AcpEvent::SystemLine {
+                                seq: 0,
+                                text: format!(
+                                    "{display_name_main} could not reopen this conversation. It does not remember the messages above."
+                                ),
+                            },
+                        )
+                        .await;
+                    }
+                    send_reliable_async(
+                        &tx_main,
+                        AcpEvent::SessionReady {
+                            seq: 0,
+                            session_id: session_id.0.to_string(),
+                        },
+                    )
+                    .await;
+                    (session_id, config_options.unwrap_or_default())
                 }
                 Err(e) => {
                     if is_connection_terminated(&e) || is_incoming_transport_closed(&e) {
@@ -1467,8 +1519,21 @@ async fn run_client_inner(
                         ),
                     );
                     let applied = await_start!(cx.send_request(request).block_task());
-                    if let Ok(applied) = applied {
-                        session_config_options = applied.config_options;
+                    match applied {
+                        Ok(applied) => session_config_options = applied.config_options,
+                        // Without read-only the agent could write files.
+                        Err(e) => {
+                            send_reliable_async(
+                                &tx_main,
+                                AcpEvent::AgentError {
+                                    seq: 0,
+                                    code: AcpError::SessionNewFailed.code().to_string(),
+                                    reason: sanitize_reason(&e.message),
+                                },
+                            )
+                            .await;
+                            return Ok(());
+                        }
                     }
                 }
             }

@@ -341,6 +341,9 @@ def main():
             send_error(req_id, -32000, "Authentication required")
         elif method == "session/set_config_option":
             log("method", method="session/set_config_option", params=params)
+            if MODE == "codex-mode-refused":
+                send_error(req_id, -32603, "mode refused")
+                continue
             if MODE == "codex-shape-slow" and params.get("configId") == "model":
                 time.sleep(1.2)
             if params.get("configId") == "model":
@@ -348,6 +351,16 @@ def main():
             elif params.get("configId") == "mode":
                 config_state["mode"] = params.get("value") or config_state["mode"]
             send_result(req_id, {"configOptions": codex_config_options()})
+        elif method == "session/resume":
+            log("method", method="session/resume", params=params)
+            if MODE == "resume-gone":
+                send_error(req_id, -32002, "Session not found")
+            else:
+                session_id = params.get("sessionId")
+                send_result(
+                    req_id,
+                    {"configOptions": codex_config_options()} if MODE.startswith("codex-") else {},
+                )
         elif method == "session/new":
             session_id = "sess-1"
             mcp_servers = params.get("mcpServers") or []

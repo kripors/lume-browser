@@ -5039,6 +5039,7 @@ mod tests {
                     hub: Some(server.conversation_hub()),
                     wake: None,
                     cancel_escalation: Duration::from_secs(5),
+                    resume: None,
                     app_data_dir: Some(dir.join("appdata")),
                 },
             );
@@ -5117,6 +5118,7 @@ mod tests {
                 hub: Some(server.conversation_hub()),
                 wake: None,
                 cancel_escalation,
+                resume: None,
                 app_data_dir: Some(dir.join("appdata")),
             },
         );
