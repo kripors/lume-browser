@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -447,6 +447,7 @@ struct State {
     panel_open: bool,
     panel_width: f64,
     acp_client: Option<crate::acp::client::AcpClient>,
+    acp_runs: AcpRunTracker,
     runtime: Option<tokio::runtime::Handle>,
     bridge_hub: Option<super::bridge::ConversationHub>,
     bridge_socket: Option<std::path::PathBuf>,
@@ -472,6 +473,57 @@ struct State {
     bridge_tabs: std::sync::Arc<std::sync::Mutex<Vec<super::bridge::BridgeTabInfo>>>,
     #[cfg(debug_assertions)]
     harness_started: bool,
+}
+
+/// Per-window count of prompts handed to the current ACP client and
+/// their terminal events. Terminal events arrive in prompt order, so
+/// a stale TurnStopped/TurnFinished for turn N must not flip the
+/// panel out of turn N+1 (sent during Stopping): when a newer prompt
+/// is already outstanding the stale terminal event is suppressed
+/// host-side. Texts of prompts still outstanding when the process
+/// dies (escalation kill, crash) are relaunched on a fresh client so
+/// a message sent during Stopping is never lost.
+#[derive(Default)]
+struct AcpRunTracker {
+    sent: u64,
+    done: u64,
+    texts: VecDeque<String>,
+    new_line_pending: bool,
+}
+
+impl AcpRunTracker {
+    fn on_send(&mut self, text: String) {
+        self.sent += 1;
+        self.texts.push_back(text);
+    }
+
+    /// Record one terminal event; true = suppress (a newer prompt is
+    /// already outstanding, this end belongs to an older turn).
+    fn on_terminal(&mut self) -> bool {
+        if self.done < self.sent {
+            self.done += 1;
+            self.texts.pop_front();
+            self.done < self.sent
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sent = 0;
+        self.done = 0;
+        self.texts.clear();
+        self.new_line_pending = false;
+    }
+
+    /// Texts whose prompts never terminated (process died under them);
+    /// also resets the counters for the fresh client.
+    fn take_leftovers_reset(&mut self) -> Vec<String> {
+        let leftovers: Vec<String> = self.texts.drain(..).collect();
+        self.sent = 0;
+        self.done = 0;
+        leftovers
+    }
 }
 
 struct PendingDriverCmd {
@@ -515,6 +567,7 @@ impl Shared {
             panel_open: false,
             panel_width: 360.0,
             acp_client: None,
+            acp_runs: AcpRunTracker::default(),
             runtime,
             bridge_hub: None,
             bridge_socket: None,
@@ -2269,15 +2322,21 @@ impl Shared {
             PanelCommand::Stop => {
                 let state = self.0.lock().unwrap();
                 if let Some(client) = &state.acp_client {
-                    client.cancel();
+                    client.cancel_turn();
                 }
             }
             PanelCommand::NewConversation => {
                 let client = {
                     let mut state = self.0.lock().unwrap();
+                    state.acp_runs.reset();
                     state.acp_client.take()
                 };
-                drop(client);
+                // Graceful group shutdown on the client task (stdin
+                // close, TERM, KILL), never a bare handle drop.
+                if let Some(client) = client {
+                    client.shutdown();
+                    drop(client);
+                }
                 self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
             }
             PanelCommand::ClosePanel => self.toggle_panel(Some(false)),
@@ -2285,7 +2344,7 @@ impl Shared {
     }
 
     fn panel_send_message(&self, text: String) {
-        use crate::acp::client::{AcpConfig, ActiveTabContext, build_prompt};
+        use crate::acp::client::{ActiveTabContext, build_prompt};
         let (private, hub, socket, runtime, window_arc, context) = {
             let state = self.0.lock().unwrap();
             let context = match state.model.active_tab() {
@@ -2317,23 +2376,6 @@ impl Shared {
             return;
         };
         let prompt_text = build_prompt(&text, &context);
-        let wake: Option<Arc<dyn Fn() + Send + Sync>> =
-            window_arc.map(|w| Arc::new(move || w.request_redraw()) as Arc<dyn Fn() + Send + Sync>);
-        let make_client = || {
-            let workdir = crate::acp::agent::lume_workdir().ok()?;
-            Some(crate::acp::client::AcpClient::new(
-                &runtime,
-                agent_def_for_window(),
-                AcpConfig {
-                    workdir,
-                    bridge_socket: socket.clone(),
-                    bridge_token: String::new(),
-                    lume_mcp_path: None,
-                    hub: Some(hub.clone()),
-                    wake: wake.clone(),
-                },
-            ))
-        };
         let mut client = {
             let mut state = self.0.lock().unwrap();
             match state.acp_client.take() {
@@ -2347,7 +2389,7 @@ impl Shared {
         let mut sent = false;
         for _ in 0..2 {
             if client.is_none() {
-                client = make_client();
+                client = self.make_acp_client(&hub, &socket, &runtime, window_arc.clone());
                 if client.is_none() {
                     break;
                 }
@@ -2358,18 +2400,54 @@ impl Shared {
             }
             client = None;
         }
+        let fresh_line = if sent {
+            let mut state = self.0.lock().unwrap();
+            state.acp_runs.on_send(prompt_text);
+            std::mem::take(&mut state.acp_runs.new_line_pending)
+        } else {
+            false
+        };
         if !sent {
             self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
                 code: "connection_lost".to_string(),
             });
         }
         self.0.lock().unwrap().acp_client = client;
+        if fresh_line {
+            self.emit_panel(&super::panel_ipc::PanelEvent::NewConversationStarted);
+        }
+    }
+
+    fn make_acp_client(
+        &self,
+        hub: &super::bridge::ConversationHub,
+        socket: &std::path::Path,
+        runtime: &tokio::runtime::Handle,
+        window_arc: Option<Arc<Window>>,
+    ) -> Option<crate::acp::client::AcpClient> {
+        use crate::acp::client::AcpConfig;
+        let workdir = crate::acp::agent::lume_workdir().ok()?;
+        let wake: Option<Arc<dyn Fn() + Send + Sync>> =
+            window_arc.map(|w| Arc::new(move || w.request_redraw()) as Arc<dyn Fn() + Send + Sync>);
+        Some(crate::acp::client::AcpClient::new(
+            runtime,
+            agent_def_for_window(),
+            AcpConfig {
+                workdir,
+                bridge_socket: socket.to_path_buf(),
+                bridge_token: String::new(),
+                lume_mcp_path: None,
+                hub: Some(hub.clone()),
+                wake,
+                cancel_escalation: Duration::from_secs(5),
+            },
+        ))
     }
 
     /// Drain ACP events into the panel (main loop, beside confirm_rx).
     fn drain_acp_events(&self) {
         use crate::acp::client::AcpEvent;
-        let (events, ended) = {
+        let (events, ended, parts) = {
             let state = self.0.lock().unwrap();
             let Some(client) = &state.acp_client else {
                 return;
@@ -2381,29 +2459,93 @@ impl Shared {
             while let Ok(ev) = client.try_recv() {
                 events.push(ev);
             }
-            (events, ended)
+            let parts = (
+                state.bridge_hub.clone(),
+                state.bridge_socket.clone(),
+                state.runtime.clone(),
+                state.window.clone(),
+            );
+            (events, ended, parts)
         };
-        let mut saw_exit = ended;
+        let mut saw_exit = false;
         for ev in events {
+            let terminal = matches!(
+                ev,
+                AcpEvent::TurnFinished { .. }
+                    | AcpEvent::TurnStopped { .. }
+                    | AcpEvent::AgentError { .. }
+                    | AcpEvent::AgentExited { .. }
+            );
+            let fresh_process = matches!(
+                ev,
+                AcpEvent::TurnStopped { killed: true } | AcpEvent::AgentExited { .. }
+            );
+            if matches!(ev, AcpEvent::AgentExited { .. }) {
+                saw_exit = true;
+            }
+            // A late end from an older turn must not flip the panel out
+            // of a newer prompt already sent (e.g. during Stopping).
+            let suppress = terminal && self.0.lock().unwrap().acp_runs.on_terminal();
+            if fresh_process {
+                self.0.lock().unwrap().acp_runs.new_line_pending = true;
+            }
+            if suppress {
+                continue;
+            }
             let panel_ev = match ev {
                 AcpEvent::AgentChunk(text) => super::panel_ipc::PanelEvent::AssistantChunk { text },
                 AcpEvent::TurnFinished { stop_reason } => {
                     super::panel_ipc::PanelEvent::TurnFinished { stop_reason }
                 }
+                AcpEvent::TurnStopped { killed } => {
+                    super::panel_ipc::PanelEvent::TurnStopped { killed }
+                }
                 AcpEvent::AgentError { code } => super::panel_ipc::PanelEvent::AgentError { code },
                 AcpEvent::AgentExited { code } => {
-                    saw_exit = true;
                     super::panel_ipc::PanelEvent::AgentExited { code }
                 }
             };
             self.emit_panel(&panel_ev);
         }
-        if saw_exit {
-            let client = {
+        if ended || saw_exit {
+            let (client, leftovers) = {
                 let mut state = self.0.lock().unwrap();
-                state.acp_client.take()
+                let leftovers = state.acp_runs.take_leftovers_reset();
+                (state.acp_client.take(), leftovers)
             };
-            drop(client);
+            if let Some(client) = client {
+                client.shutdown();
+                drop(client);
+            }
+            // Prompts still outstanding when the process died (sent
+            // during Stopping, then escalation kill/crash) are not
+            // lost: relaunch them once on a fresh process.
+            if !leftovers.is_empty() {
+                let (Some(hub), Some(socket), Some(runtime), window_arc) = parts else {
+                    return;
+                };
+                let mut new_client = self.make_acp_client(&hub, &socket, &runtime, window_arc);
+                let mut fresh_line = false;
+                for text in leftovers {
+                    let Some(c) = new_client.as_ref() else {
+                        break;
+                    };
+                    if c.prompt(text.clone()) {
+                        let mut state = self.0.lock().unwrap();
+                        state.acp_runs.on_send(text);
+                        fresh_line |= std::mem::take(&mut state.acp_runs.new_line_pending);
+                    } else {
+                        new_client = None;
+                        break;
+                    }
+                }
+                if let Some(c) = new_client {
+                    self.0.lock().unwrap().acp_client = Some(c);
+                }
+                if fresh_line {
+                    self.emit_panel(&super::panel_ipc::PanelEvent::NewConversationStarted);
+                }
+            }
         }
     }
 
@@ -3242,8 +3384,10 @@ impl Drop for BrowserWindow {
         // Arc cycle. Break it so the webviews, private store and tao window
         // are actually freed (the window closes when its last Arc drops).
         // Dropped after unlocking: webview teardown may re-enter handlers.
-        // The ACP client is taken out and dropped after unlocking too:
-        // its Drop kills the agent group and revokes the conversation.
+        // The ACP client is taken out after unlocking too: shutdown()
+        // runs the Lume-owned group sequence on the client task and
+        // revokes the conversation (LoopDestroyed pre-terminates
+        // synchronously and disarms before this drop).
         let (teardown, acp_client) = {
             let mut s = self.shared.0.lock().unwrap();
             #[cfg(target_os = "macos")]
@@ -3261,7 +3405,10 @@ impl Drop for BrowserWindow {
                 s.acp_client.take(),
             )
         };
-        drop(acp_client);
+        if let Some(client) = acp_client {
+            client.shutdown();
+            drop(client);
+        }
         drop(teardown);
     }
 }
@@ -3479,6 +3626,18 @@ impl BrowserWindow {
 
     /// Wire the bridge hub + socket for this window's agent panel
     /// (owner window only; called by main after bridge start).
+    /// The live client's process-group guard, for the synchronous
+    /// LoopDestroyed termination in main.rs.
+    pub fn agent_guard(&self) -> Option<Arc<crate::acp::client::ProcessGroupGuard>> {
+        self.shared
+            .0
+            .lock()
+            .unwrap()
+            .acp_client
+            .as_ref()
+            .map(|c| c.guard_arc())
+    }
+
     pub fn set_bridge(&self, hub: super::bridge::ConversationHub, socket: std::path::PathBuf) {
         self.shared.set_bridge(hub, socket);
     }
@@ -3563,6 +3722,31 @@ mod tests {
         assert!(matches!(tiny.size, Size::Logical(s) if s.height == 0.0));
         assert!(matches!(chrome_bounds(size).size, Size::Logical(s) if s.height == 80.0));
         assert!(matches!(full_bounds(size).size, Size::Logical(s) if s.height == 768.0));
+    }
+
+    #[test]
+    fn acp_run_tracker_suppresses_stale_terminal_and_keeps_leftovers() {
+        let mut tracker = AcpRunTracker::default();
+        tracker.on_send("one".into());
+        // Second prompt sent during Stopping, before turn 1 ends.
+        tracker.on_send("two".into());
+        // Turn 1's late end: suppressed (turn 2 outstanding).
+        assert!(tracker.on_terminal());
+        assert!(!tracker.new_line_pending);
+        tracker.new_line_pending = true;
+        // Turn 2's end: delivered; nothing left over.
+        assert!(!tracker.on_terminal());
+        assert!(tracker.take_leftovers_reset().is_empty());
+        // Process dies under a prompt sent during Stopping: the text
+        // survives for relaunch on a fresh process.
+        tracker.on_send("three".into());
+        tracker.on_send("four".into());
+        assert!(tracker.on_terminal()); // three ended, four outstanding
+        let leftovers = tracker.take_leftovers_reset();
+        assert_eq!(leftovers, vec!["four".to_string()]);
+        assert!(tracker.new_line_pending, "caller keeps the fresh-line flag");
+        // Idle terminal (no outstanding prompt) is never suppressed.
+        assert!(!tracker.on_terminal());
     }
 
     fn row(tab_id: u64, position: u64, url: &str, was_active: bool) -> TabRow {

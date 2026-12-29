@@ -11,6 +11,7 @@ const sendIcon = $("send-icon");
 const stopIcon = $("stop-icon");
 
 let running = false;
+let stopping = false;
 let streamingBubble = null;
 let thinkingEl = null;
 let composing = false;
@@ -29,11 +30,16 @@ function hideEmpty() {
 
 function setRunning(next) {
   running = next;
+  if (!next) stopping = false;
   sendIcon.toggleAttribute("hidden", running);
   stopIcon.toggleAttribute("hidden", !running);
   sendBtn.classList.toggle("running", running);
-  sendBtn.title = running ? "Stop reply" : "Send (Enter)";
-  sendBtn.setAttribute("aria-label", running ? "Stop reply" : "Send");
+  sendBtn.classList.toggle("stopping", stopping);
+  sendBtn.title = stopping ? "Stopping…" : running ? "Stop reply" : "Send (Enter)";
+  sendBtn.setAttribute(
+    "aria-label",
+    stopping ? "Stopping…" : running ? "Stop reply" : "Send"
+  );
 }
 
 function clearThinking() {
@@ -73,16 +79,22 @@ function sendMessage() {
   if (!text.trim()) return;
   appendBubble("user", text);
   inputEl.value = "";
+  // A message sent during Stopping queues host-side as the next turn;
+  // the old partial bubble stays, new chunks start a fresh bubble.
+  streamingBubble = null;
+  stopping = false;
   setRunning(true);
   showThinking();
   send({ type: "send_message", text });
 }
 
 function stopReply() {
-  if (!running) return;
+  if (!running || stopping) return;
+  stopping = true;
   clearThinking();
-  setRunning(false);
-  appendStatus("You stopped this reply.", false);
+  setRunning(true);
+  sendBtn.title = "Stopping…";
+  sendBtn.setAttribute("aria-label", "Stopping…");
   send({ type: "stop" });
 }
 
@@ -102,6 +114,17 @@ window.__lume_receive = (event) => {
       streamingBubble = null;
       setRunning(false);
       break;
+    case "turn_stopped":
+      // Partial text kept as-is; the host suppresses a stale stop
+      // when a newer prompt was already sent during Stopping.
+      clearThinking();
+      streamingBubble = null;
+      setRunning(false);
+      appendStatus("You stopped this reply.", false);
+      break;
+    case "new_conversation_started":
+      appendStatus("New conversation started.", false);
+      break;
     case "agent_error":
       clearThinking();
       streamingBubble = null;
@@ -120,6 +143,7 @@ window.__lume_receive = (event) => {
     case "conversation_reset":
       clearThinking();
       streamingBubble = null;
+      stopping = false;
       setRunning(false);
       messagesEl.textContent = "";
       if (emptyEl) {
@@ -131,7 +155,9 @@ window.__lume_receive = (event) => {
 };
 
 sendBtn.addEventListener("click", () => {
-  if (running) stopReply();
+  if (stopping) {
+    // Already stopping: a second press must not cancel the next turn.
+  } else if (running) stopReply();
   else sendMessage();
   inputEl.focus();
 });
@@ -146,7 +172,7 @@ inputEl.addEventListener("keydown", (e) => {
     // IME confirmation Enter must never send.
     if (imeActive) return;
     e.preventDefault();
-    if (!running) sendMessage();
+    if (!running || stopping) sendMessage();
   } else if (e.key === "Escape" && !imeActive) {
     send({ type: "close_panel" });
   }

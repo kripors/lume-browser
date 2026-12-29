@@ -1288,6 +1288,38 @@ mod tests {
     }
 
     #[test]
+    fn stale_turn_ctx_refused_at_drain() {
+        // The drain's execution-time check (window.rs bridge_refusal):
+        // a command stamped under turn N is refused once the mirror
+        // shows no turn (Stop) or a different turn (next conversation
+        // prompt) — before any wake/restack/evaluate.
+        let shared = DriverShared::default();
+        let g = shared.bridge_generation(9);
+        let ctx = BridgeCtx {
+            generation: g,
+            turn: 1,
+            no_wake: false,
+            session: 9,
+            access: BridgeAccess::PageOps,
+            external: false,
+        };
+        shared.set_bridge_turn(9, 1);
+        assert!(shared.bridge_refusal(&ctx).is_none(), "current turn runs");
+        shared.set_bridge_turn(9, 0); // Stop cleared the turn
+        assert!(matches!(
+            shared.bridge_refusal(&ctx),
+            Some(DriverError::NoActiveTurn)
+        ));
+        shared.set_bridge_turn(9, 2); // next turn began; stamp is stale
+        assert!(matches!(
+            shared.bridge_refusal(&ctx),
+            Some(DriverError::NoActiveTurn)
+        ));
+        let fresh = BridgeCtx { turn: 2, ..ctx };
+        assert!(shared.bridge_refusal(&fresh).is_none());
+    }
+
+    #[test]
     fn deadline_passed_only_at_or_after_deadline() {
         let t0 = Instant::now();
         let deadline = t0 + Duration::from_secs(10);

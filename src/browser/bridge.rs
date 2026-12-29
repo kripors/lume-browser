@@ -516,6 +516,8 @@ struct HubInner {
     sessions: HashMap<u64, ConversationId>,
 }
 
+type RevokeHook = Arc<dyn Fn(Vec<u64>) + Send + Sync>;
+
 /// Shared conversation state: baked into the bridge server and cloned to
 /// the ACP client so both see the same active turn and token binding.
 #[derive(Clone, Default)]
@@ -523,6 +525,10 @@ pub struct ConversationHub {
     inner: Arc<Mutex<HubInner>>,
     tokens: TokenRegistry,
     windows: Arc<Mutex<Option<Arc<dyn BridgeWindows>>>>,
+    /// Set by BridgeServer: called with the revoked session ids so
+    /// every attached launched connection is closed (socket EOF makes
+    /// a revoked lume-mcp exit on its own, even in a foreign group).
+    on_revoke: Arc<Mutex<Option<RevokeHook>>>,
 }
 
 impl ConversationHub {
@@ -725,7 +731,14 @@ impl ConversationHub {
                 windows.revoke_session(*session);
             }
         }
+        if let Some(hook) = self.on_revoke.lock().unwrap().clone() {
+            hook(sessions.clone());
+        }
         sessions
+    }
+
+    pub fn set_revoke_hook(&self, hook: RevokeHook) {
+        *self.on_revoke.lock().unwrap() = Some(hook);
     }
 }
 
@@ -747,6 +760,10 @@ pub struct BridgeServer {
     /// Live External connections (session -> shutdown handle) so
     /// toggle-off can close them immediately (D-09).
     external_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
+    /// Live Launched connections (session -> shutdown handle) so
+    /// conversation revocation closes them (socket EOF -> lume-mcp
+    /// exits within 1 s, no group kill needed).
+    launched_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
     /// Discovery file path (sibling of the socket: runtime dir in prod).
     external_path: PathBuf,
 }
@@ -789,6 +806,7 @@ impl BridgeServer {
                     inner: Arc::default(),
                     tokens: tokens.clone(),
                     windows: Arc::default(),
+                    on_revoke: Arc::default(),
                 },
                 tokens,
                 windows,
@@ -801,6 +819,7 @@ impl BridgeServer {
                 external_on: Arc::new(AtomicBool::new(false)),
                 external_token: Arc::new(Mutex::new(None)),
                 external_conns: Arc::new(Mutex::new(HashMap::new())),
+                launched_conns: Arc::new(Mutex::new(HashMap::new())),
             });
         }
         let _ = std::fs::remove_file(&socket_path);
@@ -820,6 +839,7 @@ impl BridgeServer {
                 inner: Arc::default(),
                 tokens: tokens.clone(),
                 windows: Arc::default(),
+                on_revoke: Arc::default(),
             },
             tokens,
             windows,
@@ -832,15 +852,29 @@ impl BridgeServer {
             external_on: Arc::new(AtomicBool::new(false)),
             external_token: Arc::new(Mutex::new(None)),
             external_conns: Arc::new(Mutex::new(HashMap::new())),
+            launched_conns: Arc::new(Mutex::new(HashMap::new())),
             external_path: external_path_for(&socket_path),
         };
         *server.conversations.windows.lock().unwrap() = Some(server.windows.clone());
+        {
+            let launched_conns = server.launched_conns.clone();
+            server
+                .conversations
+                .set_revoke_hook(Arc::new(move |sessions| {
+                    for session in sessions {
+                        if let Some(stream) = launched_conns.lock().unwrap().remove(&session) {
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                    }
+                }));
+        }
         let tokens = server.tokens.clone();
         let conversations = server.conversations.clone();
         let windows = server.windows.clone();
         let limiter = server.limiter.clone();
         let live_sessions = server.live_sessions.clone();
         let external_conns = server.external_conns.clone();
+        let launched_conns = server.launched_conns.clone();
         let shutdown = server.shutdown.clone();
         let next_session = Arc::new(AtomicU64::new(1));
         let conns = Arc::new(AtomicUsize::new(0));
@@ -855,6 +889,7 @@ impl BridgeServer {
                     limiter,
                     live_sessions,
                     external_conns,
+                    launched_conns,
                     next_session,
                     conns,
                     shutdown,
@@ -1074,6 +1109,7 @@ fn accept_loop(
     limiter: Arc<CreateLimiter>,
     live_sessions: LiveSessions,
     external_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
+    launched_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
     next_session: Arc<AtomicU64>,
     conns: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -1095,6 +1131,7 @@ fn accept_loop(
         let limiter = limiter.clone();
         let live_sessions = live_sessions.clone();
         let external_conns = external_conns.clone();
+        let launched_conns = launched_conns.clone();
         let next_session = next_session.clone();
         let conns = conns.clone();
         let _ = std::thread::Builder::new()
@@ -1108,6 +1145,7 @@ fn accept_loop(
                     limiter,
                     live_sessions,
                     external_conns,
+                    launched_conns,
                     next_session,
                     hello_timeout,
                 );
@@ -1155,6 +1193,7 @@ fn handle_connection(
     limiter: Arc<CreateLimiter>,
     live_sessions: LiveSessions,
     external_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
+    launched_conns: Arc<Mutex<HashMap<u64, UnixStream>>>,
     next_session: Arc<AtomicU64>,
     hello_timeout: Duration,
 ) {
@@ -1210,6 +1249,16 @@ fn handle_connection(
             json!({"ok":true,"session":session_id,"kind":if kind.is_external(){"external"}else{"launched"}})
         );
         let _ = w.flush();
+    }
+    if !kind.is_external()
+        && let Ok(shutdown_stream) = reader.get_ref().try_clone()
+    {
+        // Revocation closes launched connections (socket EOF), so a
+        // revoked lume-mcp exits on its own within 1 s.
+        launched_conns
+            .lock()
+            .unwrap()
+            .insert(session_id, shutdown_stream);
     }
     if kind.is_external() {
         // No shutdown handle means toggle-off could not cut this
@@ -1314,6 +1363,7 @@ fn handle_connection(
     live_sessions.lock().unwrap().remove(&session_id);
     conversations.detach_session(session_id);
     external_conns.lock().unwrap().remove(&session_id);
+    launched_conns.lock().unwrap().remove(&session_id);
     let _ = &mut conn;
 }
 
@@ -2982,6 +3032,7 @@ mod tests {
                     lume_mcp_path: Some(lume_mcp),
                     hub: Some(server.conversation_hub()),
                     wake: None,
+                    cancel_escalation: Duration::from_secs(5),
                 },
             );
             assert!(client.prompt("hello"));
@@ -3030,6 +3081,16 @@ mod tests {
         dir: &std::path::Path,
         mode: &str,
     ) -> (tokio::runtime::Runtime, crate::acp::client::AcpClient) {
+        hub_client_esc(server, sock, dir, mode, Duration::from_secs(5))
+    }
+
+    fn hub_client_esc(
+        server: &BridgeServer,
+        sock: &std::path::Path,
+        dir: &std::path::Path,
+        mode: &str,
+        cancel_escalation: Duration,
+    ) -> (tokio::runtime::Runtime, crate::acp::client::AcpClient) {
         use crate::acp::client::{AcpClient, AcpConfig};
         let exe = std::env::current_exe().unwrap();
         let lume_mcp = exe.parent().unwrap().parent().unwrap().join("lume-mcp");
@@ -3048,6 +3109,7 @@ mod tests {
                 lume_mcp_path: Some(lume_mcp),
                 hub: Some(server.conversation_hub()),
                 wake: None,
+                cancel_escalation,
             },
         );
         (rt, client)
@@ -3180,6 +3242,240 @@ mod tests {
         drop(rt2);
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pid_dead_b(pid: u32) -> bool {
+        (unsafe { libc::kill(pid as i32, 0) } == -1)
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    fn wait_pid_dead_b(pid: u32, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pid_dead_b(pid) {
+            assert!(Instant::now() < deadline, "{what} {pid} survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn spawn_pids(log: &std::path::Path) -> Vec<u64> {
+        let body = std::fs::read_to_string(log).unwrap_or_default();
+        body.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["event"] == "spawn")
+            .filter_map(|v| v["pid"].as_u64())
+            .collect()
+    }
+
+    #[test]
+    fn revoke_conversation_closes_launched_connection() {
+        let (server, _state, sock) = fake_server(0);
+        let (conversation, token) = server.mint_launched_conversation();
+        server.begin_turn(conversation, TurnKind::Message).unwrap();
+        let (mut s, mut r) = connect(&sock, &token);
+        let v = call(&mut s, &mut r, json!({"id":1,"tool":"list_tabs","args":{}}));
+        assert!(v.get("result").is_some(), "{v}");
+        server.revoke_conversation(conversation);
+        // Socket EOF reaches the client (lume-mcp exits on this).
+        let line = read_line_timeout(&mut r);
+        assert!(
+            line.is_none(),
+            "revoked connection must close, got {line:?}"
+        );
+        server.end_turn(conversation, 1);
+    }
+
+    #[test]
+    fn crash_exactly_one_agent_exited_token_dead_new_process() {
+        use crate::acp::client::AcpEvent;
+        let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
+        let dir = PathBuf::from("/tmp").join(format!(
+            "lbc{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("fake.log");
+        let (rt, client) = hub_client(&server, &sock, &dir, "crash");
+        assert!(client.prompt("boom"));
+        let mut exited_count = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.is_ended() && Instant::now() < deadline {
+            match client.recv_timeout(Duration::from_millis(200)) {
+                Ok(AcpEvent::AgentExited { .. }) => exited_count += 1,
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(client.is_ended(), "crash ends the client");
+        // A trailing event may still be queued; count what remains.
+        while let Ok(ev) = client.try_recv() {
+            if matches!(ev, AcpEvent::AgentExited { .. }) {
+                exited_count += 1;
+            }
+        }
+        assert_eq!(exited_count, 1, "exactly one AgentExited reaches the panel");
+        assert!(
+            state.evals.lock().unwrap().is_empty(),
+            "no evaluations from the crashed turn"
+        );
+        let token = token_from_fake_log(&log);
+        assert!(!hello_ok(&sock, &token), "old token authenticates nothing");
+        let old_pid = spawn_pids(&log)[0];
+        drop(client);
+        // Next prompt: fresh process, fresh conversation.
+        let (rt2, client2) = hub_client(&server, &sock, &dir, "stream");
+        assert!(client2.prompt("again"));
+        prompt_until_finished(&client2);
+        let pids = spawn_pids(&log);
+        assert_eq!(pids.len(), 2, "two agent processes: {pids:?}");
+        assert_ne!(pids[1], old_pid, "new process after crash");
+        drop(client2);
+        drop(rt2);
+        drop(rt);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escalation_kill_late_call_refused_and_new_process() {
+        use crate::acp::client::AcpEvent;
+        let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
+        let dir = PathBuf::from("/tmp").join(format!(
+            "lbe{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("fake.log");
+        let (rt, client) = hub_client_esc(
+            &server,
+            &sock,
+            &dir,
+            "ignore-cancel-die",
+            Duration::from_millis(1500),
+        );
+        assert!(client.prompt("first"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(AcpEvent::AgentChunk(t)) if t == "working " => break,
+                Ok(_) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(client.cancel_turn());
+        let mut killed = false;
+        while !killed && Instant::now() < deadline {
+            match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(AcpEvent::TurnStopped { killed: k }) => killed = k,
+                Ok(AcpEvent::AgentExited { .. }) => panic!("escalation is TurnStopped"),
+                Ok(_) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(killed, "TurnStopped{{killed:true}} after escalation");
+        // The fake's late tool call (issued after cancel, racing the
+        // kill) is refused no_active_turn and never evaluates.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let replies = if log.exists() {
+                mcp_replies(&log)
+            } else {
+                Vec::new()
+            };
+            let refused = replies.iter().any(|r| {
+                r["error"]["code"] == "no_active_turn"
+                    || serde_json::to_string(r).unwrap().contains("no_active_turn")
+            });
+            if refused {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "late call never refused; replies: {replies:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            state.evals.lock().unwrap().is_empty(),
+            "late call after Stop evaluated nothing"
+        );
+        while !client.is_ended() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(client.is_ended());
+        let token1 = token_from_fake_log(&log);
+        assert!(!hello_ok(&sock, &token1), "killed conversation revoked");
+        assert!(server.active_turn(client.conversation().unwrap()).is_none());
+        let pids1 = spawn_pids(&log);
+        drop(client);
+        // Next prompt spawns a NEW process (new-conversation line is
+        // the window's job; spawn proof here).
+        let (rt2, client2) = hub_client(&server, &sock, &dir, "stream");
+        assert!(client2.prompt("second"));
+        prompt_until_finished(&client2);
+        let pids = spawn_pids(&log);
+        assert_eq!(
+            pids.len(),
+            2,
+            "exactly one new process: {pids:?} vs {pids1:?}"
+        );
+        assert_ne!(pids[1], pids1[0]);
+        drop(client2);
+        drop(rt2);
+        drop(rt);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grandchild_and_mcp_child_dead_after_shutdown_and_drop() {
+        for use_shutdown in [true, false] {
+            let (server, _state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
+            let dir = PathBuf::from("/tmp").join(format!(
+                "lbgs{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let log = dir.join("fake.log");
+            let (rt, client) = hub_client(&server, &sock, &dir, "grandchild-mcp");
+            assert!(client.prompt("hello"));
+            prompt_until_finished(&client);
+            let body = std::fs::read_to_string(&log).unwrap();
+            let events: Vec<Value> = body
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .collect();
+            let gc = events
+                .iter()
+                .find(|v| v["event"] == "grandchild")
+                .expect("grandchild event")["pid"]
+                .as_u64()
+                .expect("grandchild pid") as u32;
+            let mcp = events
+                .iter()
+                .find(|v| v["event"] == "mcp_spawn")
+                .expect("mcp_spawn event")["pid"]
+                .as_u64()
+                .expect("mcp pid") as u32;
+            let leader = client.pid().expect("leader");
+            if use_shutdown {
+                client.shutdown();
+                client.shutdown();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !client.is_ended() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(client.is_ended(), "shutdown ends the client");
+            }
+            drop(client);
+            wait_pid_dead_b(leader, "leader");
+            wait_pid_dead_b(gc, "grandchild");
+            // Reaped-or-zombie: lume-mcp is the fake's child; after the
+            // fake dies it is reparented and reaped by init on expiry.
+            wait_pid_dead_b(mcp, "lume-mcp child");
+            drop(rt);
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

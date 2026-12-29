@@ -8,7 +8,12 @@ Modes (--mode or FAKE_ACP_MODE):
   hostile-permission ask permission for a non-lume tool then a lume tool
   crash             emit one chunk then exit without answering the prompt
   ignore-cancel     emit one chunk and ignore session/cancel
+  ignore-cancel-die ignore cancel, issue one late tool call, then hang
+                    until killed (escalation-kill proof)
+  cooperative-cancel chunk, answer session/cancel with stopReason
+                    cancelled on the first prompt, stream afterwards
   grandchild        spawn a sleep child in the same group and stream
+  grandchild-mcp    grandchild plus a live lume-mcp child in the group
   prompt-error      first prompt gets a JSON-RPC error, later prompts stream
   hang-init         never answer initialize (stays pending)
   flood             emit 2000 chunks then end_turn
@@ -88,7 +93,7 @@ def send_chunk(session_id, text):
     )
 
 
-def send_cancel_wait(seconds):
+def send_cancel_wait(seconds, stop_on_cancel=False):
     """Read from stdin for up to `seconds`, logging any cancel notification."""
     deadline = time.time() + seconds
     cancelled = False
@@ -107,6 +112,8 @@ def send_cancel_wait(seconds):
         if msg.get("method") == "session/cancel":
             cancelled = True
             log("method", method="session/cancel")
+            if stop_on_cancel:
+                break
     return cancelled
 
 
@@ -414,6 +421,64 @@ def handle_prompt(req_id, session_id):
         send_chunk(session_id, "working ")
         cancelled = send_cancel_wait(2.0)
         log("ignore_cancel_done", cancelled=cancelled)
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "ignore-cancel-die":
+        send_chunk(session_id, "working ")
+        cancelled = send_cancel_wait(10.0, stop_on_cancel=True)
+        log("ignore_cancel_done", cancelled=cancelled)
+        # Late tool call issued after cancel: the host must refuse it
+        # (no active turn) and never evaluate it.
+        log("late_tool_call", cancelled=cancelled)
+        if mcp_servers:
+            try:
+                call_mcp(mcp_servers[0], "list_tabs", {})
+            except Exception as exc:  # bridge may already be gone
+                log("late_tool_call_error", error=repr(exc))
+        # Ignore everything until the host kills the group (stdin EOF
+        # breaks the wait; the late end_turn then fails silently).
+        send_cancel_wait(60.0)
+        try:
+            send_result(req_id, {"stopReason": "end_turn"})
+        except Exception:
+            pass
+    elif MODE == "cooperative-cancel":
+        send_chunk(session_id, "partial ")
+        if _PROMPT_COUNT[0] == 1:
+            cancelled = send_cancel_wait(10.0, stop_on_cancel=True)
+            log("cooperative_cancel_done", cancelled=cancelled)
+            try:
+                send_result(
+                    req_id,
+                    {"stopReason": "cancelled" if cancelled else "end_turn"},
+                )
+            except Exception:
+                pass
+        else:
+            send_chunk(session_id, "again")
+            send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "grandchild-mcp":
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        log("grandchild", pid=child.pid, pgid=os.getpgrp())
+        if mcp_servers:
+            server = mcp_servers[0]
+            env = os.environ.copy()
+            for item in server.get("env", []):
+                env[item["name"]] = item["value"]
+            proc = subprocess.Popen(
+                [server["command"]] + list(server.get("args", [])),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+            log("mcp_spawn", pid=proc.pid, command=server["command"])
+        send_chunk(session_id, "Hello ")
+        send_chunk(session_id, "world")
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "grandchild":
         child = subprocess.Popen(

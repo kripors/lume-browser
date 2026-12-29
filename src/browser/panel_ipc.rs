@@ -30,6 +30,14 @@ pub enum PanelEvent {
     TurnFinished {
         stop_reason: String,
     },
+    /// Stop ended the turn (partial text kept). `killed`: the agent
+    /// ignored cancel and its process group was terminated.
+    TurnStopped {
+        killed: bool,
+    },
+    /// Previous process died (crash or escalation kill): the next
+    /// prompt started a new process/new conversation.
+    NewConversationStarted,
     AgentError {
         code: String,
     },
@@ -62,6 +70,10 @@ mod tests {
             parse_panel_command(r#"{"type":"stop"}"#),
             Some(PanelCommand::Stop)
         );
+        let wire = serde_json::to_string(&PanelEvent::TurnStopped { killed: true }).unwrap();
+        assert_eq!(wire, r#"{"type":"turn_stopped","killed":true}"#);
+        let wire = serde_json::to_string(&PanelEvent::NewConversationStarted).unwrap();
+        assert_eq!(wire, r#"{"type":"new_conversation_started"}"#);
         assert_eq!(
             parse_panel_command(r#"{"type":"new_conversation"}"#),
             Some(PanelCommand::NewConversation)

@@ -31,9 +31,22 @@ use crate::browser::bridge::{ConversationHub, ConversationId, TurnKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpEvent {
     AgentChunk(String),
-    TurnFinished { stop_reason: String },
-    AgentExited { code: String },
-    AgentError { code: String },
+    TurnFinished {
+        stop_reason: String,
+    },
+    /// Stop ended the turn host-side. `killed` is true when the agent
+    /// ignored session/cancel past the escalation deadline and Lume
+    /// terminated the whole process group (shared with the crash path:
+    /// revoked, next prompt is a new process/conversation).
+    TurnStopped {
+        killed: bool,
+    },
+    AgentExited {
+        code: String,
+    },
+    AgentError {
+        code: String,
+    },
 }
 
 /// D-04: the active tab's kind is decided host-side, never by the panel.
@@ -132,6 +145,9 @@ struct GuardState {
     /// under the same lock, so whichever comes second performs the kill.
     closed: bool,
     fired: bool,
+    /// Graceful shutdown in progress on the client task: kill_now()
+    /// must not pre-empt the stdin-close/TERM/KILL sequence.
+    graceful: bool,
 }
 
 /// The client's pgid guard, shared between the host handle and the task.
@@ -160,11 +176,31 @@ impl ProcessGroupGuard {
         self.state.lock().unwrap().closed
     }
 
+    pub fn pgid(&self) -> i32 {
+        self.state.lock().unwrap().pgid
+    }
+
+    /// Begin graceful shutdown: the task owns signalling now.
+    pub fn begin_graceful(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.graceful = true;
+    }
+
+    /// The shutdown sequence finished (or quit path signalled sync):
+    /// Drop must not re-signal.
+    pub fn disarm(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.fired = true;
+        state.graceful = false;
+    }
+
     pub fn set_pgid(&self, pgid: i32) {
         let target = {
             let mut state = self.state.lock().unwrap();
             state.pgid = pgid;
-            if state.closed && !state.fired {
+            if state.closed && !state.fired && !state.graceful {
                 state.fired = kill_target_for(pgid).is_some();
                 kill_target_for(pgid)
             } else {
@@ -178,6 +214,9 @@ impl ProcessGroupGuard {
         let target = {
             let mut state = self.state.lock().unwrap();
             state.closed = true;
+            if state.graceful {
+                return;
+            }
             if !state.fired {
                 // Only consume the one shot when a real group is
                 // signalled; with pgid still 0 the later set_pgid kills.
@@ -216,6 +255,222 @@ fn signal_group(target: Option<i32>) {
     let _ = target;
 }
 
+/// Signal a recorded pgid with `sig`, through the same sanity guard
+/// (never 0, 1, or Lume's own group). True = signal delivered signal.
+fn signal_pgid(pgid: i32, sig: i32) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(target) = kill_target_for(pgid) else {
+            return false;
+        };
+        unsafe { libc::kill(target, sig) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgid, sig);
+        false
+    }
+}
+
+/// True while any non-zombie member remains in the group. Zombies are
+/// filtered out (stat scan): an unreaped zombie leader would otherwise
+/// make the group look alive until reap, stalling every teardown by
+/// the full timeouts. A live leader counts, so the quit path still
+/// escalates to SIGKILL when it ignores SIGTERM.
+fn group_alive(pgid: i32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if kill_target_for(pgid).is_none() {
+            return false;
+        }
+        // libproc lists the group's pids; zombies filter out via
+        // proc_pidinfo status (SZOMB), so an unreaped leader alone
+        // does not count as a live group.
+        const SZOMB: u32 = 5;
+        let mut buf = vec![0u8; 4096];
+        let rc = unsafe {
+            libc::proc_listpgrppids(pgid, buf.as_mut_ptr() as *mut _, buf.len() as libc::c_int)
+        };
+        if rc <= 0 {
+            return false;
+        }
+        // The return counts entries on some OS versions and bytes on
+        // others; the buffer tail stays zero either way, so scan all
+        // slots and ignore zero entries.
+        let pids: &[libc::pid_t] = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr() as *const _,
+                buf.len() / std::mem::size_of::<libc::pid_t>(),
+            )
+        };
+        pids.iter().any(|&pid| {
+            if pid <= 0 {
+                return false;
+            }
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+                )
+            };
+            rc > 0 && info.pbi_status != SZOMB
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if kill_target_for(pgid).is_none() {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+                return false;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                return false;
+            };
+            let rest: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+            // fields after comm: state, ppid, pgrp, ...
+            rest.first() != Some(&"Z")
+                && rest.get(2).and_then(|p| p.parse::<i32>().ok()) == Some(pgid)
+        })
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    {
+        if kill_target_for(pgid).is_none() {
+            return false;
+        }
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
+/// Detect leader exit WITHOUT reaping (WNOWAIT): an unreaped leader
+/// keeps its pid/pgid reserved, so the group must be finished before
+/// wait()/try_wait() reaps it.
+fn leader_exited_no_reap(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return true;
+        }
+        // SAFETY: waitid only overwrites fields on success; zeroed is a
+        // valid siginfo on every supported platform.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        // rc == 0: exit reported (still unreaped). ECHILD: already
+        // reaped/gone, so the leader is certainly not running.
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Lume-owned group shutdown (off the main thread, on the client
+/// task): stdin is already closed (the connection streams dropped),
+/// wait 1 s, SIGTERM the group, wait 2 s, SIGKILL the group, then
+/// reap. Group liveness, not just leader exit, gates each step so a
+/// surviving grandchild never slips through.
+async fn shutdown_child(
+    child: &mut tokio::process::Child,
+    guard: &ProcessGroupGuard,
+    wait_after_stdin_close: Duration,
+    wait_after_term: Duration,
+) {
+    let pgid = guard.pgid();
+    let pid = child.id().unwrap_or(0);
+    let group_gone = |pid: u32| !group_alive(pgid) && leader_exited_no_reap(pid);
+    let deadline = tokio::time::Instant::now() + wait_after_stdin_close;
+    while tokio::time::Instant::now() < deadline && !group_gone(pid) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if group_alive(pgid) {
+        signal_pgid(pgid, sigterm());
+        let deadline = tokio::time::Instant::now() + wait_after_term;
+        while tokio::time::Instant::now() < deadline && !group_gone(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    if group_alive(pgid) {
+        signal_pgid(pgid, sigkill());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < deadline && !group_gone(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let _ = child.wait().await;
+    guard.disarm();
+}
+
+#[cfg(unix)]
+fn sigterm() -> i32 {
+    libc::SIGTERM
+}
+#[cfg(not(unix))]
+fn sigterm() -> i32 {
+    0
+}
+#[cfg(unix)]
+fn sigkill() -> i32 {
+    libc::SIGKILL
+}
+#[cfg(not(unix))]
+fn sigkill() -> i32 {
+    0
+}
+
+/// Synchronous quit-path termination (LoopDestroyed, main thread):
+/// SIGTERM every recorded group, poll at most `budget` in total,
+/// then SIGKILL survivors. No tokio wait, no leader-only kill, and
+/// pgids Lume never recorded (0/1/own) are never signalled.
+pub fn terminate_groups_sync(pgids: &[i32], budget: Duration) {
+    #[cfg(unix)]
+    {
+        let targets: Vec<i32> = pgids
+            .iter()
+            .filter_map(|&p| kill_target_for(p))
+            .map(|t| -t)
+            .collect();
+        for &pgid in &targets {
+            signal_pgid(pgid, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + budget;
+        while std::time::Instant::now() < deadline && targets.iter().any(|&p| group_alive(p)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for &pgid in &targets {
+            if group_alive(pgid) {
+                signal_pgid(pgid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgids, budget);
+    }
+}
+
 impl Default for ProcessGroupGuard {
     fn default() -> Self {
         Self::new()
@@ -240,11 +495,15 @@ pub struct AcpConfig {
     pub hub: Option<ConversationHub>,
     /// Called after each event lands (host loop wake, e.g. request_redraw).
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// How long a cancelled turn may run before Lume terminates the
+    /// group itself. Production: 5 s.
+    pub cancel_escalation: Duration,
 }
 
 enum ClientCommand {
     Prompt(String),
     Cancel,
+    Shutdown,
 }
 
 /// Host handle to one conversation's ACP task. Constructing it spawns no
@@ -254,6 +513,7 @@ pub struct AcpClient {
     pid: Arc<AtomicU32>,
     guard: Arc<ProcessGroupGuard>,
     ended: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
     conversation: Option<ConversationId>,
     hub: Option<ConversationHub>,
     events: std::sync::mpsc::Receiver<AcpEvent>,
@@ -264,8 +524,12 @@ impl Drop for AcpClient {
     /// End the child group at any stage, even while initialize or
     /// session/new is still pending in the task, and revoke the
     /// conversation (token + sessions + state) via the full hub path.
+    /// After an explicit shutdown() the graceful sequence on the task
+    /// owns signalling, so Drop must not pre-empt it with SIGKILL.
     fn drop(&mut self) {
-        self.guard.kill_now();
+        if !self.shutdown_requested.load(Ordering::SeqCst) {
+            self.guard.kill_now();
+        }
         if let (Some(hub), Some(conversation)) = (&self.hub, self.conversation) {
             hub.revoke_full(conversation);
         }
@@ -283,6 +547,7 @@ impl AcpClient {
         let task_guard = guard.clone();
         let ended = Arc::new(AtomicBool::new(false));
         let task_ended = ended.clone();
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
         let (conversation, hub) = match &config.hub {
             Some(hub) => {
                 let (conversation, token) = hub.mint_launched();
@@ -310,6 +575,7 @@ impl AcpClient {
             pid,
             guard,
             ended,
+            shutdown_requested,
             conversation,
             hub,
             events: event_rx,
@@ -329,6 +595,23 @@ impl AcpClient {
         self.ended.load(Ordering::SeqCst)
     }
 
+    /// True while the task can still take prompts.
+    #[allow(dead_code)] // test seam; is_ended is the production read
+    pub fn is_alive(&self) -> bool {
+        !self.is_ended()
+    }
+
+    /// Recorded process-group id (0 before spawn); quit-path
+    /// termination signals only ids Lume recorded here.
+    #[allow(dead_code)] // read via guard.pgid() in production
+    pub fn pgid(&self) -> i32 {
+        self.guard.pgid()
+    }
+
+    pub(crate) fn guard_arc(&self) -> Arc<ProcessGroupGuard> {
+        self.guard.clone()
+    }
+
     /// Send one prompt text (already built with [`build_prompt`] by the host).
     pub fn prompt(&self, text: impl Into<String>) -> bool {
         if self.is_ended() {
@@ -339,13 +622,32 @@ impl AcpClient {
             .is_ok()
     }
 
-    pub fn cancel(&self) -> bool {
-        // Stop clears the active turn at once (host-side backstop: any
-        // already-stamped bridge call is refused when drained).
+    /// Stop: session/cancel to the agent AND the host clears the
+    /// conversation's active turn at once, before any agent reply.
+    /// From this instant dispatch refuses no_active_turn and queued
+    /// commands are refused at execution time. The bridge session is
+    /// NOT revoked: a cooperating agent keeps the same ACP session.
+    pub fn cancel_turn(&self) -> bool {
         if let (Some(hub), Some(conversation)) = (&self.hub, self.conversation) {
             hub.clear_turn_on_stop(conversation);
         }
         self.commands.send(ClientCommand::Cancel).is_ok()
+    }
+
+    /// Graceful Lume-owned shutdown on the client task (close stdin,
+    /// 1 s, SIGTERM group, 2 s, SIGKILL group, reap, revoke via task
+    /// end). Idempotent; safe while initialize/session/new is pending.
+    pub fn shutdown(&self) {
+        if self.shutdown_requested.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.commands.send(ClientCommand::Shutdown).is_ok() {
+            self.guard.begin_graceful();
+        } else {
+            // Task already gone: take the immediate path.
+            self.shutdown_requested.store(false, Ordering::SeqCst);
+            self.guard.kill_now();
+        }
     }
 
     /// Child pid once spawned; None before the first prompt.
@@ -515,6 +817,7 @@ async fn run_client_inner(
         match cmd_rx.recv().await {
             Some(ClientCommand::Prompt(text)) => break text,
             Some(ClientCommand::Cancel) => continue,
+            Some(ClientCommand::Shutdown) => return,
             None => return,
         }
     };
@@ -592,6 +895,7 @@ async fn run_client_inner(
     let exited_outer = exited.clone();
     let mut first_prompt = Some(first);
     let mut pending: VecDeque<String> = VecDeque::new();
+    let cancel_escalation = config.cancel_escalation;
 
     let result = Client
         .v1()
@@ -613,10 +917,31 @@ async fn run_client_inner(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(streams, async move |cx: ConnectionTo<Agent>| {
-            let init = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await;
+            let mut pending_cancel = false;
+            // Await a start-up request while still honouring host
+            // commands: Stop during initialize/session/new is remembered
+            // and applied to the first prompt; Shutdown (or a dropped
+            // host handle) ends the connection at once.
+            macro_rules! await_start {
+                ($fut:expr) => {{
+                    let fut = $fut;
+                    tokio::pin!(fut);
+                    loop {
+                        tokio::select! {
+                            res = &mut fut => break res,
+                            cmd = cmd_rx.recv() => match cmd {
+                                Some(ClientCommand::Prompt(t)) => pending.push_back(t),
+                                Some(ClientCommand::Cancel) => pending_cancel = true,
+                                Some(ClientCommand::Shutdown) | None => return Ok(()),
+                            }
+                        }
+                    }
+                }};
+            }
+            let init = await_start!(
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+            );
             if let Err(e) = init {
                 if is_connection_terminated(&e) || is_incoming_transport_closed(&e) {
                     send_reliable_async(
@@ -637,7 +962,7 @@ async fn run_client_inner(
                 }
                 return Ok(());
             }
-            let session = cx.send_request(session_request).block_task().await;
+            let session = await_start!(cx.send_request(session_request).block_task());
             let session_id = match session {
                 Ok(s) => s.session_id,
                 Err(e) => {
@@ -669,14 +994,11 @@ async fn run_client_inner(
                 } else {
                     match cmd_rx.recv().await {
                         Some(ClientCommand::Prompt(t)) => t,
-                        Some(ClientCommand::Cancel) => {
-                            if let Some((hub, conversation)) = &turn_hub {
-                                hub.clear_turn_on_stop(*conversation);
-                            }
-                            let _ =
-                                cx.send_notification(CancelNotification::new(session_id.clone()));
-                            continue;
-                        }
+                        // No turn is active between prompts: a Stop that
+                        // lands here (pressed twice, or just as the turn
+                        // ended) must not cancel the next turn.
+                        Some(ClientCommand::Cancel) => continue,
+                        Some(ClientCommand::Shutdown) => return Ok(()),
                         None => return Ok(()),
                     }
                 };
@@ -702,23 +1024,68 @@ async fn run_client_inner(
                     session_id.clone(),
                     vec![ContentBlock::Text(TextContent::new(text))],
                 );
+                // Stop pressed while starting (before this turn existed)
+                // applies to this prompt instead of vanishing.
+                let mut cancel_req = false;
+                let mut cancel_deadline: Option<tokio::time::Instant> = None;
+                if pending_cancel {
+                    pending_cancel = false;
+                    cancel_req = true;
+                    cancel_deadline = Some(tokio::time::Instant::now() + cancel_escalation);
+                    if let (Some((hub, conversation)), Some(_n)) = (&turn_hub, turn) {
+                        hub.clear_turn_on_stop(*conversation);
+                    }
+                    let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
+                }
                 let fut = cx.send_request(request).block_task();
                 tokio::pin!(fut);
                 let response = loop {
                     tokio::select! {
+                        biased;
                         res = &mut fut => break res,
+                        _ = tokio::time::sleep_until(
+                            cancel_deadline.unwrap_or_else(|| {
+                                tokio::time::Instant::now() + Duration::from_secs(86400)
+                            })
+                        ), if cancel_req => {
+                            // Escalation: the agent ignored session/cancel
+                            // for the whole window. One terminate path,
+                            // shared with crash: the connection ends, the
+                            // group shutdown below runs, run_client
+                            // revokes the conversation. Prompts queued in
+                            // `pending` die with this client; the host
+                            // relaunches their texts on a fresh process.
+                            if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
+                                hub.end_turn(*conversation, n);
+                            }
+                            send_reliable_async(
+                                &tx_main,
+                                AcpEvent::TurnStopped { killed: true },
+                            )
+                            .await;
+                            return Ok(());
+                        }
                         cmd = cmd_rx.recv() => match cmd {
+                            // Sent during Stopping: queued, runs as the
+                            // next turn only after this prompt resolves.
                             Some(ClientCommand::Prompt(t)) => pending.push_back(t),
                             Some(ClientCommand::Cancel) => {
-                                if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
-                                    hub.clear_turn_on_stop(*conversation);
-                                    let _ = n;
+                                if !cancel_req {
+                                    cancel_req = true;
+                                    cancel_deadline = Some(
+                                        tokio::time::Instant::now() + cancel_escalation,
+                                    );
+                                    if let (Some((hub, conversation)), Some(_n)) =
+                                        (&turn_hub, turn)
+                                    {
+                                        hub.clear_turn_on_stop(*conversation);
+                                    }
+                                    let _ = cx.send_notification(CancelNotification::new(
+                                        session_id.clone(),
+                                    ));
                                 }
-                                let _ = cx.send_notification(CancelNotification::new(
-                                    session_id.clone(),
-                                ));
                             }
-                            None => {
+                            Some(ClientCommand::Shutdown) | None => {
                                 if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
                                     hub.end_turn(*conversation, n);
                                 }
@@ -732,13 +1099,17 @@ async fn run_client_inner(
                 }
                 match response {
                     Ok(resp) => {
-                        send_reliable_async(
-                            &tx_main,
+                        // Cancelled turn: TurnStopped (session usable),
+                        // never a plain TurnFinished the panel could
+                        // mistake for the next turn's end.
+                        let ev = if cancel_req {
+                            AcpEvent::TurnStopped { killed: false }
+                        } else {
                             AcpEvent::TurnFinished {
                                 stop_reason: stop_reason_wire(&resp.stop_reason),
-                            },
-                        )
-                        .await;
+                            }
+                        };
+                        send_reliable_async(&tx_main, ev).await;
                     }
                     Err(e) => {
                         // Dead connection/process -> AgentExited. A live
@@ -770,12 +1141,18 @@ async fn run_client_inner(
         })
         .await;
 
-    // Connection ended. Kill the group BEFORE reaping: an unreaped child
-    // keeps its pid/pgid reserved, so the kill cannot hit a reused pid
-    // and still reaches grandchildren (lume-mcp, helpers) of a leader
-    // that already exited. Nothing else reaps the child earlier.
-    guard.kill_now();
-    let _ = child.wait().await;
+    // Connection ended for any reason (prompt done + host gone,
+    // shutdown, escalation kill, crash): Lume-owned group shutdown.
+    // Stdin is already closed (connection streams dropped); the
+    // sequence waits, then signals the GROUP (never only the leader,
+    // and never reaping before the group is finished), then reaps.
+    shutdown_child(
+        &mut child,
+        &guard,
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+    )
+    .await;
     if result.is_err() && !exited_outer.swap(true, Ordering::SeqCst) {
         send_reliable_async(
             &events,

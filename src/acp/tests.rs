@@ -1,3 +1,4 @@
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,7 @@ fn test_config(dir: &Path) -> AcpConfig {
         lume_mcp_path: Some(lume_mcp_exe()),
         hub: None,
         wake: None,
+        cancel_escalation: Duration::from_secs(5),
     }
 }
 
@@ -689,7 +691,7 @@ fn acp_cancel_clears_active_turn_immediately() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(hub.active_turn(conversation).is_some(), "turn began");
-    assert!(client.cancel());
+    assert!(client.cancel_turn());
     assert!(
         hub.active_turn(conversation).is_none(),
         "Stop clears the turn at once"
@@ -929,7 +931,7 @@ fn acp_stop_during_ignore_cancel_following_prompt_completes() {
             Err(e) => panic!("ignore-cancel: {e:?}"),
         }
     }
-    assert!(client.cancel());
+    assert!(client.cancel_turn());
     assert!(
         hub.active_turn(conversation).is_none(),
         "composer usable at once: turn cleared by Stop"
@@ -939,15 +941,24 @@ fn acp_stop_during_ignore_cancel_following_prompt_completes() {
         "following prompt accepted on a fresh turn"
     );
     let mut finished = 0;
+    let mut stopped = 0;
     let deadline = Instant::now() + Duration::from_secs(30);
-    while finished < 2 && Instant::now() < deadline {
+    while finished + stopped < 2 && Instant::now() < deadline {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(AcpEvent::TurnFinished { .. }) => finished += 1,
+            Ok(AcpEvent::TurnStopped { killed }) => {
+                assert!(!killed, "agent ended the turn itself within escalation");
+                stopped += 1;
+            }
             Ok(_) => {}
             Err(e) => panic!("waiting for finishes: {e:?} (finished={finished})"),
         }
     }
-    assert_eq!(finished, 2, "both prompts complete");
+    assert_eq!(finished, 1, "second prompt ends normally");
+    assert_eq!(
+        stopped, 1,
+        "stopped prompt reports TurnStopped, not finished"
+    );
     assert!(hub.active_turn(conversation).is_none());
     drop(client);
     drop(rt);
@@ -962,6 +973,228 @@ fn acp_guard_never_signals_zero_one_or_own_group() {
     assert_eq!(kill_target(own, own), None);
     assert_eq!(kill_target(-5, own), None);
     assert_eq!(kill_target(1234, own), Some(-1234));
+}
+
+fn pid_dead(pid: u32) -> bool {
+    (unsafe { libc::kill(pid as i32, 0) } == -1)
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn wait_pid_dead(pid: u32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !pid_dead(pid) {
+        assert!(Instant::now() < deadline, "{what} {pid} survived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_ended(client: &AcpClient) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !client.is_ended() {
+        assert!(Instant::now() < deadline, "client never ended");
+        std::thread::sleep(Duration::from_millis(20));
+        // Keep the event channel draining so the task never blocks.
+        while client.try_recv().is_ok() {}
+    }
+}
+
+fn wait_chunk(client: &AcpClient, expect: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::AgentChunk(text)) => {
+                assert_eq!(text, expect);
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => panic!("waiting for chunk {expect:?}: {e:?}"),
+        }
+    }
+}
+
+#[test]
+fn acp_cooperative_cancel_turn_stopped_session_continues() {
+    use crate::browser::bridge::ConversationHub;
+    let dir = short_dir("coop");
+    let log = dir.join("fake.log");
+    let hub = ConversationHub::default();
+    let mut cfg = test_config(&dir);
+    cfg.hub = Some(hub.clone());
+    let rt = runtime();
+    let client = AcpClient::new(rt.handle(), fake_def("cooperative-cancel", &log, 0), cfg);
+    let conversation = client.conversation().unwrap();
+    assert!(client.prompt("first"));
+    wait_chunk(&client, "partial ");
+    assert!(client.cancel_turn());
+    // Second press while stopping: harmless, must not poison anything.
+    assert!(client.cancel_turn());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut stopped = false;
+    while !stopped && Instant::now() < deadline {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::TurnStopped { killed }) => {
+                assert!(!killed, "cooperative agent keeps its process");
+                stopped = true;
+            }
+            Ok(AcpEvent::AgentExited { .. }) => panic!("session must survive Stop"),
+            Ok(_) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(stopped, "TurnStopped arrived");
+    assert!(hub.active_turn(conversation).is_none());
+    let pid = client.pid().expect("spawned");
+    // Same session, next turn completes normally.
+    assert!(client.prompt("second"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut finished = false;
+    while !finished && Instant::now() < deadline {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::TurnFinished { .. }) => finished = true,
+            Ok(AcpEvent::TurnStopped { .. }) => panic!("second turn wrongly stopped"),
+            Ok(_) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(finished, "second turn finished");
+    assert_eq!(client.pid(), Some(pid), "same process after Stop");
+    // Stop pressed just as a turn ended (idle): must not cancel next.
+    assert!(client.cancel_turn());
+    assert!(client.prompt("third"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut finished = false;
+    while !finished && Instant::now() < deadline {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::TurnFinished { .. }) => finished = true,
+            Ok(AcpEvent::TurnStopped { .. }) => panic!("idle Stop cancelled next turn"),
+            Ok(_) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(finished, "third turn finished after idle Stop");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_ignore_cancel_escalation_kills_group() {
+    let dir = short_dir("escalate");
+    let log = dir.join("fake.log");
+    let mut cfg = test_config(&dir);
+    cfg.cancel_escalation = Duration::from_millis(300);
+    let rt = runtime();
+    let client = AcpClient::new(rt.handle(), fake_def("ignore-cancel-die", &log, 0), cfg);
+    assert!(client.prompt("first"));
+    wait_chunk(&client, "working ");
+    let pid = client.pid().expect("spawned");
+    assert!(client.cancel_turn());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut killed = false;
+    while !killed && Instant::now() < deadline {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::TurnStopped { killed: k }) => killed = k,
+            Ok(AcpEvent::AgentExited { .. }) => panic!("escalation reports TurnStopped"),
+            Ok(_) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(killed, "escalation fired TurnStopped{{killed:true}}");
+    assert!(methods(&log).iter().any(|m| m == "session/cancel"));
+    wait_ended(&client);
+    wait_pid_dead(pid, "agent leader after escalation");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_shutdown_kills_grandchild_group() {
+    let dir = short_dir("gcshutdown");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def("grandchild", &log, 0),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    wait_for(&client, Duration::from_secs(15));
+    let grandchild = log_events(&log, "grandchild")[0]["pid"]
+        .as_u64()
+        .expect("grandchild pid") as u32;
+    let leader = client.pid().expect("leader");
+    client.shutdown();
+    client.shutdown(); // idempotent no-op
+    wait_ended(&client);
+    wait_pid_dead(leader, "leader after shutdown");
+    wait_pid_dead(grandchild, "grandchild after shutdown");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_stop_while_starting_then_new_client_works() {
+    let dir = short_dir("starthang");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def("hang-init", &log, 0),
+        test_config(&dir),
+    );
+    assert!(client.prompt("first"));
+    // Wait until initialize is observably pending at the fake.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !methods(&log).iter().any(|m| m == "initialize-hang") {
+        assert!(Instant::now() < deadline, "fake never saw initialize");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = client.pid().expect("spawned during init");
+    assert!(client.cancel_turn(), "Stop during start accepted");
+    client.shutdown();
+    wait_ended(&client);
+    wait_pid_dead(pid, "hang-init leader after shutdown during start");
+    drop(client);
+    // Panel usable again: a fresh client completes a normal turn.
+    let dir2 = short_dir("startrestart");
+    let log2 = dir2.join("fake.log");
+    let client2 = AcpClient::new(
+        rt.handle(),
+        fake_def("stream", &log2, 0),
+        test_config(&dir2),
+    );
+    assert!(client2.prompt("again"));
+    wait_for(&client2, Duration::from_secs(15));
+    drop(client2);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn acp_terminate_groups_sync_respects_guards_and_budget() {
+    use super::client::terminate_groups_sync;
+    let own = unsafe { libc::getpgrp() };
+    // 0 / 1 / own records are skipped un-signalled; a live fake group
+    // (sleep ignoring nothing) is terminated inside the budget.
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let t0 = Instant::now();
+    terminate_groups_sync(&[0, 1, own, pid], Duration::from_millis(500));
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "sync termination overran budget: {elapsed:?}"
+    );
+    let _ = child.wait(); // reap the zombie before the dead-pid check
+    wait_pid_dead(pid as u32, "sleep leader after sync terminate");
+    // Own group untouched by construction: we are still here.
 }
 
 /// Every descendant of `root` as (pid, command line).
@@ -1034,6 +1267,7 @@ fn isolation_probe() {
             lume_mcp_path: Some(lume_mcp_exe()),
             hub: None,
             wake: None,
+            cancel_escalation: Duration::from_secs(5),
         },
     );
     assert!(client.prompt(format!(
