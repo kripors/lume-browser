@@ -172,6 +172,21 @@ fn load_ended(page: &mut PageRuntime) -> bool {
     page.idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_GRACE
 }
 
+/// The address of the document on screen. None while a load runs: WebKit
+/// then reports the address being loaded, not the one being shown.
+fn settled_url(view: &WebView) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use wry::WebViewExtMacOS;
+        if unsafe { view.webview().isLoading() } {
+            return None;
+        }
+    }
+    view.url()
+        .ok()
+        .filter(|u| !u.is_empty() && u != "about:blank")
+}
+
 #[cfg(not(target_os = "macos"))]
 fn load_ended(page: &mut PageRuntime) -> bool {
     page.load_started
@@ -4410,7 +4425,7 @@ impl Shared {
         self.sweep_sleep_eligible();
         let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
         for id in tab_ids {
-            let failed = {
+            let (failed, moved) = {
                 let mut s = self.0.lock().unwrap();
                 let loading = s.model.get(id).is_some_and(|t| t.loading);
                 let Some(page) = s.pages.get_mut(&id) else {
@@ -4426,13 +4441,35 @@ impl Shared {
                         view.can_go_forward().unwrap_or(false),
                     )
                 });
+                // The error page keeps its own address and history state.
+                let live_url = page
+                    .view
+                    .as_ref()
+                    .filter(|_| !page.showing_error)
+                    .and_then(settled_url);
                 if let Some((back, forward)) = bounds {
                     s.driver_shared.note_history_bounds(id, back, forward);
                 }
-                failed
+                // Sites like YouTube change page without a load, so the
+                // Back button and address follow the live view here.
+                let moved = !failed
+                    && live_url.is_some_and(|url| {
+                        s.model.get_mut(id).is_some_and(|tab| {
+                            let (back, forward) = bounds.unwrap_or_default();
+                            tab.follow_live(url, back, forward)
+                        })
+                    });
+                (failed, moved)
             };
             if failed {
                 self.fail(id);
+            }
+            if moved {
+                self.emit_tabs();
+                if self.active_id() == Some(id) {
+                    self.emit_active();
+                }
+                self.mark_dirty();
             }
         }
         // Progress only while loading: estimatedProgress keeps changing after didFinish and would re-arm stop.

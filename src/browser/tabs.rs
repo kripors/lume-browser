@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::address::is_secure;
 use super::zoom::ACTUAL_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -101,6 +102,23 @@ impl TabState {
     pub fn mark_awake(&mut self) {
         self.sleeping = false;
         self.live = true;
+    }
+
+    /// Take the address and history state of the page on screen. Returns
+    /// true when something changed. A running load owns them until it ends.
+    pub fn follow_live(&mut self, url: String, can_go_back: bool, can_go_forward: bool) -> bool {
+        if self.loading
+            || (self.url == url
+                && self.can_go_back == can_go_back
+                && self.can_go_forward == can_go_forward)
+        {
+            return false;
+        }
+        self.secure = is_secure(&url);
+        self.url = url;
+        self.can_go_back = can_go_back;
+        self.can_go_forward = can_go_forward;
+        true
     }
 }
 
@@ -360,6 +378,22 @@ mod tests {
         let d = m.open();
         assert_eq!(m.order(), vec![a, d, b, c]);
         assert_eq!(m.active_id(), Some(d));
+    }
+
+    #[test]
+    fn follow_live_updates_once_and_never_during_a_load() {
+        let mut t = TabState::new(TabId(1));
+        let video = || "https://site.test/watch".to_string();
+        t.loading = true;
+        assert!(!t.follow_live(video(), true, false));
+        assert_eq!((t.url.as_str(), t.can_go_back), ("", false));
+        t.loading = false;
+        assert!(t.follow_live(video(), true, false));
+        assert_eq!(
+            (t.url.as_str(), t.can_go_back, t.secure),
+            (video().as_str(), true, true)
+        );
+        assert!(!t.follow_live(video(), true, false), "no repeat events");
     }
 
     #[test]
