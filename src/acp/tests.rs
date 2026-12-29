@@ -1398,6 +1398,18 @@ fn isolation_probe() {
                 "git ",
             ],
         ),
+        // Live run by the orchestrator: adjust this list with evidence
+        // from the printed process tree, never to make a failure pass
+        // silently. Node/npm appear because the pinned npx adapter
+        // runs on them; the agent's own binary is its adapter wrapper.
+        "codex" => (
+            codex(),
+            &["codex", "lume-mcp", "node", "npx", "npm"],
+        ),
+        "opencode" => (
+            opencode(),
+            &["opencode", "lume-mcp", "node", "npm"],
+        ),
         other => panic!("no isolation probe for agent {other}"),
     };
     let outside = short_dir("probe-out");
