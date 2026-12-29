@@ -41,11 +41,29 @@ pub enum PanelCommand {
     ListMentionTabs,
     Stop,
     NewConversation,
-    /// D-03 card answer (host-issued pending id only).
+    /// Gate card answer (host-issued pending id only).
+    /// `remember` defaults to false for backwards compatibility and is
+    /// ignored for kinds `tab` and `wake` (and `pay`).
     AnswerPermission {
         pending_id: u64,
         allow: bool,
+        #[serde(default)]
+        remember: bool,
     },
+    /// Per-conversation read-only switch (S-06).
+    SetReadOnly {
+        on: bool,
+    },
+    /// Pause the launched agent in this conversation (S-09).
+    PauseAgent,
+    /// Pause the launched agent and bring its current tab to the front (S-09).
+    TakeOverAgent,
+    /// Resume a paused agent (S-09).
+    ResumeAgent,
+    /// Open the audit drawer and stream recent entries (S-10).
+    OpenAudit,
+    /// Close the audit drawer and stop periodic refreshes (S-10).
+    CloseAudit,
     /// "Allow this tab" by host-issued line id (never a tab id).
     AllowTabByLine {
         line_id: u64,
@@ -164,13 +182,30 @@ pub enum PanelEvent {
     PanelOpened,
     /// Transcript cleared host-side (new conversation): panel resets.
     ConversationReset,
-    /// D-03 question became visible (host-snapshotted, sanitized text).
+    /// Gate question became visible (host-snapshotted, sanitized text).
     PermissionAsked {
         pending_id: u64,
         agent: String,
         verb: String,
         tab_title: String,
         host: String,
+        kind: String,
+        target: String,
+        can_remember: bool,
+    },
+    /// Per-conversation read-only state (S-06): emitted on Ready and change.
+    ReadOnlyState {
+        on: bool,
+    },
+    /// Status strip state (S-09): `hidden`, `working`, or `paused`.
+    AgentStatus {
+        state: String,
+        tab: String,
+        step: String,
+    },
+    /// Recent audit log entries, newest first (S-10).
+    AuditLog {
+        entries: Vec<super::audit::AuditEntry>,
     },
     /// The visible question resolved (answered, expired, cancelled).
     PermissionResolved {
@@ -304,6 +339,95 @@ mod tests {
         assert_eq!(
             wire,
             r#"{"type":"assistant_markdown","seq":7,"message_id":"msg-1","complete":true,"nodes":{"t":"root","c":[]}}"#
+        );
+        // Phase 5 wire contract: answer_permission (with and without remember),
+        // set_read_only, read_only_state, and extended permission_asked.
+        assert_eq!(
+            parse_panel_command(r#"{"type":"answer_permission","pending_id":9,"allow":true}"#),
+            Some(PanelCommand::AnswerPermission {
+                pending_id: 9,
+                allow: true,
+                remember: false,
+            })
+        );
+        assert_eq!(
+            parse_panel_command(
+                r#"{"type":"answer_permission","pending_id":9,"allow":true,"remember":true}"#
+            ),
+            Some(PanelCommand::AnswerPermission {
+                pending_id: 9,
+                allow: true,
+                remember: true,
+            })
+        );
+        assert_eq!(
+            parse_panel_command(r#"{"type":"set_read_only","on":true}"#),
+            Some(PanelCommand::SetReadOnly { on: true })
+        );
+        assert_eq!(
+            serde_json::to_string(&PanelEvent::ReadOnlyState { on: true }).unwrap(),
+            r#"{"type":"read_only_state","on":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&PanelEvent::PermissionAsked {
+                pending_id: 4,
+                agent: "Claude".into(),
+                verb: "click".into(),
+                tab_title: "Shop".into(),
+                host: "shop.example".into(),
+                kind: "pay".into(),
+                target: "Pay now".into(),
+                can_remember: false,
+            })
+            .unwrap(),
+            r#"{"type":"permission_asked","pending_id":4,"agent":"Claude","verb":"click","tab_title":"Shop","host":"shop.example","kind":"pay","target":"Pay now","can_remember":false}"#
+        );
+        // Phase 5 Plan 05-03 wire contract: pause/take_over/resume, audit open/close,
+        // agent_status, and audit_log.
+        assert_eq!(
+            parse_panel_command(r#"{"type":"pause_agent"}"#),
+            Some(PanelCommand::PauseAgent)
+        );
+        assert_eq!(
+            parse_panel_command(r#"{"type":"take_over_agent"}"#),
+            Some(PanelCommand::TakeOverAgent)
+        );
+        assert_eq!(
+            parse_panel_command(r#"{"type":"resume_agent"}"#),
+            Some(PanelCommand::ResumeAgent)
+        );
+        assert_eq!(
+            parse_panel_command(r#"{"type":"open_audit"}"#),
+            Some(PanelCommand::OpenAudit)
+        );
+        assert_eq!(
+            parse_panel_command(r#"{"type":"close_audit"}"#),
+            Some(PanelCommand::CloseAudit)
+        );
+        assert_eq!(
+            serde_json::to_string(&PanelEvent::AgentStatus {
+                state: "paused".into(),
+                tab: "Shop".into(),
+                step: "Clicking in Shop".into(),
+            })
+            .unwrap(),
+            r#"{"type":"agent_status","state":"paused","tab":"Shop","step":"Clicking in Shop"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&PanelEvent::AuditLog {
+                entries: vec![super::super::audit::AuditEntry {
+                    time_ms: 42,
+                    agent: "Claude".into(),
+                    tab: "Shop".into(),
+                    host: "shop.example".into(),
+                    action: "click".into(),
+                    target: "Pay".into(),
+                    decision: "allowed_once".into(),
+                    outcome: "ok".into(),
+                }],
+            })
+            .unwrap(),
+            r#"{"type":"audit_log","entries":[{"time_ms":42,"agent":"Claude","tab":"Shop","host":"shop.example","action":"click","target":"Pay","decision":"allowed_once","outcome":"ok"}]}"#
         );
     }
 }

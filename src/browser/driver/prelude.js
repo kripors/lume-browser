@@ -476,10 +476,316 @@
     }
     return { err: null, x: cx, y: cy, inSelect };
   }
-  function prepareTrusted(ref) {
+  function parentAcrossShadow(el) {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    try {
+      const root = el.getRootNode && el.getRootNode();
+      if (root && root.host) return root.host;
+    } catch (e) {}
+    return null;
+  }
+  function labelControl(label) {
+    if (!label || label.tagName !== 'LABEL') return null;
+    try { if (label.control) return label.control; } catch (e) {}
+    try {
+      const fid = label.getAttribute && label.getAttribute('for');
+      if (fid) {
+        const root = label.getRootNode && label.getRootNode();
+        if (root && typeof root.getElementById === 'function') {
+          const t = root.getElementById(fid);
+          if (t) return t;
+        }
+        if (label.ownerDocument) {
+          const t = label.ownerDocument.getElementById(fid);
+          if (t) return t;
+        }
+      }
+      if (label.querySelector) {
+        return label.querySelector('button, input, select, textarea');
+      }
+    } catch (e) {}
+    return null;
+  }
+  function formOf(el) {
+    if (!el) return null;
+    try { if (el.form) return el.form; } catch (e) {}
+    try {
+      const fid = el.getAttribute && el.getAttribute('form');
+      if (fid) {
+        const root = el.getRootNode && el.getRootNode();
+        const found = (root && typeof root.getElementById === 'function' && root.getElementById(fid))
+          || (el.ownerDocument && el.ownerDocument.getElementById(fid));
+        if (found && found.tagName === 'FORM') return found;
+      }
+    } catch (e) {}
+    let cur = parentAcrossShadow(el);
+    while (cur) {
+      if (cur.tagName === 'FORM') return cur;
+      cur = parentAcrossShadow(cur);
+    }
+    return null;
+  }
+  function isSubmitControl(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === 'BUTTON') {
+      const t = (el.getAttribute && el.getAttribute('type')) || '';
+      const norm = t.trim().toLowerCase();
+      // In HTML, button with missing/invalid/submit type submits its form.
+      if (norm === 'button' || norm === 'reset') return false;
+      return !!formOf(el);
+    }
+    if (tag === 'INPUT') {
+      const t = (el.type || '').toLowerCase();
+      if (t === 'submit' || t === 'image') return !!formOf(el);
+    }
+    return false;
+  }
+  function isActionableAncestor(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'LABEL' || tag === 'SUMMARY') return true;
+    if (tag === 'A' && el.hasAttribute && el.hasAttribute('href')) return true;
+    const r = (el.getAttribute && clean(el.getAttribute('role'))) ? clean(el.getAttribute('role')).split(' ')[0].toLowerCase() : '';
+    if (r === 'button' || r === 'link' || r === 'menuitem' || r === 'menuitemcheckbox' || r === 'menuitemradio'
+      || r === 'option' || r === 'tab' || r === 'switch' || r === 'checkbox' || r === 'radio'
+      || r === 'textbox' || r === 'searchbox' || r === 'combobox' || r === 'spinbutton') {
+      return true;
+    }
+    if (el.isContentEditable) {
+      const host = el.closest ? el.closest('[contenteditable]:not([contenteditable="false"])') : null;
+      if (host === el) return true;
+    }
+    return false;
+  }
+  function actionTarget(el) {
+    let cur = el;
+    while (cur) {
+      if (isActionableAncestor(cur)) return cur;
+      cur = parentAcrossShadow(cur);
+    }
+    return el;
+  }
+  function safeActionName(el, role) {
+    if (!el) return '';
+    const tag = el.tagName;
+    const itype = tag === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
+    const isTypedField = !!el.isContentEditable || tag === 'TEXTAREA'
+      || (tag === 'INPUT' && itype !== 'submit' && itype !== 'button' && itype !== 'reset' && itype !== 'image' && itype !== 'checkbox' && itype !== 'radio');
+    if (isTypedField) {
+      // Never read typed text or values from editable fields.
+      const aria = clean(el.getAttribute && el.getAttribute('aria-label'));
+      if (aria) return aria;
+      const lb = el.getAttribute && el.getAttribute('aria-labelledby');
+      if (lb) {
+        const doc = el.ownerDocument;
+        const parts = lb.split(/\s+/).map(id => { const t = doc && doc.getElementById(id); return t ? textOf(t) : ''; }).filter(Boolean);
+        if (parts.length) return clean(parts.join(' '));
+      }
+      if (el.id && el.ownerDocument) {
+        try {
+          const l = el.ownerDocument.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+          if (l) return textOf(l);
+        } catch (e) {}
+      }
+      const wrap = el.closest && el.closest('label');
+      if (wrap) return textOf(wrap);
+      const ph = clean(el.getAttribute && el.getAttribute('placeholder'));
+      if (ph) return ph;
+      return clean(el.getAttribute && el.getAttribute('title'));
+    }
+    return nameFor(el, role) || '';
+  }
+  function hasCardAutocomplete(el) {
+    try {
+      const ac = clean(el.getAttribute && el.getAttribute('autocomplete')).toLowerCase();
+      if (!ac) return false;
+      return ac.split(/\s+/).some(t => t.startsWith('cc-'));
+    } catch (e) { return false; }
+  }
+  function collectFormControls(form) {
+    const seen = new _Set();
+    const out = [];
+    const add = (el) => {
+      if (!el || el.nodeType !== 1 || seen.has(el)) return;
+      seen.add(el);
+      out.push(el);
+    };
+    try {
+      if (form.elements) {
+        for (let i = 0; i < form.elements.length && i < 200; i++) add(form.elements[i]);
+      }
+    } catch (e) {}
+    walkElements(form, (node) => {
+      const t = node.tagName;
+      if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || node.isContentEditable) add(node);
+    });
+    return out;
+  }
+  function formFacts(form, activator) {
+    let method = '';
+    try {
+      method = clean((activator && activator.getAttribute && activator.getAttribute('formmethod'))
+        || (form.getAttribute && form.getAttribute('method'))
+        || form.method || 'get').toLowerCase();
+    } catch (e) { method = 'get'; }
+    if (method !== 'post' && method !== 'dialog') method = 'get';
+
+    let actionHost = '';
+    try {
+      const raw = (activator && activator.getAttribute && activator.getAttribute('formaction'))
+        || (form.getAttribute && form.getAttribute('action')) || '';
+      const base = (form.ownerDocument && form.ownerDocument.baseURI) || location.href;
+      const u = new URL(raw || base, base);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        actionHost = (u.hostname || '').toLowerCase();
+      }
+    } catch (e) {}
+
+    let hasPassword = false;
+    let hasCard = false;
+    let hasTextFields = false;
+    let textFieldCount = 0;
+    let searchFieldCount = 0;
+    const controls = collectFormControls(form);
+    for (const c of controls) {
+      if (isSecret(c)) hasPassword = true;
+      if (hasCardAutocomplete(c)) hasCard = true;
+      const t = c.tagName;
+      if (t === 'TEXTAREA' || c.isContentEditable) {
+        hasTextFields = true;
+        textFieldCount++;
+      } else if (t === 'INPUT') {
+        const it = (c.type || 'text').toLowerCase();
+        if (it !== 'hidden' && it !== 'submit' && it !== 'button' && it !== 'reset'
+          && it !== 'image' && it !== 'checkbox' && it !== 'radio' && it !== 'file') {
+          hasTextFields = true;
+          textFieldCount++;
+          const r = (c.getAttribute && clean(c.getAttribute('role')).toLowerCase()) || '';
+          const nm = (c.getAttribute && clean(c.getAttribute('name')).toLowerCase()) || '';
+          if (it === 'search' || r === 'searchbox' || nm === 'q' || nm === 'query' || nm === 'search' || nm === 's') {
+            searchFieldCount++;
+          }
+        }
+      }
+    }
+    let isSearch = false;
+    if (!hasPassword && !hasCard) {
+      const fRole = (form.getAttribute && clean(form.getAttribute('role')).toLowerCase()) || '';
+      const inSearch = !!(form.closest && form.closest('[role="search"], search'));
+      if (fRole === 'search' || inSearch) {
+        isSearch = true;
+      } else if (searchFieldCount > 0 && textFieldCount === searchFieldCount) {
+        isSearch = true;
+      }
+    }
+    return {
+      form_method: method,
+      form_action_host: actionHost,
+      form_is_search: isSearch,
+      form_has_password: hasPassword,
+      form_has_card: hasCard,
+      form_has_text_fields: hasTextFields,
+    };
+  }
+  function computeActionFacts(el) {
+    const act = actionTarget(el);
+    const tag = _str(act && act.tagName ? act.tagName : '').toLowerCase();
+    const inputType = tag === 'input' ? _str(act.type || 'text').toLowerCase() : '';
+    const role = _str(roleFor(act) || '').toLowerCase();
+    let name = safeActionName(act, role);
+    let activator = act;
+    let isFilePicker = tag === 'input' && inputType === 'file';
+    let submitsForm = isSubmitControl(act);
+    if (tag === 'label') {
+      const ctrl = labelControl(act);
+      if (ctrl) {
+        activator = ctrl;
+        if (ctrl.tagName === 'INPUT' && (ctrl.type || '').toLowerCase() === 'file') {
+          isFilePicker = true;
+        }
+        if (isSubmitControl(ctrl)) {
+          submitsForm = true;
+        }
+        if (!name) {
+          name = safeActionName(ctrl, _str(roleFor(ctrl) || '').toLowerCase());
+        }
+      }
+    }
+    let isHttpLink = false;
+    if (tag === 'a' && !submitsForm && role !== 'button' && act.hasAttribute && act.hasAttribute('href')) {
+      const rawHref = (act.getAttribute('href') || '').trim();
+      if (rawHref && !rawHref.startsWith('#') && !/^javascript:/i.test(rawHref)) {
+        try {
+          const base = (act.ownerDocument && act.ownerDocument.baseURI) || location.href;
+          const proto = new URL(rawHref, base).protocol;
+          if (proto === 'http:' || proto === 'https:') isHttpLink = true;
+        } catch (e) {}
+      }
+    }
+    const multiline = tag === 'textarea' || !!(act && act.isContentEditable);
+    const base = {
+      tag,
+      input_type: inputType,
+      role,
+      name,
+      is_http_link: isHttpLink,
+      is_file_picker: isFilePicker,
+      submits_form: submitsForm,
+      form_method: '',
+      form_action_host: '',
+      form_is_search: false,
+      form_has_password: false,
+      form_has_card: false,
+      form_has_text_fields: false,
+      multiline,
+    };
+    if (submitsForm) {
+      const form = formOf(activator);
+      if (form) {
+        const ff = formFacts(form, activator);
+        base.form_method = ff.form_method;
+        base.form_action_host = ff.form_action_host;
+        base.form_is_search = ff.form_is_search;
+        base.form_has_password = ff.form_has_password;
+        base.form_has_card = ff.form_has_card;
+        base.form_has_text_fields = ff.form_has_text_fields;
+      }
+    }
+    return base;
+  }
+  function factsEqual(a, b) {
+    if (!a || !b) return false;
+    return a.tag === b.tag
+      && a.input_type === b.input_type
+      && a.role === b.role
+      && a.name === b.name
+      && !!a.is_http_link === !!b.is_http_link
+      && !!a.is_file_picker === !!b.is_file_picker
+      && !!a.submits_form === !!b.submits_form
+      && a.form_method === b.form_method
+      && a.form_action_host === b.form_action_host
+      && !!a.form_is_search === !!b.form_is_search
+      && !!a.form_has_password === !!b.form_has_password
+      && !!a.form_has_card === !!b.form_has_card
+      && !!a.form_has_text_fields === !!b.form_has_text_fields
+      && !!a.multiline === !!b.multiline;
+  }
+  function actionFacts(ref) {
     try {
       const el = resolve(ref);
       if (!el) return fail('stale_ref');
+      return { ok: true, value: computeActionFacts(el) };
+    } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
+  }
+  function prepareTrusted(ref, expected) {
+    try {
+      const el = resolve(ref);
+      if (!el) return fail('stale_ref');
+      if (expected !== undefined && expected !== null) {
+        if (!factsEqual(computeActionFacts(el), expected)) return fail('action_changed');
+      }
       const p = prepare(el);
       if (p.err) return fail(p.err);
       highlight(el);
@@ -511,10 +817,13 @@
       return { ok: true, value: h ? { hit: true, type: h.type, isTrusted: h.isTrusted, x: h.x, y: h.y } : { hit: false } };
     } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
   }
-  function focusTrusted(ref) {
+  function focusTrusted(ref, expected) {
     try {
       const el = resolve(ref);
       if (!el) return fail('stale_ref');
+      if (expected !== undefined && expected !== null) {
+        if (!factsEqual(computeActionFacts(el), expected)) return fail('action_changed');
+      }
       const p = prepare(el);
       if (p.err) return fail(p.err);
       highlight(el);
@@ -539,10 +848,13 @@
       return { ok: true, value: { x: p.x, y: p.y, multiline: tag === 'TEXTAREA' || editable, preValue } };
     } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
   }
-  function click(ref) {
+  function click(ref, expected) {
     try {
       const el = resolve(ref);
       if (!el) return fail('stale_ref');
+      if (expected !== undefined && expected !== null) {
+        if (!factsEqual(computeActionFacts(el), expected)) return fail('action_changed');
+      }
       const p = prepare(el);
       if (p.err) return fail(p.err);
       highlight(el);
@@ -560,10 +872,13 @@
       return { ok: true, value: { clicked: true } };
     } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
   }
-  function fill(ref, value) {
+  function fill(ref, value, expected) {
     try {
       const el = resolve(ref);
       if (!el) return fail('stale_ref');
+      if (expected !== undefined && expected !== null) {
+        if (!factsEqual(computeActionFacts(el), expected)) return fail('action_changed');
+      }
       const p = prepare(el);
       if (p.err) return fail(p.err);
       highlight(el);
@@ -950,7 +1265,7 @@
   }
 
   trackSecrets();
-  const api = Object.freeze({ snapshot, click, fill, readValue, prepareTrusted, armTrusted, trustedHit, focusTrusted, scroll, evidence, probe, extract, transcript });
+  const api = Object.freeze({ snapshot, actionFacts, click, fill, readValue, prepareTrusted, armTrusted, trustedHit, focusTrusted, scroll, evidence, probe, extract, transcript });
   try {
     Object.defineProperty(window, '__lume_page_driver', { value: api, writable: false, configurable: false, enumerable: true });
   } catch (e) {
