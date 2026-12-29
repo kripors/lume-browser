@@ -60,6 +60,8 @@ pub enum ChromeCommand {
     DragWindow,
     /// Double-click on empty space in the tab strip or toolbar.
     TitlebarDoubleClick,
+    /// Switch between tabs on top and tabs in the side column.
+    ToggleTabLayout,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +103,10 @@ pub enum ChromeEvent {
     /// Native macOS full-screen state: hides traffic-light padding when true.
     WindowFullscreenChanged {
         fullscreen: bool,
+    },
+    /// Active tab bar placement (after narrow-window fallback).
+    LayoutChanged {
+        side: bool,
     },
     /// External-agent access pill state (D-09); resent on Ready.
     ExternalAccessChanged {
@@ -217,6 +223,10 @@ mod tests {
             parse_command(r#"{"type":"titlebar_double_click"}"#),
             Some(ChromeCommand::TitlebarDoubleClick)
         );
+        assert_eq!(
+            parse_command(r#"{"type":"toggle_tab_layout"}"#),
+            Some(ChromeCommand::ToggleTabLayout)
+        );
     }
 
     #[test]
@@ -244,5 +254,7 @@ mod tests {
             json,
             r#"{"type":"window_fullscreen_changed","fullscreen":true}"#
         );
+        let json = serde_json::to_string(&ChromeEvent::LayoutChanged { side: true }).unwrap();
+        assert_eq!(json, r#"{"type":"layout_changed","side":true}"#);
     }
 }

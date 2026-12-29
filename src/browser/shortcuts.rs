@@ -20,6 +20,7 @@ pub enum ShortcutAction {
     ToggleCheatSheet,
     SummarizeThisPage,
     ToggleAgentChat,
+    ToggleTabLayout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "⌘⇧S",
     ),
     s(ShortcutAction::ToggleAgentChat, "Agent Chat", "⌘⇧A"),
+    s(ShortcutAction::ToggleTabLayout, "Tabs on the side", "⌘⇧L"),
     s(ShortcutAction::ToggleCheatSheet, "Keyboard Shortcuts", "⌘/"),
 ];
 
@@ -117,7 +119,13 @@ pub fn lookup(key: char, command: bool, shift: bool) -> Option<ShortcutAction> {
         }
         'n' if shift => return Some(ShortcutAction::NewPrivateWindow),
         'w' => ShortcutAction::CloseTab,
-        'l' => ShortcutAction::FocusAddressBar,
+        'l' => {
+            if shift {
+                ShortcutAction::ToggleTabLayout
+            } else {
+                ShortcutAction::FocusAddressBar
+            }
+        }
         'r' => ShortcutAction::Reload,
         '1'..='9' => ShortcutAction::SwitchToTab(key as u8 - b'0'),
         '[' => ShortcutAction::PreviousTab,
@@ -175,6 +183,7 @@ mod tests {
             ("⌘⇧N", "New Private Window"),
             ("⌘⇧S", "Summarize This Page"),
             ("⌘⇧A", "Agent Chat"),
+            ("⌘⇧L", "Tabs on the side"),
             ("⌘/", "Keyboard Shortcuts"),
         ];
         let rows = cheat_sheet_rows();
@@ -230,6 +239,7 @@ mod tests {
         assert_eq!(lookup('/', true, false), Some(ToggleCheatSheet));
         assert_eq!(lookup('s', true, true), Some(SummarizeThisPage));
         assert_eq!(lookup('a', true, true), Some(ToggleAgentChat));
+        assert_eq!(lookup('l', true, true), Some(ToggleTabLayout));
         assert_eq!(lookup('s', true, false), None);
         assert_eq!(lookup('a', true, false), None);
     }

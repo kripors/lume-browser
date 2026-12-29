@@ -12,6 +12,8 @@ use tao::keyboard::{KeyCode, ModifiersState};
 
 // muda menu item id for Help > Keyboard Shortcuts (⌘/).
 const MENU_CHEAT_SHEET: &str = "lume-cheat-sheet";
+// muda checkable item id for View > Tabs on the side (⌘⇧L).
+const MENU_TAB_LAYOUT: &str = "lume-tab-layout";
 // muda checkable item id for the D-09 external-access toggle.
 const MENU_EXTERNAL_ACCESS: &str = "lume-external-access";
 #[cfg(target_os = "macos")]
@@ -51,6 +53,7 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
         ShortcutAction::ToggleCheatSheet => (Modifiers::META, Code::Slash),
         ShortcutAction::SummarizeThisPage => (Modifiers::META | Modifiers::SHIFT, Code::KeyS),
         ShortcutAction::ToggleAgentChat => (Modifiers::META | Modifiers::SHIFT, Code::KeyA),
+        ShortcutAction::ToggleTabLayout => (Modifiers::META | Modifiers::SHIFT, Code::KeyL),
     };
     Accelerator::new(mods, code)
 }
@@ -58,7 +61,12 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
 /// Native menu (D-04). The shortcuts table is the single source for key
 /// handling and the cheat-sheet; the Help item carries ⌘/ as its accelerator
 /// and its activation routes through the same toggle path.
-fn build_menu() -> (muda::Menu, muda::CheckMenuItem, Vec<muda::CheckMenuItem>) {
+fn build_menu() -> (
+    muda::Menu,
+    muda::CheckMenuItem,
+    muda::CheckMenuItem,
+    Vec<muda::CheckMenuItem>,
+) {
     let menu = muda::Menu::new();
 
     // D-09: checkable, process-local, starts unchecked every launch.
@@ -99,10 +107,21 @@ fn build_menu() -> (muda::Menu, muda::CheckMenuItem, Vec<muda::CheckMenuItem>) {
     .expect("edit submenu items are valid");
     let _ = menu.append(&edit);
 
+    let tab_layout = muda::CheckMenuItem::with_id(
+        MENU_TAB_LAYOUT,
+        tr("Tabs on the side"),
+        true,
+        browser::window::load_tab_layout() == browser::window::TabLayout::Side,
+        Some(accelerator(ShortcutAction::ToggleTabLayout)),
+    );
+    let view = muda::Submenu::with_items(tr("View"), true, &[&tab_layout])
+        .expect("view submenu items are valid");
+    let _ = menu.append(&view);
+
     let tabs_menu = muda::Submenu::new(tr("Tabs"), true);
     for (i, sc) in SHORTCUTS.iter().enumerate() {
         let label = match sc.action {
-            ShortcutAction::ToggleCheatSheet => continue, // lives under Help
+            ShortcutAction::ToggleCheatSheet | ShortcutAction::ToggleTabLayout => continue,
             ShortcutAction::SwitchToTab(n) => trf("Tab {n}", &[("n", &n.to_string())]),
             _ => tr(sc.label).to_string(),
         };
@@ -142,7 +161,7 @@ fn build_menu() -> (muda::Menu, muda::CheckMenuItem, Vec<muda::CheckMenuItem>) {
 
     #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
-    (menu, external, extension_items)
+    (menu, external, tab_layout, extension_items)
 }
 
 /// Map a tao physical key to the unmodified character `shortcuts::lookup`
@@ -209,7 +228,8 @@ fn main() -> Result<()> {
     i18n::init();
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    let (_menu, external_item, extension_items) = build_menu();
+    let (_menu, external_item, tab_layout_item, extension_items) = build_menu();
+    let mut tab_layout_checked = tab_layout_item.is_checked();
     // Sheet answers land here and are applied on the main loop.
     let (confirm_tx, confirm_rx) = std::sync::mpsc::channel::<bool>();
     // Debug-only headless flip: a thread mirrors
@@ -566,6 +586,8 @@ fn main() -> Result<()> {
                     }
                     let action = if ev.id.0 == MENU_CHEAT_SHEET {
                         Some(ShortcutAction::ToggleCheatSheet)
+                    } else if ev.id.0 == MENU_TAB_LAYOUT {
+                        Some(ShortcutAction::ToggleTabLayout)
                     } else {
                         ev.id
                             .0
@@ -634,6 +656,16 @@ fn main() -> Result<()> {
                 }
                 if windows.is_empty() {
                     *control_flow = ControlFlow::Exit;
+                } else if let Some(win) = windows
+                    .iter()
+                    .find(|w| w.is_focused())
+                    .or_else(|| windows.last())
+                {
+                    let is_side = win.tab_layout_is_side();
+                    if is_side != tab_layout_checked {
+                        tab_layout_checked = is_side;
+                        tab_layout_item.set_checked(is_side);
+                    }
                 }
             }
             _ => {}

@@ -43,11 +43,74 @@ use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_fact
 use crate::i18n::{tr, trf};
 
 pub const CHROME_HEIGHT: u32 = 88;
+pub const SIDE_WIDTH: u32 = 236;
+pub const SIDE_MIN_WINDOW_WIDTH: u32 = 760;
 pub const CARD_INSET: f64 = 8.0;
 pub const CARD_GAP: f64 = 8.0;
 #[cfg(target_os = "macos")]
 pub const CARD_RADIUS: f64 = 10.0;
 const MIN_PAGE_WIDTH: f64 = 160.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabLayout {
+    #[default]
+    Top,
+    Side,
+}
+
+/// Under 760px window width, side mode falls back to tabs on top without
+/// changing the stored choice.
+pub fn effective_layout(choice: TabLayout, size: PhysicalSize<u32>) -> TabLayout {
+    match choice {
+        TabLayout::Side if size.width >= SIDE_MIN_WINDOW_WIDTH => TabLayout::Side,
+        _ => TabLayout::Top,
+    }
+}
+
+fn layout_pref_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("lume").join("layout.txt"))
+}
+
+fn parse_tab_layout(text: &str) -> TabLayout {
+    match text.trim() {
+        "side" => TabLayout::Side,
+        _ => TabLayout::Top,
+    }
+}
+
+fn read_tab_layout_from(path: &std::path::Path) -> TabLayout {
+    std::fs::read_to_string(path)
+        .map(|s| parse_tab_layout(&s))
+        .unwrap_or(TabLayout::Top)
+}
+
+fn write_tab_layout_to(path: &std::path::Path, layout: TabLayout) {
+    let Some(dir) = path.parent() else { return };
+    let partial = dir.join("layout.part");
+    let text = match layout {
+        TabLayout::Top => "top\n",
+        TabLayout::Side => "side\n",
+    };
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&partial, text))
+        .and_then(|()| std::fs::rename(&partial, path));
+    if let Err(e) = written {
+        tracing::warn!("tab layout choice not saved: {e}");
+    }
+}
+
+pub fn load_tab_layout() -> TabLayout {
+    layout_pref_path()
+        .as_deref()
+        .map(read_tab_layout_from)
+        .unwrap_or(TabLayout::Top)
+}
+
+fn save_tab_layout(layout: TabLayout) {
+    if let Some(path) = layout_pref_path() {
+        write_tab_layout_to(&path, layout);
+    }
+}
 
 const FRAME_LIGHT: (u8, u8, u8, u8) = (0xE6, 0xE9, 0xF5, 255);
 const FRAME_DARK: (u8, u8, u8, u8) = (0x14, 0x18, 0x29, 255);
@@ -674,19 +737,33 @@ fn eval_in_world(
     }
 }
 
-/// Chrome URL carries the window kind as the initial payload so the
-/// .private theme/pill are right from first paint, before any IPC event.
-fn chrome_url(kind: WindowKind) -> String {
-    match kind {
-        WindowKind::Private => "lume://chrome/chrome.html?private=1".into(),
-        WindowKind::Normal => "lume://chrome/chrome.html".into(),
+/// Chrome URL carries the window kind and initial layout so the
+/// .private theme/pill and .side column are right from first paint.
+fn chrome_url(kind: WindowKind, layout: TabLayout) -> String {
+    let mut params = Vec::new();
+    if kind == WindowKind::Private {
+        params.push("private=1");
+    }
+    if layout == TabLayout::Side {
+        params.push("side=1");
+    }
+    if params.is_empty() {
+        "lume://chrome/chrome.html".into()
+    } else {
+        format!("lume://chrome/chrome.html?{}", params.join("&"))
     }
 }
 
-pub fn chrome_bounds(size: PhysicalSize<u32>) -> Rect {
-    Rect {
-        position: tao::dpi::LogicalPosition::new(0, 0).into(),
-        size: tao::dpi::LogicalSize::new(size.width, CHROME_HEIGHT.min(size.height)).into(),
+pub fn chrome_bounds(size: PhysicalSize<u32>, layout: TabLayout) -> Rect {
+    match effective_layout(layout, size) {
+        TabLayout::Top => Rect {
+            position: tao::dpi::LogicalPosition::new(0, 0).into(),
+            size: tao::dpi::LogicalSize::new(size.width, CHROME_HEIGHT.min(size.height)).into(),
+        },
+        TabLayout::Side => Rect {
+            position: tao::dpi::LogicalPosition::new(0, 0).into(),
+            size: tao::dpi::LogicalSize::new(SIDE_WIDTH.min(size.width), size.height).into(),
+        },
     }
 }
 
@@ -713,13 +790,23 @@ fn clamp_panel_width(width: f64) -> f64 {
 }
 
 /// Displayed panel width: stored clamped to keep ≥160px of page plus
-/// 8px left/right frame insets and 8px gap between page and panel; the
-/// clamp never writes back to the stored width. 0 when closed.
-fn displayed_panel_width(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> f64 {
+/// frame insets and 8px gap between page and panel; the clamp never
+/// writes back to the stored width. 0 when closed.
+fn displayed_panel_width(
+    size: PhysicalSize<u32>,
+    panel_open: bool,
+    panel_width: f64,
+    layout: TabLayout,
+) -> f64 {
     if !panel_open {
         return 0.0;
     }
-    let max = (f64::from(size.width) - 2.0 * CARD_INSET - CARD_GAP - MIN_PAGE_WIDTH).max(0.0);
+    let left_overhead = match effective_layout(layout, size) {
+        TabLayout::Top => CARD_INSET,
+        TabLayout::Side => f64::from(SIDE_WIDTH),
+    };
+    let max =
+        (f64::from(size.width) - left_overhead - CARD_GAP - CARD_INSET - MIN_PAGE_WIDTH).max(0.0);
     panel_width.clamp(0.0, PANEL_MAX_WIDTH).min(max)
 }
 
@@ -732,44 +819,81 @@ fn panel_order_ok(panel_pos: usize, chrome_pos: usize, page_positions: &[usize])
 
 /// The single page-bounds computation (plan Task 4): every tab —
 /// active, background agent, woken, popup — goes through here.
-/// Framed by 8px on the left, right and bottom below the 88px chrome;
-/// panel open subtracts the displayed width and 8px gap from the right.
-pub fn page_bounds_for(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> Rect {
+/// In top mode, framed by 8px on left/right/bottom below the 88px chrome;
+/// in side mode, starts at x=236, y=8 with 8px right/bottom frame inset.
+pub fn page_bounds_for(
+    size: PhysicalSize<u32>,
+    panel_open: bool,
+    panel_width: f64,
+    layout: TabLayout,
+) -> Rect {
+    let layout = effective_layout(layout, size);
     let w = f64::from(size.width);
-    let panel_w = displayed_panel_width(size, panel_open, panel_width);
+    let h = f64::from(size.height);
+    let panel_w = displayed_panel_width(size, panel_open, panel_width, layout);
     let gap = if panel_w > 0.0 { CARD_GAP } else { 0.0 };
-    let content_h = (f64::from(size.height.saturating_sub(CHROME_HEIGHT)) - CARD_INSET).max(0.0);
-    Rect {
-        position: tao::dpi::LogicalPosition::new(
-            CARD_INSET.min(w),
-            f64::from(CHROME_HEIGHT.min(size.height)),
-        )
-        .into(),
-        size: tao::dpi::LogicalSize::new(
-            (w - 2.0 * CARD_INSET - panel_w - gap).max(0.0),
-            content_h,
-        )
-        .into(),
+    match layout {
+        TabLayout::Top => {
+            let content_h =
+                (f64::from(size.height.saturating_sub(CHROME_HEIGHT)) - CARD_INSET).max(0.0);
+            Rect {
+                position: tao::dpi::LogicalPosition::new(
+                    CARD_INSET.min(w),
+                    f64::from(CHROME_HEIGHT.min(size.height)),
+                )
+                .into(),
+                size: tao::dpi::LogicalSize::new(
+                    (w - 2.0 * CARD_INSET - panel_w - gap).max(0.0),
+                    content_h,
+                )
+                .into(),
+            }
+        }
+        TabLayout::Side => {
+            let left = f64::from(SIDE_WIDTH).min(w);
+            let content_h = (h - 2.0 * CARD_INSET).max(0.0);
+            Rect {
+                position: tao::dpi::LogicalPosition::new(left, CARD_INSET.min(h)).into(),
+                size: tao::dpi::LogicalSize::new(
+                    (w - left - CARD_INSET - panel_w - gap).max(0.0),
+                    content_h,
+                )
+                .into(),
+            }
+        }
     }
 }
 
-/// Panel docked right as a rounded card below the 88px chrome, with 8px
-/// right/bottom frame inset and an 8px gap separating it from the page.
-pub fn panel_bounds(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> Rect {
+/// Panel docked right as a rounded card, with 8px right/bottom frame inset
+/// and an 8px gap separating it from the page (y=88 in top mode, y=8 in side mode).
+pub fn panel_bounds(
+    size: PhysicalSize<u32>,
+    panel_open: bool,
+    panel_width: f64,
+    layout: TabLayout,
+) -> Rect {
+    let layout = effective_layout(layout, size);
     let w = f64::from(size.width);
-    let panel_w = displayed_panel_width(size, panel_open, panel_width);
-    let content_h = (f64::from(size.height.saturating_sub(CHROME_HEIGHT)) - CARD_INSET).max(0.0);
-    Rect {
-        position: tao::dpi::LogicalPosition::new(
-            (w - CARD_INSET - panel_w).max(0.0),
+    let h = f64::from(size.height);
+    let panel_w = displayed_panel_width(size, panel_open, panel_width, layout);
+    let (top, content_h) = match layout {
+        TabLayout::Top => (
             f64::from(CHROME_HEIGHT.min(size.height)),
-        )
-        .into(),
+            (f64::from(size.height.saturating_sub(CHROME_HEIGHT)) - CARD_INSET).max(0.0),
+        ),
+        TabLayout::Side => (CARD_INSET.min(h), (h - 2.0 * CARD_INSET).max(0.0)),
+    };
+    Rect {
+        position: tao::dpi::LogicalPosition::new((w - CARD_INSET - panel_w).max(0.0), top).into(),
         size: tao::dpi::LogicalSize::new(panel_w, content_h).into(),
     }
 }
 
 impl State {
+    fn effective_layout(&self) -> TabLayout {
+        effective_layout(self.tab_layout, self.size)
+    }
+
     /// The user's own blank tab in front, if any. A page's popup starts
     /// blank too, but belongs to that page.
     fn home_tab(&self) -> Option<TabId> {
@@ -788,10 +912,11 @@ impl State {
     }
 
     fn panel_rect(&self) -> Rect {
+        let layout = self.effective_layout();
         if self.home.is_some() {
-            page_bounds_for(self.size, false, 0.0)
+            page_bounds_for(self.size, false, 0.0, layout)
         } else {
-            panel_bounds(self.size, self.panel_open, self.panel_width)
+            panel_bounds(self.size, self.panel_open, self.panel_width, layout)
         }
     }
 }
@@ -909,6 +1034,7 @@ struct State {
     bridge_socket: Option<std::path::PathBuf>,
     window: Option<Arc<Window>>,
     size: PhysicalSize<u32>,
+    tab_layout: TabLayout,
     theme: tao::window::Theme,
     window_fullscreen: bool,
     #[cfg(target_os = "macos")]
@@ -1360,6 +1486,7 @@ impl Shared {
     fn new(
         window: Arc<Window>,
         size: PhysicalSize<u32>,
+        tab_layout: TabLayout,
         theme: tao::window::Theme,
         kind: WindowKind,
         writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
@@ -1399,6 +1526,7 @@ impl Shared {
             bridge_socket: None,
             window: Some(window),
             size,
+            tab_layout,
             theme,
             window_fullscreen: false,
             #[cfg(target_os = "macos")]
@@ -1988,7 +2116,7 @@ impl Shared {
     /// touches first responder. No State lock held across the calls.
     fn restack_agent_tabs(&self) {
         let now = Instant::now();
-        let (candidates, active, size, cheat_open, panel_open, panel_width) = {
+        let (candidates, active, size, cheat_open, panel_open, panel_width, layout) = {
             let state = self.0.lock().unwrap();
             let candidates = state
                 .model
@@ -2006,6 +2134,7 @@ impl Shared {
                 state.cheat_open,
                 state.panel_open,
                 state.panel_width,
+                state.effective_layout(),
             )
         };
         if cheat_open {
@@ -2021,7 +2150,7 @@ impl Shared {
                 .is_some_and(|p| p.html_fullscreen);
             if !html_fs {
                 self.with_page(id, |view| {
-                    let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width));
+                    let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width, layout));
                     let _ = view.set_visible(true);
                 });
             }
@@ -2493,9 +2622,13 @@ impl Shared {
         let init_js = RECORDER_JS;
         #[cfg(not(target_os = "macos"))]
         let init_js = PRELUDE_JS;
-        let (panel_open, panel_width) = {
+        let (panel_open, panel_width, layout) = {
             let state = self.0.lock().unwrap();
-            (state.panel_open, state.panel_width)
+            (
+                state.panel_open,
+                state.panel_width,
+                state.effective_layout(),
+            )
         };
         let builder = if extension {
             builder
@@ -2521,7 +2654,7 @@ impl Shared {
                     ipc.on_page_message(id, request.body());
                 }),
             window,
-            page_bounds_for(size, panel_open, panel_width),
+            page_bounds_for(size, panel_open, panel_width, layout),
         )?;
         // A new view lands on top; on a new tab the panel covers the page.
         #[cfg(target_os = "macos")]
@@ -2604,7 +2737,7 @@ impl Shared {
             WKFullscreenState::EnteringFullscreen | WKFullscreenState::InFullscreen
         );
         let exited = fs_state == WKFullscreenState::NotInFullscreen;
-        let (size, panel_open, panel_width, window) = {
+        let (size, panel_open, panel_width, layout, window) = {
             let mut state = self.0.lock().unwrap();
             if let Some(page) = state.pages.get_mut(&id) {
                 page.html_fullscreen = in_fs;
@@ -2613,6 +2746,7 @@ impl Shared {
                 state.size,
                 state.panel_open,
                 state.panel_width,
+                state.effective_layout(),
                 state.window.clone(),
             )
         };
@@ -2640,11 +2774,51 @@ impl Shared {
                 set_webview_corner_radius(wv, CARD_RADIUS);
             });
             self.with_page(id, |view| {
-                let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width));
+                let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width, layout));
             });
             self.order_panel();
             self.restack_agent_tabs();
         }
+    }
+
+    fn toggle_tab_layout(&self) {
+        let (effective, save) = {
+            let mut state = self.0.lock().unwrap();
+            let next = match state.tab_layout {
+                TabLayout::Top => TabLayout::Side,
+                TabLayout::Side => TabLayout::Top,
+            };
+            state.tab_layout = next;
+            let layout = state.effective_layout();
+            if let Some(chrome) = &state.chrome {
+                let bounds = if state.cheat_open {
+                    full_bounds(state.size)
+                } else {
+                    chrome_bounds(state.size, layout)
+                };
+                let _ = chrome.set_bounds(bounds);
+            }
+            let bounds = page_bounds_for(state.size, state.panel_open, state.panel_width, layout);
+            for page in state.pages.values() {
+                if !page.html_fullscreen
+                    && let Some(view) = &page.view
+                {
+                    let _ = view.set_bounds(bounds);
+                }
+            }
+            if let Some(panel) = &state.panel {
+                let _ = panel.set_bounds(state.panel_rect());
+            }
+            let save = (state.kind == WindowKind::Normal).then_some(next);
+            (layout, save)
+        };
+        if let Some(choice) = save {
+            save_tab_layout(choice);
+        }
+        self.emit(&ChromeEvent::LayoutChanged {
+            side: effective == TabLayout::Side,
+        });
+        self.restack_agent_tabs();
     }
 
     fn apply_theme(&self, theme: tao::window::Theme) {
@@ -3597,7 +3771,7 @@ impl Shared {
         {
             let state = self.0.lock().unwrap();
             if let Some(chrome) = &state.chrome {
-                let _ = chrome.set_bounds(chrome_bounds(size));
+                let _ = chrome.set_bounds(chrome_bounds(size, state.effective_layout()));
             }
         }
         self.emit(&ChromeEvent::CheatSheetClosed);
@@ -3941,7 +4115,12 @@ impl Shared {
     fn reapply_panel_bounds(&self) {
         {
             let state = self.0.lock().unwrap();
-            let bounds = page_bounds_for(state.size, state.panel_open, state.panel_width);
+            let bounds = page_bounds_for(
+                state.size,
+                state.panel_open,
+                state.panel_width,
+                state.effective_layout(),
+            );
             for page in state.pages.values() {
                 if !page.html_fullscreen
                     && let Some(view) = &page.view
@@ -5075,12 +5254,17 @@ impl Shared {
                 self.emit_tabs();
                 self.emit_active();
                 self.emit_external_access();
-                let (open, fullscreen) = {
+                let (open, fullscreen, side) = {
                     let state = self.0.lock().unwrap();
-                    (state.panel_shown(), state.window_fullscreen)
+                    (
+                        state.panel_shown(),
+                        state.window_fullscreen,
+                        state.effective_layout() == TabLayout::Side,
+                    )
                 };
                 self.emit(&ChromeEvent::PanelOpenChanged { open });
                 self.emit(&ChromeEvent::WindowFullscreenChanged { fullscreen });
+                self.emit(&ChromeEvent::LayoutChanged { side });
                 #[cfg(target_os = "macos")]
                 {
                     self.0.lock().unwrap().blocker_sent = None;
@@ -5134,24 +5318,34 @@ impl Shared {
             #[cfg(target_os = "macos")]
             ChromeCommand::ExtensionClicked { id, rect } => {
                 use wry::WebViewExtMacOS;
-                let toolbar = {
+                let (toolbar, side) = {
                     let state = self.0.lock().unwrap();
-                    state.chrome.as_ref().map(|c| c.webview())
+                    (
+                        state.chrome.as_ref().map(|c| c.webview()),
+                        state.effective_layout() == TabLayout::Side,
+                    )
                 };
                 if let Some(toolbar) = toolbar {
                     let toolbar = objc2::rc::Retained::into_super(toolbar);
-                    super::extensions::click(&id, toolbar, rect);
+                    super::extensions::click(&id, toolbar, rect, side);
                 }
             }
             #[cfg(target_os = "macos")]
             ChromeCommand::ExtensionsMenu { rect } => {
                 use wry::WebViewExtMacOS;
-                let toolbar = {
+                let (toolbar, side) = {
                     let state = self.0.lock().unwrap();
-                    state.chrome.as_ref().map(|c| c.webview())
+                    (
+                        state.chrome.as_ref().map(|c| c.webview()),
+                        state.effective_layout() == TabLayout::Side,
+                    )
                 };
                 if let Some(toolbar) = toolbar {
-                    super::extensions::show_menu(objc2::rc::Retained::into_super(toolbar), rect);
+                    super::extensions::show_menu(
+                        objc2::rc::Retained::into_super(toolbar),
+                        rect,
+                        side,
+                    );
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -5172,6 +5366,7 @@ impl Shared {
             }
             ChromeCommand::DragWindow => self.drag_window(),
             ChromeCommand::TitlebarDoubleClick => self.titlebar_double_click(),
+            ChromeCommand::ToggleTabLayout => self.toggle_tab_layout(),
         }
     }
 
@@ -5224,6 +5419,7 @@ impl Shared {
             ShortcutAction::ToggleCheatSheet => self.toggle_cheat_sheet(),
             ShortcutAction::SummarizeThisPage => self.request_summary(true),
             ShortcutAction::ToggleAgentChat => self.toggle_panel_from(None, PanelOpener::Shortcut),
+            ShortcutAction::ToggleTabLayout => self.toggle_tab_layout(),
         }
     }
 
@@ -6118,13 +6314,23 @@ impl BrowserWindow {
             WindowKind::Private => (None, None),
         };
         let writer_tx = writer.as_ref().and_then(|w| w.sender());
-        let shared = Shared::new(window.clone(), size, theme, kind, writer_tx, runtime);
+        let tab_layout = load_tab_layout();
+        let initial_layout = effective_layout(tab_layout, size);
+        let shared = Shared::new(
+            window.clone(),
+            size,
+            tab_layout,
+            theme,
+            kind,
+            writer_tx,
+            runtime,
+        );
 
         let ipc = shared.clone();
         let chrome = build_child(
             WebViewBuilder::new()
                 .with_custom_protocol("lume".into(), chrome_protocol)
-                .with_url(chrome_url(kind))
+                .with_url(chrome_url(kind, initial_layout))
                 .with_background_color(bg)
                 .with_ipc_handler(move |request: Request<String>| {
                     if let Some(cmd) = parse_command(request.body()) {
@@ -6132,7 +6338,7 @@ impl BrowserWindow {
                     }
                 }),
             &window,
-            chrome_bounds(size),
+            chrome_bounds(size, initial_layout),
         )?;
         shared.0.lock().unwrap().chrome = Some(chrome);
         shared.emit(&ChromeEvent::WindowKindChanged {
@@ -6221,30 +6427,43 @@ impl BrowserWindow {
         self.shared.apply_theme(theme);
     }
 
+    pub fn tab_layout_is_side(&self) -> bool {
+        self.shared.0.lock().unwrap().tab_layout == TabLayout::Side
+    }
+
     pub fn apply_bounds(&self, size: PhysicalSize<u32>) {
         self.shared.sync_window_fullscreen();
-        let mut state = self.shared.0.lock().unwrap();
-        state.size = size;
-        if let Some(chrome) = &state.chrome {
-            let bounds = if state.cheat_open {
-                full_bounds(size)
-            } else {
-                chrome_bounds(size)
-            };
-            let _ = chrome.set_bounds(bounds);
-        }
-        let bounds = page_bounds_for(size, state.panel_open, state.panel_width);
-        for page in state.pages.values() {
-            if !page.html_fullscreen
-                && let Some(view) = &page.view
-            {
-                let _ = view.set_bounds(bounds);
+        let layout_changed = {
+            let mut state = self.shared.0.lock().unwrap();
+            let prev = state.effective_layout();
+            state.size = size;
+            let layout = state.effective_layout();
+            if let Some(chrome) = &state.chrome {
+                let bounds = if state.cheat_open {
+                    full_bounds(size)
+                } else {
+                    chrome_bounds(size, layout)
+                };
+                let _ = chrome.set_bounds(bounds);
             }
+            let bounds = page_bounds_for(size, state.panel_open, state.panel_width, layout);
+            for page in state.pages.values() {
+                if !page.html_fullscreen
+                    && let Some(view) = &page.view
+                {
+                    let _ = view.set_bounds(bounds);
+                }
+            }
+            if let Some(panel) = &state.panel {
+                let _ = panel.set_bounds(state.panel_rect());
+            }
+            (prev != layout).then_some(layout)
+        };
+        if let Some(layout) = layout_changed {
+            self.shared.emit(&ChromeEvent::LayoutChanged {
+                side: layout == TabLayout::Side,
+            });
         }
-        if let Some(panel) = &state.panel {
-            let _ = panel.set_bounds(state.panel_rect());
-        }
-        drop(state);
         self.shared.restack_agent_tabs();
     }
 
@@ -6417,14 +6636,16 @@ mod tests {
             (Position::Logical(p), Size::Logical(s)) => (p.x, p.y, s.width, s.height),
             _ => panic!("logical bounds expected"),
         };
+        let top = TabLayout::Top;
+        let side = TabLayout::Side;
         let size = PhysicalSize::new(1024, 768);
         // Closed: single card below 88px chrome with 8px left, right, bottom insets.
         assert_eq!(
-            wh(&page_bounds_for(size, false, 360.0)),
+            wh(&page_bounds_for(size, false, 360.0, top)),
             (8.0, 88.0, 1008.0, 672.0)
         );
         assert_eq!(
-            wh(&panel_bounds(size, false, 360.0)),
+            wh(&panel_bounds(size, false, 360.0, top)),
             (1016.0, 88.0, 0.0, 672.0)
         );
         // Open at 480 / 800 / 1024 window widths: 8px left, page (>=160px),
@@ -6435,8 +6656,8 @@ mod tests {
             (1024.0, 640.0, 360.0),
         ] {
             let s = PhysicalSize::new(w as u32, 768);
-            let page = page_bounds_for(s, true, 360.0);
-            let panel = panel_bounds(s, true, 360.0);
+            let page = page_bounds_for(s, true, 360.0, top);
+            let panel = panel_bounds(s, true, 360.0, top);
             assert_eq!(wh(&page), (8.0, 88.0, page_w, 672.0), "page at {w}");
             assert_eq!(
                 wh(&panel),
@@ -6450,65 +6671,151 @@ mod tests {
         // widening the window restores the full stored width.
         let narrow = PhysicalSize::new(480, 600);
         assert_eq!(
-            wh(&page_bounds_for(narrow, true, 480.0)),
+            wh(&page_bounds_for(narrow, true, 480.0, top)),
             (8.0, 88.0, 160.0, 504.0)
         );
         assert_eq!(
-            wh(&panel_bounds(narrow, true, 480.0)),
+            wh(&panel_bounds(narrow, true, 480.0, top)),
             (176.0, 88.0, 296.0, 504.0)
         );
         assert_eq!(
-            wh(&panel_bounds(size, true, 480.0)),
+            wh(&panel_bounds(size, true, 480.0, top)),
             (536.0, 88.0, 480.0, 672.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(size, true, 480.0)),
+            wh(&page_bounds_for(size, true, 480.0, top)),
             (8.0, 88.0, 520.0, 672.0)
         );
         // Cheat open (and HTML/video full screen): covers the full window with no insets.
         assert_eq!(wh(&full_bounds(size)), (0.0, 0.0, 1024.0, 768.0));
-        assert_eq!(wh(&page_bounds_for(size, true, 360.0)).2, 640.0);
+        assert_eq!(wh(&page_bounds_for(size, true, 360.0, top)).2, 640.0);
         // Minimum window size 480x320.
         let min_win = PhysicalSize::new(480, 320);
         assert_eq!(
-            wh(&page_bounds_for(min_win, false, 360.0)),
+            wh(&page_bounds_for(min_win, false, 360.0, top)),
             (8.0, 88.0, 464.0, 224.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(min_win, true, 360.0)),
+            wh(&page_bounds_for(min_win, true, 360.0, top)),
             (8.0, 88.0, 160.0, 224.0)
         );
         assert_eq!(
-            wh(&panel_bounds(min_win, true, 360.0)),
+            wh(&panel_bounds(min_win, true, 360.0, top)),
             (176.0, 88.0, 296.0, 224.0)
         );
         // Very small windows never produce negative dimensions or reserve an orphan gap.
         let too_narrow_for_panel = PhysicalSize::new(180, 200);
         assert_eq!(
-            wh(&panel_bounds(too_narrow_for_panel, true, 360.0)),
+            wh(&panel_bounds(too_narrow_for_panel, true, 360.0, top)),
             (172.0, 88.0, 0.0, 104.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(too_narrow_for_panel, true, 360.0)),
+            wh(&page_bounds_for(too_narrow_for_panel, true, 360.0, top)),
             (8.0, 88.0, 164.0, 104.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(PhysicalSize::new(480, 92), false, 0.0)).3,
+            wh(&page_bounds_for(
+                PhysicalSize::new(480, 92),
+                false,
+                0.0,
+                top
+            ))
+            .3,
             0.0
         );
         assert_eq!(
-            wh(&page_bounds_for(PhysicalSize::new(480, 40), false, 0.0)).3,
+            wh(&page_bounds_for(
+                PhysicalSize::new(480, 40),
+                false,
+                0.0,
+                top
+            ))
+            .3,
             0.0
         );
         assert_eq!(
-            wh(&page_bounds_for(PhysicalSize::new(10, 40), true, 360.0)),
+            wh(&page_bounds_for(
+                PhysicalSize::new(10, 40),
+                true,
+                360.0,
+                top
+            )),
             (8.0, 40.0, 0.0, 0.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(PhysicalSize::new(0, 0), true, 360.0)),
+            wh(&page_bounds_for(PhysicalSize::new(0, 0), true, 360.0, top)),
             (0.0, 0.0, 0.0, 0.0)
         );
-        assert_eq!(wh(&chrome_bounds(size)).3, 88.0);
+        assert_eq!(wh(&chrome_bounds(size, top)), (0.0, 0.0, 1024.0, 88.0));
+
+        // Side mode: 236px left chrome, page at x=236 y=8 with 8px right/bottom frame.
+        assert_eq!(wh(&chrome_bounds(size, side)), (0.0, 0.0, 236.0, 768.0));
+        assert_eq!(
+            wh(&page_bounds_for(size, false, 360.0, side)),
+            (236.0, 8.0, 780.0, 752.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(size, false, 360.0, side)),
+            (1016.0, 8.0, 0.0, 752.0)
+        );
+        // Side mode with docked chat open: 8px gap between page and chat, y=8.
+        assert_eq!(
+            wh(&page_bounds_for(size, true, 360.0, side)),
+            (236.0, 8.0, 412.0, 752.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(size, true, 360.0, side)),
+            (656.0, 8.0, 360.0, 752.0)
+        );
+        // Side mode at exact 760px threshold stays on the side and keeps >=160px page.
+        let at_limit = PhysicalSize::new(760, 600);
+        assert_eq!(effective_layout(side, at_limit), side);
+        assert_eq!(wh(&chrome_bounds(at_limit, side)), (0.0, 0.0, 236.0, 600.0));
+        assert_eq!(
+            wh(&page_bounds_for(at_limit, false, 360.0, side)),
+            (236.0, 8.0, 516.0, 584.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(at_limit, true, 360.0, side)),
+            (236.0, 8.0, 160.0, 584.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(at_limit, true, 360.0, side)),
+            (404.0, 8.0, 348.0, 584.0)
+        );
+        // Just under 760px (759px): falls back to tabs on top without changing stored choice.
+        let below_limit = PhysicalSize::new(759, 600);
+        assert_eq!(effective_layout(side, below_limit), top);
+        assert_eq!(
+            wh(&chrome_bounds(below_limit, side)),
+            (0.0, 0.0, 759.0, 88.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(below_limit, false, 360.0, side)),
+            (8.0, 88.0, 743.0, 504.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(below_limit, true, 360.0, side)),
+            (8.0, 88.0, 375.0, 504.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(below_limit, true, 360.0, side)),
+            (391.0, 88.0, 360.0, 504.0)
+        );
+        // Very small heights in side mode (wide enough for side, tiny height) never go negative.
+        let flat_side = PhysicalSize::new(800, 10);
+        assert_eq!(
+            wh(&page_bounds_for(flat_side, true, 360.0, side)),
+            (236.0, 8.0, 188.0, 0.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(flat_side, true, 360.0, side)),
+            (432.0, 8.0, 360.0, 0.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(PhysicalSize::new(0, 0), true, 360.0, side)),
+            (0.0, 0.0, 0.0, 0.0)
+        );
         // Frame colors match light, dark, and private specs and stay distinct.
         assert_eq!(
             frame_color(WindowKind::Normal, tao::window::Theme::Light),
@@ -6535,6 +6842,27 @@ mod tests {
         assert!(panel_order_ok(3, 4, &[0, 1, 2]));
         assert!(!panel_order_ok(3, 5, &[0, 1, 2]));
         assert!(!panel_order_ok(3, 4, &[0, 1, 2, 4]));
+    }
+
+    #[test]
+    fn stored_tab_layout_handles_missing_valid_and_garbage() {
+        let dir = std::env::temp_dir().join(format!("lume-layout-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("layout.txt");
+        // Missing file -> Top.
+        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
+        // Valid write & read -> Side, then Top.
+        write_tab_layout_to(&path, TabLayout::Side);
+        assert_eq!(read_tab_layout_from(&path), TabLayout::Side);
+        write_tab_layout_to(&path, TabLayout::Top);
+        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
+        // Garbage or empty -> Top.
+        std::fs::write(&path, "left\n").unwrap();
+        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6850,10 +7178,21 @@ mod tests {
             StoreKind::DefaultPersistent
         );
         assert_eq!(
-            chrome_url(WindowKind::Private),
+            chrome_url(WindowKind::Private, TabLayout::Top),
             "lume://chrome/chrome.html?private=1"
         );
-        assert_eq!(chrome_url(WindowKind::Normal), "lume://chrome/chrome.html");
+        assert_eq!(
+            chrome_url(WindowKind::Private, TabLayout::Side),
+            "lume://chrome/chrome.html?private=1&side=1"
+        );
+        assert_eq!(
+            chrome_url(WindowKind::Normal, TabLayout::Top),
+            "lume://chrome/chrome.html"
+        );
+        assert_eq!(
+            chrome_url(WindowKind::Normal, TabLayout::Side),
+            "lume://chrome/chrome.html?side=1"
+        );
     }
 
     #[test]

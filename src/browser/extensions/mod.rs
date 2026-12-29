@@ -81,8 +81,8 @@ struct Extensions {
     _delegate: Retained<Delegate>,
     window: Retained<LumeWindow>,
     loaded: Vec<Loaded>,
-    /// Where the next popup opens, in the toolbar webview.
-    anchor: Option<(Retained<WKWebView>, NSRect)>,
+    /// Where the next popup opens, in the toolbar webview, plus preferred edge.
+    anchor: Option<(Retained<WKWebView>, NSRect, NSRectEdge)>,
 }
 
 thread_local! {
@@ -381,9 +381,10 @@ define_class!(
             done: &DynBlock<dyn Fn(*mut NSError)>,
         ) {
             let anchor = EXTENSIONS.with_borrow(|e| e.as_ref().and_then(|e| e.anchor.clone()));
-            if let (Some((view, rect)), Some(popover)) = (anchor, unsafe { action.popupPopover() })
+            if let (Some((view, rect, edge)), Some(popover)) =
+                (anchor, unsafe { action.popupPopover() })
             {
-                popover.showRelativeToRect_ofView_preferredEdge(rect, &view, NSRectEdge::MaxY);
+                popover.showRelativeToRect_ofView_preferredEdge(rect, &view, edge);
             }
             done.call((std::ptr::null_mut(),));
         }
@@ -831,11 +832,22 @@ fn data_url(image: &NSImage) -> Option<String> {
 }
 
 /// Toolbar button click. `rect` is x, y, width, height in `toolbar`.
-pub fn click(id: &str, toolbar: Retained<WKWebView>, rect: [f64; 4]) {
+/// In side mode the buttons sit at the bottom of the column, so the popover
+/// opens upward (`MinY` on a flipped WKWebView) instead of below (`MaxY`).
+pub fn click(id: &str, toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool) {
     let context = EXTENSIONS.with_borrow_mut(|e| {
         let e = e.as_mut()?;
         let [x, y, w, h] = rect;
-        e.anchor = Some((toolbar, NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))));
+        let edge = if side {
+            NSRectEdge::MinY
+        } else {
+            NSRectEdge::MaxY
+        };
+        e.anchor = Some((
+            toolbar,
+            NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)),
+            edge,
+        ));
         let loaded = e.loaded.iter().find(|l| l.id == id)?;
         Some(loaded.context.clone())
     });
@@ -847,7 +859,7 @@ pub fn click(id: &str, toolbar: Retained<WKWebView>, rect: [f64; 4]) {
 
 /// The list under the puzzle-piece button. Its items carry the same ids as
 /// the Extensions menu, so the same code answers both.
-pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4]) {
+pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool) {
     use muda::ContextMenu;
     let [x, y, _, h] = rect;
     // The menu runs its own event loop, so it opens after this event ends.
@@ -863,8 +875,16 @@ pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4]) {
             );
             let _ = menu.append(&item);
         }
-        // muda measures up from the bottom; a webview measures down.
-        let up = toolbar.frame().size.height - (y + h + 4.0);
+        // muda subtracts `up` from the view height; on a flipped WKWebView
+        // `frame_h - target_y` places the menu's top edge at `target_y`.
+        let frame_h = toolbar.frame().size.height;
+        let target_y = if side {
+            let ns_menu = unsafe { &*(menu.ns_menu() as *const objc2_app_kit::NSMenu) };
+            (y - ns_menu.size().height - 4.0).max(4.0)
+        } else {
+            y + h + 4.0
+        };
+        let up = frame_h - target_y;
         let at = muda::dpi::LogicalPosition::new(x, up);
         unsafe {
             menu.show_context_menu_for_nsview(Retained::as_ptr(&toolbar).cast(), Some(at.into()));

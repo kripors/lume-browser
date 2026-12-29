@@ -3,8 +3,11 @@
 // textContent / value properties, never innerHTML (T-01-03).
 const $ = (id) => document.getElementById(id);
 const addressEl = $("address");
+const tabStripEl = $("tab-strip");
 const tabsEl = $("tabs");
+const navGroupEl = $("nav-group");
 const insertEl = $("insert-indicator");
+const layoutBtn = $("layout-btn");
 const progressEl = $("progress");
 const progressFill = $("progress-fill");
 const reloadStopBtn = $("reload-stop-btn");
@@ -25,6 +28,30 @@ const chatReason = $("chat-reason");
 const waitingDot = $("waiting-dot");
 let panelOpen = false;
 let panelWaiting = false;
+let sideMode = false;
+function applyLayout(isSide) {
+  sideMode = !!isSide;
+  document.body.classList.toggle("side", sideMode);
+  if (tabStripEl) tabStripEl.setAttribute("aria-orientation", sideMode ? "vertical" : "horizontal");
+  if (layoutBtn) {
+    const label = tr(sideMode ? "Tabs on top" : "Tabs on the side");
+    layoutBtn.setAttribute("aria-label", label);
+    layoutBtn.title = tr(sideMode ? "Tabs on top (⌘⇧L)" : "Tabs on the side (⌘⇧L)");
+  }
+  // Only non-focusable status pills move between rows; focusable controls stay put.
+  if (sideMode && navGroupEl) {
+    if (privatePill) navGroupEl.appendChild(privatePill);
+    if (externalPill) navGroupEl.appendChild(externalPill);
+  } else if (tabStripEl && insertEl) {
+    if (privatePill) tabStripEl.insertBefore(privatePill, insertEl);
+    if (externalPill) tabStripEl.insertBefore(externalPill, insertEl);
+  }
+  insertEl.hidden = true;
+  insertEl.style.left = "";
+  insertEl.style.top = "";
+  const activeEl = tabsEl.querySelector(".tab.active");
+  if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 function applySummarizeState(enabled, reason) {
   if (!summarizeBtn) return;
   summarizeBtn.setAttribute("aria-disabled", enabled ? "false" : "true");
@@ -69,9 +96,11 @@ function applyPrivate(isPrivate) {
     }
   }
 }
-// Initial payload: host puts ?private=1 on the chrome URL for private
-// windows, so theme + pill are correct before any IPC event arrives.
-applyPrivate(new URLSearchParams(location.search).has("private"));
+// Initial payload: host puts ?private=1 and ?side=1 on the chrome URL
+// so theme, pill, and layout are right before any IPC event arrives.
+const initParams = new URLSearchParams(location.search);
+applyPrivate(initParams.has("private"));
+applyLayout(initParams.has("side"));
 const cheatEl = $("cheat-sheet");
 const cheatRowsEl = $("cheat-rows");
 
@@ -262,18 +291,29 @@ function renderTabs() {
       const dragTab = tabs.get(dragId);
       if (dragTab && (dragTab.owner || "user") !== (tab.owner || "user")) { insertEl.hidden = true; return; }
       const r = el.getBoundingClientRect();
-      const strip = $("tab-strip").getBoundingClientRect();
+      const strip = tabStripEl.getBoundingClientRect();
       insertEl.hidden = false;
-      insertEl.style.left = (e.clientX < r.left + r.width / 2 ? r.left : r.right) - strip.left + "px";
-      insertEl.dataset.beforeId = String(tab.id);
-      insertEl.dataset.after = e.clientX < r.left + r.width / 2 ? "1" : "0";
+      if (sideMode) {
+        const before = e.clientY < r.top + r.height / 2;
+        insertEl.style.left = "";
+        insertEl.style.top = (before ? r.top : r.bottom) - strip.top - 1 + "px";
+        insertEl.dataset.beforeId = String(tab.id);
+        insertEl.dataset.after = before ? "1" : "0";
+      } else {
+        const before = e.clientX < r.left + r.width / 2;
+        insertEl.style.top = "";
+        insertEl.style.left = (before ? r.left : r.right) - strip.left + "px";
+        insertEl.dataset.beforeId = String(tab.id);
+        insertEl.dataset.after = before ? "1" : "0";
+      }
     });
     el.addEventListener("drop", (e) => {
       e.preventDefault();
       const ids = [...tabs.keys()];
       const from = ids.indexOf(dragId);
       let to = ids.indexOf(tab.id);
-      if (e.clientX >= r_left(el) + el.getBoundingClientRect().width / 2) to += 1;
+      const r = el.getBoundingClientRect();
+      if (sideMode ? e.clientY >= r.top + r.height / 2 : e.clientX >= r.left + r.width / 2) to += 1;
       // Clamp into the dragged tab's own owner group (host clamps too).
       const dragOwner = (tabs.get(dragId) || {}).owner || "user";
       let lo = ids.length, hi = 0;
@@ -295,8 +335,6 @@ window.addEventListener("resize", () => {
   const el = tabsEl.querySelector(".tab.active");
   if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
 });
-
-function r_left(el) { return el.getBoundingClientRect().left; }
 
 function renderNav() {
   const tab = activeTab();
@@ -334,6 +372,9 @@ window.__lume_receive = (event) => {
       break;
     case "window_fullscreen_changed":
       document.body.classList.toggle("fullscreen", !!event.fullscreen);
+      break;
+    case "layout_changed":
+      applyLayout(!!event.side);
       break;
     case "external_access_changed":
       if (externalPill) externalPill.hidden = !event.on;
@@ -504,10 +545,11 @@ if (summarizeBtn) {
     send({ type: "summarize_clicked" });
   });
 }
-// The address bar keeps its focus, so closing the panel can return there.
-for (const btn of [chatBtn, summarizeBtn, blockerBtn, extensionsBtn]) {
+// The address bar keeps its focus, so closing the panel or switching layout can stay there.
+for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn]) {
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
+if (layoutBtn) layoutBtn.addEventListener("click", () => send({ type: "toggle_tab_layout" }));
 extensionsBtn.addEventListener("click", () => {
   if (extensionsBtn.getAttribute("aria-disabled") === "true") return;
   const r = extensionsBtn.getBoundingClientRect();
@@ -526,11 +568,12 @@ $("cheat-scrim").addEventListener("click", () => send({ type: "close_shortcuts" 
 $("cheat-close").addEventListener("click", () => send({ type: "close_shortcuts" }));
 tabsEl.addEventListener("dragover", (e) => { if (dragId != null) e.preventDefault(); });
 
-// Empty space in the tab strip and toolbar drags the window; double-click
-// follows the macOS title bar preference. Controls and tabs never move it.
+// Empty space in the tab strip, toolbar, or side column drags the window;
+// double-click follows the macOS title bar preference. Controls and tabs never move it.
 function isDragSurface(target) {
   if (!target || !target.closest) return false;
-  if (!target.closest("#tab-strip, #toolbar")) return false;
+  if (document.body.classList.contains("cheat-open")) return false;
+  if (!target.closest("#tab-strip, #toolbar, body")) return false;
   return !target.closest("button, input, a, .tab, #address-wrap, #private-pill, #external-pill, #cheat-sheet");
 }
 document.addEventListener("mousedown", (e) => {
@@ -553,7 +596,8 @@ document.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;
   if (!mod) return;
   const k = e.key.toLowerCase();
-  if (k === "l") { e.preventDefault(); window.__lume_focus_address(); }
+  if (k === "l" && !e.shiftKey) { e.preventDefault(); window.__lume_focus_address(); }
+  else if (k === "l" && e.shiftKey) { e.preventDefault(); send({ type: "toggle_tab_layout" }); }
   else if (k === "r") { e.preventDefault(); send({ type: "reload" }); }
   else if (k === "t" && !e.shiftKey) { e.preventDefault(); send({ type: "new_tab" }); }
   else if (k === "w") { e.preventDefault(); send({ type: "close_tab", tab_id: activeId }); }

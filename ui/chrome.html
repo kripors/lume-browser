@@ -6,26 +6,35 @@
 <link rel="stylesheet" href="lume://chrome/chrome.css">
 </head>
 <body>
-  <div id="tab-strip" role="tablist" aria-label="Tabs">
+  <div id="tab-strip" role="tablist" aria-label="Tabs" aria-orientation="horizontal">
+    <div id="tabs-head" aria-hidden="true">Tabs</div>
     <div id="tabs"></div>
     <span id="private-pill" hidden>Private</span>
     <span id="external-pill" hidden>External agent access on</span>
     <div id="insert-indicator" hidden></div>
     <button class="icon-btn" id="new-tab-btn" aria-label="New tab" title="New tab (⌘T)">
       <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="new-tab-label">New tab</span>
     </button>
   </div>
   <div id="toolbar">
-    <button class="icon-btn" id="back-btn" aria-label="Back" title="Back" disabled>
-      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="forward-btn" aria-label="Forward" title="Forward" disabled>
-      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="reload-stop-btn" aria-label="Reload" title="Reload">
-      <svg id="reload-icon" viewBox="0 0 16 16" width="16" height="16"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <svg id="stop-icon" viewBox="0 0 16 16" width="16" height="16" hidden><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
+    <div id="side-top">
+      <button class="icon-btn" id="layout-btn" aria-label="Tabs on the side" title="Tabs on the side (⌘⇧L)">
+        <svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 3.5h11v9h-11zM6.5 3.5v9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+    <div id="nav-group">
+      <button class="icon-btn" id="back-btn" aria-label="Back" title="Back" disabled>
+        <svg viewBox="0 0 16 16" width="16" height="16"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="forward-btn" aria-label="Forward" title="Forward" disabled>
+        <svg viewBox="0 0 16 16" width="16" height="16"><path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="reload-stop-btn" aria-label="Reload" title="Reload">
+        <svg id="reload-icon" viewBox="0 0 16 16" width="16" height="16"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg id="stop-icon" viewBox="0 0 16 16" width="16" height="16" hidden><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
     <div id="address-wrap">
       <span id="secure-indicator" aria-hidden="true">
         <svg id="search-icon" viewBox="0 0 16 16" width="13" height="13" hidden><path d="M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM11 11l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -35,22 +44,24 @@
       <input id="address" type="text" placeholder="Search or enter address" aria-label="Address and search bar" autocomplete="off" spellcheck="false">
       <button id="zoom-indicator" hidden aria-label="Reset zoom to actual size" title="Reset zoom to actual size"></button>
     </div>
-    <div id="extensions" role="group" aria-label="Extensions"></div>
-    <button class="icon-btn" id="extensions-btn" aria-label="Extensions" aria-haspopup="menu" title="Extensions">
-      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M6 4a1.6 1.6 0 0 1 3.2 0H12v3a1.6 1.6 0 0 1 0 3.2V13H4V9.8a1.6 1.6 0 0 0 0-3.2V4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="blocker-btn" aria-label="Ad blocker" aria-pressed="false" aria-disabled="true" title="Ad blocker">
-      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 2l5 2v4c0 3-2 5-5 6-3-1-5-3-5-6V4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path class="when-on" d="M6 8l1.5 1.5L10.5 6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path class="when-off" d="M2.5 13.5L13.5 2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="summarize-btn" aria-label="Summarize this page" aria-describedby="summarize-reason" title="Summarize this page (⌘⇧S)">
-      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 3h8M4 6.5h8M4 10h5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <span id="summarize-reason" class="visually-hidden"></span>
-    <button class="icon-btn chat-btn" id="chat-btn" aria-label="Agent chat" aria-pressed="false" aria-describedby="chat-reason" title="Agent chat (⌘⇧A)">
-      <svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 4h10v7H7l-3 2.5V11H3z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <span id="waiting-dot" aria-hidden="true" hidden></span>
-    </button>
-    <span id="chat-reason" class="visually-hidden"></span>
+    <div id="tools-group">
+      <div id="extensions" role="group" aria-label="Extensions"></div>
+      <button class="icon-btn" id="extensions-btn" aria-label="Extensions" aria-haspopup="menu" title="Extensions">
+        <svg viewBox="0 0 16 16" width="16" height="16"><path d="M6 4a1.6 1.6 0 0 1 3.2 0H12v3a1.6 1.6 0 0 1 0 3.2V13H4V9.8a1.6 1.6 0 0 0 0-3.2V4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="blocker-btn" aria-label="Ad blocker" aria-pressed="false" aria-disabled="true" title="Ad blocker">
+        <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 2l5 2v4c0 3-2 5-5 6-3-1-5-3-5-6V4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path class="when-on" d="M6 8l1.5 1.5L10.5 6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path class="when-off" d="M2.5 13.5L13.5 2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="summarize-btn" aria-label="Summarize this page" aria-describedby="summarize-reason" title="Summarize this page (⌘⇧S)">
+        <svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 3h8M4 6.5h8M4 10h5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <span id="summarize-reason" class="visually-hidden"></span>
+      <button class="icon-btn chat-btn" id="chat-btn" aria-label="Agent chat" aria-pressed="false" aria-describedby="chat-reason" title="Agent chat (⌘⇧A)">
+        <svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 4h10v7H7l-3 2.5V11H3z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span id="waiting-dot" aria-hidden="true" hidden></span>
+      </button>
+      <span id="chat-reason" class="visually-hidden"></span>
+    </div>
   </div>
   <div id="progress" hidden><div id="progress-fill"></div></div>
   <div id="cheat-sheet" hidden>
