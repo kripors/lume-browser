@@ -4438,7 +4438,7 @@ impl Shared {
             // Transcript stays visible on restart: messages remain.
             state.agent_picker.pending_id = None;
             state.acp_client_agent = None;
-            state.pending_read_only = false;
+            // Read-only stays: the user never turned it off.
             state.acp_client.take()
         };
         if let Some(client) = client {
@@ -4447,7 +4447,6 @@ impl Shared {
         }
         self.emit_panel(&super::panel_ipc::PanelEvent::NewConversationStarted);
         self.emit_gate_waiting(false);
-        self.emit_read_only_state(false);
         self.emit_summarize_state();
     }
 
@@ -5146,10 +5145,9 @@ impl Shared {
             if let Some(client) = client {
                 client.shutdown();
                 drop(client);
-                // Its open question and conversation read-only state died with it.
-                self.0.lock().unwrap().pending_read_only = false;
+                // Its open question died with it. Read-only stays: the
+                // leftover prompts below relaunch on their own.
                 self.emit_gate_waiting(false);
-                self.emit_read_only_state(false);
             }
             // Prompts still outstanding when the process died (sent
             // during Stopping, then escalation kill/crash) are not

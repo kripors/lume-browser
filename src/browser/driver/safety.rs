@@ -80,6 +80,9 @@ const PAY_PHRASES: &[&[&str]] = &[
     &["finalizar", "pedido"],
     &["confirmar", "pedido"],
     &["fazer", "pedido"],
+    &["fechar", "pedido"],
+    &["concluir", "pedido"],
+    &["contratar"],
     &["assinar"],
     &["transferir"],
     &["pix"],
@@ -96,6 +99,9 @@ const PAY_PHRASES: &[&[&str]] = &[
     &["subscribe"],
     &["transfer"],
     &["place", "order"],
+    &["place", "your", "order"],
+    &["submit", "order"],
+    &["order", "now"],
     &["confirm", "order"],
     &["complete", "order"],
     &["complete", "purchase"],
@@ -104,6 +110,7 @@ const PAY_PHRASES: &[&[&str]] = &[
     // Spanish
     &["completar", "compra"],
     &["realizar", "pedido"],
+    &["hacer", "pedido"],
     &["suscribirse"],
     &["suscribir"],
     &["realizar", "pago"],
@@ -262,16 +269,40 @@ fn matches_any_phrase(tokens: &[String], phrases: &[&[&str]]) -> bool {
     false
 }
 
-fn is_button_or_link(facts: &ActionFacts) -> bool {
+/// Longest name of an element with no button role that is still read as a
+/// button label rather than as page text.
+const PLAIN_LABEL_TOKENS: usize = 4;
+
+fn is_button_like(facts: &ActionFacts, tokens: &[String]) -> bool {
     let tag = facts.tag.as_str();
     let role = facts.role.as_str();
     let itype = facts.input_type.as_str();
-    tag == "button"
+    if tag == "button"
         || tag == "a"
-        || role == "button"
-        || role == "link"
-        || role == "menuitem"
+        || matches!(role, "button" | "link" | "menuitem")
         || (tag == "input" && matches!(itype, "button" | "submit" | "image"))
+    {
+        return true;
+    }
+    // Pages often build buttons from a bare <div> or <span>. Fields and
+    // choices ("Pix" as a radio) only select something.
+    !matches!(tag, "input" | "textarea" | "select" | "label")
+        && !matches!(
+            role,
+            "textbox"
+                | "searchbox"
+                | "combobox"
+                | "spinbutton"
+                | "listbox"
+                | "option"
+                | "tab"
+                | "radio"
+                | "checkbox"
+                | "switch"
+                | "menuitemradio"
+                | "menuitemcheckbox"
+        )
+        && tokens.len() <= PLAIN_LABEL_TOKENS
 }
 
 /// Classify a click on an element from its host-read `ActionFacts`.
@@ -318,7 +349,7 @@ pub fn classify_click(facts: &ActionFacts) -> Option<ActionClass> {
         return None;
     }
 
-    if !is_button_or_link(facts) {
+    if !is_button_like(facts, &tokens) {
         return None;
     }
 
@@ -407,6 +438,31 @@ mod tests {
             form_has_card: card,
             form_has_text_fields: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plain_elements_and_real_checkout_labels() {
+        let plain = |tag: &str, role: &str, name: &str| ActionFacts {
+            tag: tag.into(),
+            role: role.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        for (facts, want) in [
+            (plain("div", "", "Pagar agora"), Some(ActionClass::Pay)),
+            (
+                plain("span", "generic", "Excluir"),
+                Some(ActionClass::Delete),
+            ),
+            (button("Place your order"), Some(ActionClass::Pay)),
+            (button("Fechar pedido"), Some(ActionClass::Pay)),
+            (plain("p", "", "You can delete your data at any time"), None),
+            (plain("label", "", "Pix"), None),
+            (plain("div", "tab", "Pix"), None),
+            (plain("li", "option", "Remover"), None),
+        ] {
+            assert_eq!(classify_click(&facts), want, "{facts:?}");
         }
     }
 
