@@ -65,8 +65,18 @@ function setStuck(next) {
   if (next) scrollToBottom();
 }
 
+// The status strip, the card and the composer change the height of the
+// list. That is not the user scrolling up, so keep following the end.
+let listHeight = messagesEl.clientHeight;
+function listResized() {
+  if (messagesEl.clientHeight === listHeight) return false;
+  listHeight = messagesEl.clientHeight;
+  if (stuckToBottom) scrollToBottom();
+  return true;
+}
+new ResizeObserver(listResized).observe(messagesEl);
 messagesEl.addEventListener("scroll", () => {
-  setStuck(distanceFromBottom() <= 48);
+  if (!listResized()) setStuck(distanceFromBottom() <= 48);
 });
 jumpBtn.addEventListener("click", () => setStuck(true));
 
@@ -1066,6 +1076,8 @@ const CARD_KINDS = {
 
 function showCard(event) {
   pendingId = event.pending_id;
+  // The activity view would cover the question until it expired.
+  closeAudit(false);
   const kind = Object.prototype.hasOwnProperty.call(CARD_KINDS, event.kind) ? event.kind : "tab";
   const agent = cleanCardText(event.agent, 40);
   const title = cleanCardText(event.tab_title, 40);
@@ -1552,16 +1564,15 @@ function applyReadOnly() {
   readonlyBtn.setAttribute("aria-pressed", String(readOnly));
 }
 
-function setStatusButton(btn, visible) {
-  btn.hidden = !visible;
-}
-
 function onAgentStatus(event) {
   const next = event.state === "working" || event.state === "paused" ? event.state : "hidden";
   const changed = next !== agentState;
+  // A button about to hide cannot keep the keyboard.
+  const hadFocus = changed && statusEl.contains(document.activeElement);
   agentState = next;
   if (next === "hidden") {
     statusEl.hidden = true;
+    if (hadFocus) inputEl.focus();
     return;
   }
   statusEl.hidden = false;
@@ -1570,8 +1581,9 @@ function onAgentStatus(event) {
   const stepEl = $("agent-status-step");
   if (working) {
     const tab = cleanCardText(event.tab, 60);
-    tabEl.textContent = tab ? tr("Working in {tab}", { tab }) : tr("Agent is working");
     const step = cleanCardText(event.step, 80);
+    // The step already names the page.
+    tabEl.textContent = step ? "" : tab ? tr("Working in {tab}", { tab }) : tr("Agent is working");
     stepEl.textContent = step;
     stepEl.hidden = !step;
   } else {
@@ -1579,33 +1591,36 @@ function onAgentStatus(event) {
     stepEl.textContent = "";
     stepEl.hidden = true;
   }
-  setStatusButton($("status-pause"), working);
-  setStatusButton($("status-takeover"), working);
-  setStatusButton($("status-continue"), !working);
+  $("status-pause").hidden = !working;
+  $("status-takeover").hidden = !working;
+  $("status-continue").hidden = working;
+  if (hadFocus) $(working ? "status-pause" : "status-continue").focus();
   // State changes are announced politely; step text changes are not.
   if (changed) {
     announcePolite(tr(working ? "Agent is working" : "Paused. You are in control."));
   }
 }
 
+// What the agent asked for, not what happened: the line below it says that.
 function auditActionText(action, target) {
   const what = cleanCardText(target, 60);
   const map = {
-    click: ["clicked {target}", "clicked an element"],
-    type: ["typed in {target}", "typed text"],
-    navigate: ["opened a page"],
-    back: ["went back"],
-    forward: ["went forward"],
-    create_tab: ["opened a new tab"],
-    close_tab: ["closed a tab"],
-    submit: ["submitted {target}", "submitted a form"],
-    pay: ["tried to pay {target}", "tried to pay"],
-    delete: ["deleted {target}", "deleted something"],
-    send: ["sent {target}", "sent a message"],
-    wake: ["woke a sleeping tab"],
+    click: ["Click on {target}", "Click on an element"],
+    type: ["Type in {target}", "Type text"],
+    navigate: ["Open a page"],
+    back: ["Go back"],
+    forward: ["Go forward"],
+    create_tab: ["Open a new tab"],
+    close_tab: ["Close a tab"],
+    select_tab: ["Choose a tab"],
+    list_tabs: ["See the open tabs"],
+    snapshot: ["Read the page"],
+    extract: ["Read the page"],
+    scroll: ["Scroll the page"],
+    wait: ["Wait for the page"],
   };
   const hit = Object.prototype.hasOwnProperty.call(map, action) ? map[action] : null;
-  if (!hit) return tr("did something on the page");
+  if (!hit) return tr("Other action");
   if (hit.length > 1 && what) return tr(hit[0], { target: `“${what}”` });
   return tr(hit[hit.length - 1]);
 }
@@ -1624,8 +1639,9 @@ function auditDecisionText(decision) {
   return tr(Object.prototype.hasOwnProperty.call(map, decision) ? map[decision] : "No decision recorded");
 }
 
-function auditOutcomeText(outcome) {
+function auditOutcomeText(outcome, decision) {
   if (!outcome) return "";
+  if (["denied", "expired", "cancelled", "refused"].includes(decision)) return tr("Not done");
   const map = { ok: "It worked", failed: "It failed", unfinished: "It did not finish" };
   return tr(Object.prototype.hasOwnProperty.call(map, outcome) ? map[outcome] : "Ending not recorded");
 }
@@ -1633,7 +1649,7 @@ function auditOutcomeText(outcome) {
 function auditPlaceText(tab, host) {
   const t = cleanCardText(tab, 40);
   const h = cleanCardText(host, 40);
-  if (t && h) return tr("in “{tab}” on {host}", { tab: t, host: h });
+  if (t && h) return tr("in “{tab}” ({host})", { tab: t, host: h });
   if (t) return tr("in “{tab}”", { tab: t });
   if (h) return tr("on {host}", { host: h });
   return tr("in a tab");
@@ -1681,7 +1697,7 @@ function renderAudit() {
     row.appendChild(top);
     row.appendChild(action);
     row.appendChild(place);
-    const resultLines = [auditDecisionText(entry.decision), auditOutcomeText(entry.outcome)].filter(Boolean);
+    const resultLines = [auditDecisionText(entry.decision), auditOutcomeText(entry.outcome, entry.decision)].filter(Boolean);
     if (resultLines.length) {
       const result = document.createElement("div");
       result.className = "audit-result";
