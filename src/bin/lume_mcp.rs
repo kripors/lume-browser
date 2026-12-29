@@ -431,10 +431,51 @@ impl Forwarder {
 #[tool_handler]
 impl ServerHandler for Forwarder {}
 
+/// Fires the shared shutdown signal (socket EOF or stdin closure).
+/// The reader thread and the stdin watcher both feed it; main races
+/// it against rmcp's waiting() and hard-exits after a short grace.
+fn fire_shutdown(shutdown: &Arc<tokio::sync::Notify>) {
+    // notify_one stores a permit when nobody is waiting yet, so a
+    // close racing ahead of main's select! is never lost.
+    shutdown.notify_one();
+}
+
+/// Stdin-close watcher that never reads stdin bytes (rmcp stays the
+/// sole reader): poll() on fd 0 reports POLLHUP once the writer end
+/// is closed, even mid-call with unread input pending.
+fn spawn_stdin_watcher(shutdown: Arc<tokio::sync::Notify>) {
+    std::thread::Builder::new()
+        .name("lume-mcp-stdin-watch".into())
+        .spawn(move || {
+            #[cfg(unix)]
+            {
+                let mut pfd = libc::pollfd {
+                    fd: 0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                loop {
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+                    if rc < 0 {
+                        break;
+                    }
+                    if pfd.revents & libc::POLLHUP != 0 {
+                        fire_shutdown(&shutdown);
+                        return;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = &shutdown;
+        })
+        .ok();
+}
+
 fn spawn_reader(
     stream: UnixStream,
     waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<String>>>>,
     fatal: Arc<AtomicBool>,
+    shutdown: Arc<tokio::sync::Notify>,
 ) {
     std::thread::Builder::new()
         .name("lume-mcp-reader".into())
@@ -466,10 +507,11 @@ fn spawn_reader(
                         .to_string(),
                 );
             }
-            // Host closed the connection (toggle-off, quit): exit so
-            // the MCP client sees the transport die, not a zombie
-            // stdin-blocked process.
-            std::process::exit(1);
+            // Host closed the connection (toggle-off, revoke, quit):
+            // signal main to exit within 1 s instead of exiting from
+            // this thread, so pending synthetic bridge_closed replies
+            // get their grace to flush first.
+            fire_shutdown(&shutdown);
         })
         .ok();
 }
@@ -509,7 +551,14 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    spawn_reader(reader_stream, waiters.clone(), fatal.clone());
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    spawn_reader(
+        reader_stream,
+        waiters.clone(),
+        fatal.clone(),
+        shutdown.clone(),
+    );
+    spawn_stdin_watcher(shutdown.clone());
     let forwarder = Forwarder {
         writer: Arc::new(Mutex::new(stream)),
         waiters,
@@ -523,8 +572,25 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(e) = service.waiting().await {
-        eprintln!("lume-mcp: {e}");
-        std::process::exit(1);
+    let waiting = service.waiting();
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        res = &mut waiting => {
+            if let Err(e) = res {
+                eprintln!("lume-mcp: {e}");
+                std::process::exit(1);
+            }
+        }
+        _ = shutdown.notified() => {
+            // Socket EOF or stdin closure (also mid-call, where
+            // waiting() can hang behind an in-flight handler): give
+            // synthetic bridge_closed replies at most 200 ms to flush
+            // to the MCP client, then exit regardless. Nothing is
+            // closing -> this arm never fires and a normal reply is
+            // never cut.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::process::exit(1);
+        }
     }
 }

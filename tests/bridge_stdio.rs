@@ -28,17 +28,41 @@ fn short_dir(tag: &str) -> PathBuf {
 
 /// Fake host: one session per connection, enforced. `create_tab`
 /// mints ids from 100; snapshot of tab 42 sleeps 1.5 s ("slow").
+type Recorded = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+type StreamRegistry = std::sync::Arc<std::sync::Mutex<Vec<UnixStream>>>;
+
 fn spawn_fake_host(
     sock: PathBuf,
     expected_token: &str,
 ) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
+    spawn_fake_host_inner(sock, expected_token, None).0
+}
+
+/// Same fake host, plus a registry of live accepted streams the test
+/// can shut down to simulate socket close / token revocation.
+fn spawn_fake_host_closable(sock: PathBuf, expected_token: &str) -> (Recorded, StreamRegistry) {
+    let registry = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = spawn_fake_host_inner(sock, expected_token, Some(registry.clone())).0;
+    (recorded, registry)
+}
+
+fn spawn_fake_host_inner(
+    sock: PathBuf,
+    expected_token: &str,
+    registry: Option<StreamRegistry>,
+) -> (Recorded, StreamRegistry) {
     let listener = UnixListener::bind(&sock).unwrap();
     let token = expected_token.to_string();
     let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded_outer = recorded.clone();
+    let registry = registry.unwrap_or_default();
+    let registry_outer = registry.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
+            if let Ok(shutdown_handle) = stream.try_clone() {
+                registry_outer.lock().unwrap().push(shutdown_handle);
+            }
             let token = token.clone();
             let recorded_outer = recorded_outer.clone();
             std::thread::spawn(move || -> Option<()> {
@@ -136,12 +160,12 @@ fn spawn_fake_host(
             });
         }
     });
-    recorded
+    (recorded, registry)
 }
 
 struct McpClient {
     child: Child,
-    stdin: std::process::ChildStdin,
+    stdin: Option<std::process::ChildStdin>,
     lines: std::sync::mpsc::Receiver<String>,
 }
 
@@ -173,14 +197,53 @@ impl McpClient {
         });
         Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             lines: rx,
         }
     }
 
     fn send(&mut self, v: Value) {
-        writeln!(self.stdin, "{v}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().expect("stdin already closed");
+        writeln!(stdin, "{v}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn close_stdin(&mut self) {
+        drop(self.stdin.take());
+    }
+
+    /// Poll try_wait until exit or the deadline; returns the status.
+    fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Drain any stdout lines until the reader thread ends (bounded).
+    fn drain_lines(&self, timeout: Duration) -> Vec<String> {
+        let mut lines = Vec::new();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.lines.recv_timeout(remaining) {
+                Ok(line) => lines.push(line),
+                Err(_) => break,
+            }
+        }
+        lines
     }
 
     fn recv(&self) -> Value {
@@ -389,6 +452,117 @@ fn no_env_no_external_json_exits_nonzero_with_clear_message() {
         "nothing on stdout beyond protocol: {:?}",
         out.stdout
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExitTrigger {
+    StdinClose,
+    SocketClose,
+    /// Fake host closes the connection on revoke, mirroring the real
+    /// bridge (revoke_conversation closes launched connections).
+    Revoke,
+}
+
+fn exit_case(trigger: ExitTrigger, mid_call: bool) {
+    let tag = match trigger {
+        ExitTrigger::StdinClose => "stdin",
+        ExitTrigger::SocketClose => "sock",
+        ExitTrigger::Revoke => "revoke",
+    };
+    let dir = short_dir(&format!(
+        "exit-{tag}-{}",
+        if mid_call { "mid" } else { "idle" }
+    ));
+    let sock = dir.join("b.sock");
+    let (recorded, registry) = spawn_fake_host_closable(sock.clone(), "test-token");
+    let mut client = McpClient::spawn(&sock, "test-token");
+    let init = client.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "exit-test", "version": "0"}
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+
+    if mid_call {
+        // Slow host reply (snapshot tab 42, 1.5 s): the call is in
+        // flight at the bridge when the trigger fires.
+        client.send(json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
+            "params":{"name":"snapshot","arguments":{"tab":42}}}));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r["tool"] == "snapshot");
+            if seen {
+                break;
+            }
+            assert!(Instant::now() < deadline, "slow call never reached host");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    match trigger {
+        ExitTrigger::StdinClose => client.close_stdin(),
+        ExitTrigger::SocketClose | ExitTrigger::Revoke => {
+            for stream in registry.lock().unwrap().iter() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    let status = client.wait_exit(Duration::from_secs(1));
+    assert!(
+        status.is_some(),
+        "lume-mcp survived past 1 s ({trigger:?}, mid_call={mid_call})"
+    );
+    if mid_call {
+        // The still-running call must never deliver its real result
+        // late (a synthetic bridge_closed error inside the grace is
+        // fine; the success payload carries "nodes").
+        let lines = client.drain_lines(Duration::from_secs(2));
+        assert!(
+            !lines.iter().any(|l| l.contains("\"nodes\"")),
+            "late result delivered after exit trigger: {lines:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stdin_close_idle_exits_within_1s() {
+    exit_case(ExitTrigger::StdinClose, false);
+}
+
+#[test]
+fn stdin_close_mid_call_exits_within_1s() {
+    exit_case(ExitTrigger::StdinClose, true);
+}
+
+#[test]
+fn socket_close_idle_exits_within_1s() {
+    exit_case(ExitTrigger::SocketClose, false);
+}
+
+#[test]
+fn socket_close_mid_call_exits_within_1s() {
+    exit_case(ExitTrigger::SocketClose, true);
+}
+
+#[test]
+fn token_revocation_idle_exits_within_1s() {
+    exit_case(ExitTrigger::Revoke, false);
+}
+
+#[test]
+fn token_revocation_mid_call_exits_within_1s() {
+    exit_case(ExitTrigger::Revoke, true);
 }
 
 fn wait_child(child: Child, timeout: Duration) -> std::process::Output {
