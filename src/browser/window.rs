@@ -3292,12 +3292,29 @@ impl Shared {
             state.agent_picker.cancel_pending();
             state.acp_client.take()
         };
-        let client =
+        let mut client =
             existing.or_else(|| self.make_acp_client(hub, socket, runtime, window_arc.clone()));
-        // Refused only while the process is ending. The prompt still
-        // counts as sent: the drain that follows the end relaunches it.
-        if let Some(client) = &client {
-            client.prompt_kind(prompt_text.clone(), kind);
+        if client
+            .as_ref()
+            .is_some_and(|c| !c.prompt_kind(prompt_text.clone(), kind))
+        {
+            // Its process is already ending. Drop it with its late end
+            // event, which would count as the end of this prompt, and
+            // send everything still unanswered on a new one.
+            drop(client.take());
+            let leftovers = {
+                let mut state = self.0.lock().unwrap();
+                state.acp_runs.new_line_pending = true;
+                state.acp_runs.take_leftovers_reset()
+            };
+            client = self.make_acp_client(hub, socket, runtime, window_arc.clone());
+            if let Some(client) = &client {
+                for (text, kind) in leftovers {
+                    client.prompt_kind(text.clone(), kind);
+                    self.0.lock().unwrap().acp_runs.on_send(text, kind);
+                }
+                client.prompt_kind(prompt_text.clone(), kind);
+            }
         }
         let sent = client.is_some();
         let fresh_line = if sent {
