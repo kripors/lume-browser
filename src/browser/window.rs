@@ -42,7 +42,305 @@ use super::tabs::{TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
 use crate::i18n::{tr, trf};
 
-pub const CHROME_HEIGHT: u32 = 80;
+pub const CHROME_HEIGHT: u32 = 88;
+pub const CARD_INSET: f64 = 8.0;
+pub const CARD_GAP: f64 = 8.0;
+#[cfg(target_os = "macos")]
+pub const CARD_RADIUS: f64 = 10.0;
+const MIN_PAGE_WIDTH: f64 = 160.0;
+
+const FRAME_LIGHT: (u8, u8, u8, u8) = (0xE6, 0xE9, 0xF5, 255);
+const FRAME_DARK: (u8, u8, u8, u8) = (0x14, 0x18, 0x29, 255);
+const FRAME_PRIVATE: (u8, u8, u8, u8) = (0x2E, 0x22, 0x38, 255);
+
+/// Native window and chrome/panel frame color for a window kind and theme.
+pub fn frame_color(kind: WindowKind, theme: tao::window::Theme) -> (u8, u8, u8, u8) {
+    match kind {
+        WindowKind::Private => FRAME_PRIVATE,
+        WindowKind::Normal => match theme {
+            tao::window::Theme::Dark => FRAME_DARK,
+            _ => FRAME_LIGHT,
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn theme_of_appearance(appearance: &objc2_app_kit::NSAppearance) -> tao::window::Theme {
+    use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+    use objc2_foundation::NSArray;
+    let slice = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
+    let names = NSArray::from_slice(&slice);
+    match appearance.bestMatchFromAppearancesWithNames(&names) {
+        Some(best) if best.to_string() == "NSAppearanceNameDarkAqua" => tao::window::Theme::Dark,
+        _ => tao::window::Theme::Light,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn initial_macos_theme() -> tao::window::Theme {
+    use objc2_app_kit::NSApplication;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return tao::window::Theme::Light;
+    };
+    let appearance = NSApplication::sharedApplication(mtm).effectiveAppearance();
+    theme_of_appearance(&appearance)
+}
+
+#[cfg(target_os = "macos")]
+fn apply_native_window_bg(window: &Window, rgba: (u8, u8, u8, u8)) {
+    use tao::platform::macos::WindowExtMacOS;
+    let ns_ptr = window.ns_window() as *const objc2_app_kit::NSWindow;
+    if ns_ptr.is_null() {
+        return;
+    }
+    let ns_window = unsafe { &*ns_ptr };
+    let (r, g, b, a) = rgba;
+    let color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+        f64::from(a) / 255.0,
+    );
+    ns_window.setBackgroundColor(Some(&color));
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_native_window_bg(window: &Window, rgba: (u8, u8, u8, u8)) {
+    window.set_background_color(Some(rgba));
+}
+
+/// Clip a WKWebView's backing CALayer to rounded card corners (radius 0 clears clipping).
+#[cfg(target_os = "macos")]
+fn set_webview_corner_radius(wv: &objc2_web_kit::WKWebView, radius: f64) {
+    use objc2_foundation::NSObjectProtocol;
+    wv.setWantsLayer(true);
+    if let Some(layer) = wv.layer() {
+        let _: () = unsafe { objc2::msg_send![&*layer, setCornerRadius: radius] };
+        let _: () = unsafe { objc2::msg_send![&*layer, setMasksToBounds: radius > 0.0] };
+        if layer.respondsToSelector(objc2::sel!(setCornerCurve:)) {
+            let curve = objc2_foundation::ns_string!("continuous");
+            let _: () = unsafe { objc2::msg_send![&*layer, setCornerCurve: curve] };
+        }
+    }
+}
+
+fn is_window_fullscreen(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::WindowExtMacOS;
+        let ns_ptr = window.ns_window() as *const objc2_app_kit::NSWindow;
+        let native = if !ns_ptr.is_null() {
+            let ns_window = unsafe { &*ns_ptr };
+            ns_window
+                .styleMask()
+                .contains(objc2_app_kit::NSWindowStyleMask::FullScreen)
+        } else {
+            false
+        };
+        native || window.fullscreen().is_some() || window.simple_fullscreen()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.fullscreen().is_some()
+    }
+}
+
+/// Follow the macOS System Settings preference for title-bar double-click.
+#[cfg(target_os = "macos")]
+fn perform_titlebar_double_click(ns_window: &objc2_app_kit::NSWindow) {
+    use objc2_foundation::{NSString, NSUserDefaults};
+    let action = NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str("AppleActionOnDoubleClick"))
+        .map(|s| s.to_string());
+    match action.as_deref() {
+        Some("None") => {}
+        Some("Minimize") => ns_window.miniaturize(None),
+        _ => ns_window.performZoom(None),
+    }
+}
+
+#[cfg(target_os = "macos")]
+use objc2::DefinedClass as _;
+#[cfg(target_os = "macos")]
+use objc2_foundation::NSObjectProtocol;
+
+#[cfg(target_os = "macos")]
+struct AppearanceObserverIvars {
+    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    shared: Shared,
+}
+
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = AppearanceObserverIvars]
+    struct AppearanceObserver;
+
+    unsafe impl NSObjectProtocol for AppearanceObserver {}
+
+    impl AppearanceObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe(
+            &self,
+            key_path: Option<&objc2_foundation::NSString>,
+            _object: Option<&objc2::runtime::AnyObject>,
+            _change: Option<
+                &objc2_foundation::NSDictionary<
+                    objc2_foundation::NSKeyValueChangeKey,
+                    objc2::runtime::AnyObject,
+                >,
+            >,
+            _context: *mut std::ffi::c_void,
+        ) {
+            use objc2_app_kit::NSAppearanceCustomization;
+            if key_path.is_some_and(|k| {
+                k.isEqualToString(objc2_foundation::ns_string!("effectiveAppearance"))
+            }) {
+                let theme = theme_of_appearance(&self.ivars().window.effectiveAppearance());
+                self.ivars().shared.apply_theme(theme);
+            }
+        }
+    }
+);
+
+#[cfg(target_os = "macos")]
+impl AppearanceObserver {
+    fn new(window: &Window, shared: Shared) -> Option<objc2::rc::Retained<Self>> {
+        use objc2::MainThreadOnly;
+        use objc2_foundation::{
+            NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, ns_string,
+        };
+        use tao::platform::macos::WindowExtMacOS;
+
+        let mtm = objc2::MainThreadMarker::new()?;
+        let ns_ptr = window.ns_window() as *mut objc2_app_kit::NSWindow;
+        let ns_window = unsafe { objc2::rc::Retained::retain(ns_ptr) }?;
+        let observer = Self::alloc(mtm).set_ivars(AppearanceObserverIvars {
+            window: ns_window,
+            shared,
+        });
+        let observer: objc2::rc::Retained<Self> =
+            unsafe { objc2::msg_send![super(observer), init] };
+        unsafe {
+            observer
+                .ivars()
+                .window
+                .addObserver_forKeyPath_options_context(
+                    &observer,
+                    ns_string!("effectiveAppearance"),
+                    NSKeyValueObservingOptions::New,
+                    std::ptr::null_mut(),
+                );
+        }
+        Some(observer)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AppearanceObserver {
+    fn drop(&mut self) {
+        use objc2_foundation::{NSObjectNSKeyValueObserverRegistration, ns_string};
+        unsafe {
+            self.ivars()
+                .window
+                .removeObserver_forKeyPath(self, ns_string!("effectiveAppearance"));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct FullscreenObserverIvars {
+    webview: objc2::rc::Retained<objc2_web_kit::WKWebView>,
+    tab_id: TabId,
+    shared: Shared,
+}
+
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = FullscreenObserverIvars]
+    struct FullscreenObserver;
+
+    unsafe impl NSObjectProtocol for FullscreenObserver {}
+
+    impl FullscreenObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe(
+            &self,
+            key_path: Option<&objc2_foundation::NSString>,
+            _object: Option<&objc2::runtime::AnyObject>,
+            _change: Option<
+                &objc2_foundation::NSDictionary<
+                    objc2_foundation::NSKeyValueChangeKey,
+                    objc2::runtime::AnyObject,
+                >,
+            >,
+            _context: *mut std::ffi::c_void,
+        ) {
+            if key_path
+                .is_some_and(|k| k.isEqualToString(objc2_foundation::ns_string!("fullscreenState")))
+            {
+                let fs_state = unsafe { self.ivars().webview.fullscreenState() };
+                self.ivars()
+                    .shared
+                    .on_page_fullscreen_changed(self.ivars().tab_id, fs_state);
+            }
+        }
+    }
+);
+
+#[cfg(target_os = "macos")]
+impl FullscreenObserver {
+    fn new(
+        webview: objc2::rc::Retained<objc2_web_kit::WKWebView>,
+        tab_id: TabId,
+        shared: Shared,
+    ) -> Option<objc2::rc::Retained<Self>> {
+        use objc2::MainThreadOnly;
+        use objc2_foundation::{
+            NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol,
+            ns_string,
+        };
+
+        let mtm = objc2::MainThreadMarker::new()?;
+        if !webview.respondsToSelector(objc2::sel!(fullscreenState)) {
+            return None;
+        }
+        let observer = Self::alloc(mtm).set_ivars(FullscreenObserverIvars {
+            webview,
+            tab_id,
+            shared,
+        });
+        let observer: objc2::rc::Retained<Self> =
+            unsafe { objc2::msg_send![super(observer), init] };
+        unsafe {
+            observer
+                .ivars()
+                .webview
+                .addObserver_forKeyPath_options_context(
+                    &observer,
+                    ns_string!("fullscreenState"),
+                    NSKeyValueObservingOptions::New,
+                    std::ptr::null_mut(),
+                );
+        }
+        Some(observer)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FullscreenObserver {
+    fn drop(&mut self) {
+        use objc2_foundation::{NSObjectNSKeyValueObserverRegistration, ns_string};
+        unsafe {
+            self.ivars()
+                .webview
+                .removeObserver_forKeyPath(self, ns_string!("fullscreenState"));
+        }
+    }
+}
 
 /// Idle time after the last bridge call before an agent tab parks
 /// (hidden, occlusion detection on) — measured in the addendum.
@@ -220,8 +518,8 @@ fn translate_page(html: &str, texts: &[&str]) -> String {
 const NEW_TAB_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>New Tab</title>
 <style>
-  :root { --dominant:#ECECEC; --text:#1D1D1F; --text-secondary:#6E6E73; }
-  @media (prefers-color-scheme: dark) { :root { --dominant:#232325; --text:#F5F5F7; --text-secondary:#AEAEB2; } }
+  :root { --dominant:#FFFFFF; --text:#171A2B; --text-secondary:#5C6280; }
+  @media (prefers-color-scheme: dark) { :root { --dominant:#1C2136; --text:#EEF0FA; --text-secondary:#A2A9C6; } }
   body { margin:0; height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px;
     background:var(--dominant); color:var(--text); font-family:-apple-system,"SF Pro Text","Helvetica Neue",sans-serif; text-align:center; }
   h1 { font-size:20px; font-weight:600; line-height:1.2; margin:0; }
@@ -414,13 +712,14 @@ fn clamp_panel_width(width: f64) -> f64 {
     }
 }
 
-/// Displayed panel width: stored clamped to keep ≥160px of page; the
+/// Displayed panel width: stored clamped to keep ≥160px of page plus
+/// 8px left/right frame insets and 8px gap between page and panel; the
 /// clamp never writes back to the stored width. 0 when closed.
 fn displayed_panel_width(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> f64 {
     if !panel_open {
         return 0.0;
     }
-    let max = (f64::from(size.width) - 160.0).max(0.0);
+    let max = (f64::from(size.width) - 2.0 * CARD_INSET - CARD_GAP - MIN_PAGE_WIDTH).max(0.0);
     panel_width.clamp(0.0, PANEL_MAX_WIDTH).min(max)
 }
 
@@ -433,33 +732,40 @@ fn panel_order_ok(panel_pos: usize, chrome_pos: usize, page_positions: &[usize])
 
 /// The single page-bounds computation (plan Task 4): every tab —
 /// active, background agent, woken, popup — goes through here.
-/// Panel open subtracts the displayed width from the right edge.
+/// Framed by 8px on the left, right and bottom below the 88px chrome;
+/// panel open subtracts the displayed width and 8px gap from the right.
 pub fn page_bounds_for(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> Rect {
+    let w = f64::from(size.width);
     let panel_w = displayed_panel_width(size, panel_open, panel_width);
+    let gap = if panel_w > 0.0 { CARD_GAP } else { 0.0 };
+    let content_h = (f64::from(size.height.saturating_sub(CHROME_HEIGHT)) - CARD_INSET).max(0.0);
     Rect {
-        position: tao::dpi::LogicalPosition::new(0, CHROME_HEIGHT.min(size.height)).into(),
+        position: tao::dpi::LogicalPosition::new(
+            CARD_INSET.min(w),
+            f64::from(CHROME_HEIGHT.min(size.height)),
+        )
+        .into(),
         size: tao::dpi::LogicalSize::new(
-            (f64::from(size.width) - panel_w).max(0.0),
-            f64::from(size.height.saturating_sub(CHROME_HEIGHT)),
+            (w - 2.0 * CARD_INSET - panel_w - gap).max(0.0),
+            content_h,
         )
         .into(),
     }
 }
 
-/// Panel docked right, below the 80px chrome; chrome spans full width.
+/// Panel docked right as a rounded card below the 88px chrome, with 8px
+/// right/bottom frame inset and an 8px gap separating it from the page.
 pub fn panel_bounds(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> Rect {
+    let w = f64::from(size.width);
     let panel_w = displayed_panel_width(size, panel_open, panel_width);
+    let content_h = (f64::from(size.height.saturating_sub(CHROME_HEIGHT)) - CARD_INSET).max(0.0);
     Rect {
         position: tao::dpi::LogicalPosition::new(
-            (f64::from(size.width) - panel_w).max(0.0),
+            (w - CARD_INSET - panel_w).max(0.0),
             f64::from(CHROME_HEIGHT.min(size.height)),
         )
         .into(),
-        size: tao::dpi::LogicalSize::new(
-            panel_w,
-            f64::from(size.height.saturating_sub(CHROME_HEIGHT)),
-        )
-        .into(),
+        size: tao::dpi::LogicalSize::new(panel_w, content_h).into(),
     }
 }
 
@@ -504,7 +810,12 @@ impl PageRuntime {
 
 #[derive(Default)]
 struct PageRuntime {
+    /// Declared before `view` so Drop unregisters KVO before the WebView drops.
+    #[cfg(target_os = "macos")]
+    fullscreen_observer: Option<objc2::rc::Retained<FullscreenObserver>>,
     view: Option<WebView>,
+    /// True while a video or HTML element inside this page is full screen.
+    html_fullscreen: bool,
     /// The webview was made with the extension controller.
     #[cfg(target_os = "macos")]
     extensions: bool,
@@ -598,6 +909,10 @@ struct State {
     bridge_socket: Option<std::path::PathBuf>,
     window: Option<Arc<Window>>,
     size: PhysicalSize<u32>,
+    theme: tao::window::Theme,
+    window_fullscreen: bool,
+    #[cfg(target_os = "macos")]
+    last_mouse_down: Option<objc2::rc::Retained<objc2_app_kit::NSEvent>>,
     model: TabModel,
     pages: HashMap<TabId, PageRuntime>,
     cheat_open: bool,
@@ -1045,6 +1360,7 @@ impl Shared {
     fn new(
         window: Arc<Window>,
         size: PhysicalSize<u32>,
+        theme: tao::window::Theme,
         kind: WindowKind,
         writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
         runtime: Option<tokio::runtime::Handle>,
@@ -1083,6 +1399,10 @@ impl Shared {
             bridge_socket: None,
             window: Some(window),
             size,
+            theme,
+            window_fullscreen: false,
+            #[cfg(target_os = "macos")]
+            last_mouse_down: None,
             model: TabModel::new(),
             pages: HashMap::new(),
             cheat_open: false,
@@ -1692,10 +2012,19 @@ impl Shared {
             return;
         }
         for id in candidates {
-            self.with_page(id, |view| {
-                let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width));
-                let _ = view.set_visible(true);
-            });
+            let html_fs = self
+                .0
+                .lock()
+                .unwrap()
+                .pages
+                .get(&id)
+                .is_some_and(|p| p.html_fullscreen);
+            if !html_fs {
+                self.with_page(id, |view| {
+                    let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width));
+                    let _ = view.set_visible(true);
+                });
+            }
             #[cfg(target_os = "macos")]
             if let Some(active_id) = active.filter(|a| *a != id) {
                 self.with_cloned_wkwebview(active_id, |active_wv| {
@@ -1882,9 +2211,7 @@ impl Shared {
         match self.create_page(&window, size, id, None) {
             Ok(view) => {
                 let _ = view.set_visible(true);
-                if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
-                    page.view = Some(view);
-                }
+                self.attach_page_view(id, view);
             }
             Err(e) => self.log_create_error("failed to create tab webview", e),
         }
@@ -1927,9 +2254,7 @@ impl Shared {
         match self.create_page(&window, size, id, None) {
             Ok(view) => {
                 let _ = view.set_visible(false);
-                if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
-                    page.view = Some(view);
-                }
+                self.attach_page_view(id, view);
             }
             Err(e) => {
                 self.log_create_error("failed to create agent tab webview", e);
@@ -2041,9 +2366,7 @@ impl Shared {
             let _ = view.load_url(url);
             Deny
         };
-        if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
-            page.view = Some(view);
-        }
+        self.attach_page_view(id, view);
         self.0.lock().unwrap().driver_shared.note_opened_tab(opener);
         if url.starts_with("http") {
             self.mark_loading(id, url);
@@ -2231,6 +2554,7 @@ impl Shared {
         #[cfg(target_os = "macos")]
         {
             use wry::WebViewExtMacOS;
+            set_webview_corner_radius(&view.webview(), CARD_RADIUS);
             if !extension {
                 install_driver_world(&view);
             }
@@ -2246,6 +2570,187 @@ impl Shared {
             }
         }
         Ok(view)
+    }
+
+    /// Store a newly built page webview and watch its HTML/video fullscreen state.
+    fn attach_page_view(&self, id: TabId, view: WebView) {
+        #[cfg(target_os = "macos")]
+        let observer = {
+            use wry::WebViewExtMacOS;
+            FullscreenObserver::new(
+                objc2::rc::Retained::into_super(view.webview()),
+                id,
+                self.clone(),
+            )
+        };
+        let mut state = self.0.lock().unwrap();
+        if let Some(page) = state.pages.get_mut(&id) {
+            #[cfg(target_os = "macos")]
+            {
+                page.fullscreen_observer = observer;
+            }
+            page.html_fullscreen = false;
+            page.view = Some(view);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_page_fullscreen_changed(&self, id: TabId, fs_state: objc2_web_kit::WKFullscreenState) {
+        use objc2_web_kit::WKFullscreenState;
+        use tao::platform::macos::WindowExtMacOS;
+
+        let in_fs = matches!(
+            fs_state,
+            WKFullscreenState::EnteringFullscreen | WKFullscreenState::InFullscreen
+        );
+        let exited = fs_state == WKFullscreenState::NotInFullscreen;
+        let (size, panel_open, panel_width, window) = {
+            let mut state = self.0.lock().unwrap();
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.html_fullscreen = in_fs;
+            }
+            (
+                state.size,
+                state.panel_open,
+                state.panel_width,
+                state.window.clone(),
+            )
+        };
+        let main_ns_ptr = window
+            .as_ref()
+            .map(|w| w.ns_window() as *const objc2_app_kit::NSWindow);
+        let same_window = |wv: &objc2_web_kit::WKWebView| {
+            main_ns_ptr.is_some_and(|ptr| {
+                !ptr.is_null() && wv.window().is_some_and(|w| std::ptr::addr_eq(&*w, ptr))
+            })
+        };
+        if in_fs {
+            let mut in_main = false;
+            self.with_cloned_wkwebview(id, |wv| {
+                set_webview_corner_radius(wv, 0.0);
+                in_main = same_window(wv);
+            });
+            if in_main {
+                self.with_page(id, |view| {
+                    let _ = view.set_bounds(full_bounds(size));
+                });
+            }
+        } else if exited {
+            self.with_cloned_wkwebview(id, |wv| {
+                set_webview_corner_radius(wv, CARD_RADIUS);
+            });
+            self.with_page(id, |view| {
+                let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width));
+            });
+            self.order_panel();
+            self.restack_agent_tabs();
+        }
+    }
+
+    fn apply_theme(&self, theme: tao::window::Theme) {
+        let (rgba, window) = {
+            let mut state = self.0.lock().unwrap();
+            state.theme = theme;
+            let rgba = frame_color(state.kind, theme);
+            if let Some(chrome) = &state.chrome {
+                let _ = chrome.set_background_color(rgba);
+            }
+            if let Some(panel) = &state.panel {
+                let _ = panel.set_background_color(rgba);
+            }
+            (rgba, state.window.clone())
+        };
+        if let Some(window) = window {
+            apply_native_window_bg(&window, rgba);
+        }
+    }
+
+    fn sync_window_fullscreen(&self) {
+        let window = self.0.lock().unwrap().window.clone();
+        let Some(window) = window else { return };
+        let fullscreen = is_window_fullscreen(&window);
+        let changed = {
+            let mut state = self.0.lock().unwrap();
+            if state.window_fullscreen == fullscreen {
+                false
+            } else {
+                state.window_fullscreen = fullscreen;
+                true
+            }
+        };
+        if changed {
+            self.emit(&ChromeEvent::WindowFullscreenChanged { fullscreen });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+        use tao::platform::macos::WindowExtMacOS;
+        let mut state = self.0.lock().unwrap();
+        let matches_window = state.window.as_ref().is_some_and(|w| {
+            let ptr = w.ns_window() as *const objc2_app_kit::NSWindow;
+            !ptr.is_null() && unsafe { &*ptr }.windowNumber() == event.windowNumber()
+        });
+        if matches_window {
+            state.last_mouse_down =
+                unsafe { objc2::rc::Retained::retain(std::ptr::from_ref(event).cast_mut()) };
+        }
+    }
+
+    fn drag_window(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            use tao::platform::macos::WindowExtMacOS;
+            if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0 {
+                return;
+            }
+            let (window, event) = {
+                let mut state = self.0.lock().unwrap();
+                (state.window.clone(), state.last_mouse_down.take())
+            };
+            let Some(window) = window else { return };
+            if is_window_fullscreen(&window) {
+                return;
+            }
+            let ns_ptr = window.ns_window() as *const objc2_app_kit::NSWindow;
+            if ns_ptr.is_null() {
+                return;
+            }
+            let ns_window = unsafe { &*ns_ptr };
+            if let Some(ev) = event
+                && ev.windowNumber() == ns_window.windowNumber()
+                && ev.clickCount() == 1
+            {
+                ns_window.performWindowDragWithEvent(&ev);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let window = self.0.lock().unwrap().window.clone();
+            if let Some(window) = window {
+                let _ = window.drag_window();
+            }
+        }
+    }
+
+    fn titlebar_double_click(&self) {
+        let window = self.0.lock().unwrap().window.clone();
+        let Some(window) = window else { return };
+        if is_window_fullscreen(&window) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use tao::platform::macos::WindowExtMacOS;
+            let ns_ptr = window.ns_window() as *const objc2_app_kit::NSWindow;
+            if !ns_ptr.is_null() {
+                perform_titlebar_double_click(unsafe { &*ns_ptr });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            window.set_maximized(!window.is_maximized());
+        }
     }
 
     fn close_tab(&self, id: TabId) {
@@ -2472,10 +2977,16 @@ impl Shared {
     /// drop, Edit > Paste by mouse, dictation); add when Phase 5 gates land.
     #[cfg(target_os = "macos")]
     fn watch_user_input(&self) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
-        use objc2_app_kit::{NSEvent, NSEventMask};
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
         let shared = self.clone();
         let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
-            if let Some(id) = shared.tab_of_event(unsafe { event.as_ref() }) {
+            let ev = unsafe { event.as_ref() };
+            if ev.r#type() == NSEventType::LeftMouseDown {
+                shared.record_mouse_down(ev);
+            }
+            if shared.0.lock().unwrap().kind == WindowKind::Normal
+                && let Some(id) = shared.tab_of_event(ev)
+            {
                 if let Some(page) = shared.0.lock().unwrap().pages.get_mut(&id) {
                     page.user_last = Some(Instant::now());
                 }
@@ -2836,6 +3347,11 @@ impl Shared {
         tab.mark_sleeping();
         tab.loading = false;
         if let Some(page) = state.pages.get_mut(&id) {
+            #[cfg(target_os = "macos")]
+            {
+                page.fullscreen_observer = None;
+            }
+            page.html_fullscreen = false;
             page.view = None; // dropping the WebView is the sleep
             page.committed = false;
             page.load_started = None;
@@ -2869,11 +3385,25 @@ impl Shared {
         match self.create_page(&window, size, id, None) {
             Ok(view) => {
                 let _ = view.set_visible(false);
+                #[cfg(target_os = "macos")]
+                let observer = {
+                    use wry::WebViewExtMacOS;
+                    FullscreenObserver::new(
+                        objc2::rc::Retained::into_super(view.webview()),
+                        id,
+                        self.clone(),
+                    )
+                };
                 let mut state = self.0.lock().unwrap();
                 if let Some(t) = state.model.get_mut(id) {
                     t.mark_awake();
                 }
                 let page = state.pages.entry(id).or_default();
+                #[cfg(target_os = "macos")]
+                {
+                    page.fullscreen_observer = observer;
+                }
+                page.html_fullscreen = false;
                 page.view = Some(view);
                 if scroll_y > 0.0 && !url.is_empty() {
                     page.restore_scroll = Some(scroll_y);
@@ -3362,13 +3892,14 @@ impl Shared {
     }
 
     fn ensure_panel(&self) {
-        let (exists, window, open, bounds) = {
+        let (exists, window, open, bounds, bg) = {
             let state = self.0.lock().unwrap();
             (
                 state.panel.is_some(),
                 state.window.clone(),
                 state.panel_shown(),
                 state.panel_rect(),
+                frame_color(state.kind, state.theme),
             )
         };
         if exists {
@@ -3380,7 +3911,7 @@ impl Shared {
             WebViewBuilder::new()
                 .with_custom_protocol("lume".into(), chrome_protocol)
                 .with_url("lume://chrome/panel.html")
-                .with_background_color((236, 236, 236, 255))
+                .with_background_color(bg)
                 .with_navigation_handler(|url| url.starts_with("lume://chrome/panel"))
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                 .with_ipc_handler(move |request: Request<String>| {
@@ -3397,6 +3928,7 @@ impl Shared {
                 #[cfg(target_os = "macos")]
                 {
                     use wry::WebViewExtMacOS;
+                    set_webview_corner_radius(&view.webview(), CARD_RADIUS);
                     suppress_page_focus(&view.webview(), !open);
                 }
                 self.0.lock().unwrap().panel = Some(view);
@@ -3411,7 +3943,9 @@ impl Shared {
             let state = self.0.lock().unwrap();
             let bounds = page_bounds_for(state.size, state.panel_open, state.panel_width);
             for page in state.pages.values() {
-                if let Some(view) = &page.view {
+                if !page.html_fullscreen
+                    && let Some(view) = &page.view
+                {
                     let _ = view.set_bounds(bounds);
                 }
             }
@@ -4541,8 +5075,12 @@ impl Shared {
                 self.emit_tabs();
                 self.emit_active();
                 self.emit_external_access();
-                let open = self.0.lock().unwrap().panel_shown();
+                let (open, fullscreen) = {
+                    let state = self.0.lock().unwrap();
+                    (state.panel_shown(), state.window_fullscreen)
+                };
                 self.emit(&ChromeEvent::PanelOpenChanged { open });
+                self.emit(&ChromeEvent::WindowFullscreenChanged { fullscreen });
                 #[cfg(target_os = "macos")]
                 {
                     self.0.lock().unwrap().blocker_sent = None;
@@ -4632,6 +5170,8 @@ impl Shared {
             ChromeCommand::AddressFocusChanged { focused } => {
                 self.0.lock().unwrap().address_focused = focused;
             }
+            ChromeCommand::DragWindow => self.drag_window(),
+            ChromeCommand::TitlebarDoubleClick => self.titlebar_double_click(),
         }
     }
 
@@ -5133,6 +5673,7 @@ impl Shared {
 
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
+        self.sync_window_fullscreen();
         self.drain_acp_events();
         self.drain_gate_events();
         self.park_due_agent_tabs();
@@ -5460,10 +6001,14 @@ pub struct BrowserWindow {
     writer: Option<SessionWriter>,
     #[cfg(target_os = "macos")]
     input_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
+    #[cfg(target_os = "macos")]
+    appearance_observer: Option<objc2::rc::Retained<AppearanceObserver>>,
 }
 
 impl Drop for BrowserWindow {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        drop(self.appearance_observer.take());
         #[cfg(target_os = "macos")]
         if let Some(monitor) = self.input_monitor.take() {
             unsafe { objc2_app_kit::NSEvent::removeMonitor(&monitor) };
@@ -5490,7 +6035,7 @@ impl Drop for BrowserWindow {
         let (teardown, acp_client) = {
             let mut s = self.shared.0.lock().unwrap();
             #[cfg(target_os = "macos")]
-            let store = s.private_store.take();
+            let store = (s.private_store.take(), s.last_mouse_down.take());
             #[cfg(not(target_os = "macos"))]
             let store = ();
             (
@@ -5535,13 +6080,31 @@ impl BrowserWindow {
             WindowKind::Normal => "Lume",
             WindowKind::Private => tr("Lume — Private"),
         };
-        let window = Arc::new(
-            WindowBuilder::new()
-                .with_title(title)
-                .with_inner_size(LogicalSize::new(1024.0, 768.0))
-                .with_min_inner_size(LogicalSize::new(480.0, 320.0))
-                .build(target)?,
-        );
+        #[cfg(target_os = "macos")]
+        let initial_theme = initial_macos_theme();
+        #[cfg(not(target_os = "macos"))]
+        let initial_theme = tao::window::Theme::Light;
+        let initial_bg = frame_color(kind, initial_theme);
+        #[allow(unused_mut)]
+        let mut builder = WindowBuilder::new()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(1024.0, 768.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0))
+            .with_background_color(initial_bg);
+        #[cfg(target_os = "macos")]
+        {
+            use tao::platform::macos::WindowBuilderExtMacOS;
+            builder = builder
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true)
+                // Vertically center traffic lights with the 32px tabs (y=8..40, center=24px).
+                .with_traffic_light_inset(tao::dpi::LogicalPosition::new(16.0, 32.0));
+        }
+        let window = Arc::new(builder.build(target)?);
+        let theme = window.theme();
+        let bg = frame_color(kind, theme);
+        apply_native_window_bg(&window, bg);
         let size = window.inner_size();
         // Writer thread spawn + launch restore are NORMAL-window only
         // (tao has no `resumed` handler in 0.38 — see 01-01 deviation;
@@ -5555,14 +6118,14 @@ impl BrowserWindow {
             WindowKind::Private => (None, None),
         };
         let writer_tx = writer.as_ref().and_then(|w| w.sender());
-        let shared = Shared::new(window.clone(), size, kind, writer_tx, runtime);
+        let shared = Shared::new(window.clone(), size, theme, kind, writer_tx, runtime);
 
         let ipc = shared.clone();
         let chrome = build_child(
             WebViewBuilder::new()
                 .with_custom_protocol("lume".into(), chrome_protocol)
                 .with_url(chrome_url(kind))
-                .with_background_color((236, 236, 236, 255))
+                .with_background_color(bg)
                 .with_ipc_handler(move |request: Request<String>| {
                     if let Some(cmd) = parse_command(request.body()) {
                         ipc.handle_command(cmd);
@@ -5576,10 +6139,13 @@ impl BrowserWindow {
             private: kind == WindowKind::Private,
         });
 
-        // Private windows never hold agent tabs (D-02).
+        // Monitor runs on every window so empty chrome space drags both
+        // normal and private windows; agent takeover inside stays normal-only.
         #[cfg(target_os = "macos")]
-        let input_monitor = (kind == WindowKind::Normal)
-            .then(|| shared.watch_user_input())
+        let input_monitor = shared.watch_user_input();
+        #[cfg(target_os = "macos")]
+        let appearance_observer = (kind == WindowKind::Normal)
+            .then(|| AppearanceObserver::new(&window, shared.clone()))
             .flatten();
         let win = Self {
             kind,
@@ -5588,6 +6154,8 @@ impl BrowserWindow {
             writer,
             #[cfg(target_os = "macos")]
             input_monitor,
+            #[cfg(target_os = "macos")]
+            appearance_observer,
         };
         if kind == WindowKind::Private {
             win.shared.open_tab(false);
@@ -5649,7 +6217,12 @@ impl BrowserWindow {
         self.shared.navigate(input);
     }
 
+    pub fn apply_theme(&self, theme: tao::window::Theme) {
+        self.shared.apply_theme(theme);
+    }
+
     pub fn apply_bounds(&self, size: PhysicalSize<u32>) {
+        self.shared.sync_window_fullscreen();
         let mut state = self.shared.0.lock().unwrap();
         state.size = size;
         if let Some(chrome) = &state.chrome {
@@ -5662,7 +6235,9 @@ impl BrowserWindow {
         }
         let bounds = page_bounds_for(size, state.panel_open, state.panel_width);
         for page in state.pages.values() {
-            if let Some(view) = &page.view {
+            if !page.html_fullscreen
+                && let Some(view) = &page.view
+            {
                 let _ = view.set_bounds(bounds);
             }
         }
@@ -5843,55 +6418,114 @@ mod tests {
             _ => panic!("logical bounds expected"),
         };
         let size = PhysicalSize::new(1024, 768);
-        // Closed: Phase 1 page area (window minus 80px chrome).
+        // Closed: single card below 88px chrome with 8px left, right, bottom insets.
         assert_eq!(
             wh(&page_bounds_for(size, false, 360.0)),
-            (0.0, 80.0, 1024.0, 688.0)
+            (8.0, 88.0, 1008.0, 672.0)
         );
         assert_eq!(
             wh(&panel_bounds(size, false, 360.0)),
-            (1024.0, 80.0, 0.0, 688.0)
+            (1016.0, 88.0, 0.0, 672.0)
         );
-        // Table: open at 480 / 800 / 1024 window widths; page + panel tile
-        // the window exactly (no overlap, no gap) at every width.
+        // Open at 480 / 800 / 1024 window widths: 8px left, page (>=160px),
+        // 8px gap, panel, 8px right = exact window width.
         for (w, page_w, panel_w) in [
-            (480.0, 160.0, 320.0),
-            (800.0, 440.0, 360.0),
-            (1024.0, 664.0, 360.0),
+            (480.0, 160.0, 296.0),
+            (800.0, 416.0, 360.0),
+            (1024.0, 640.0, 360.0),
         ] {
             let s = PhysicalSize::new(w as u32, 768);
             let page = page_bounds_for(s, true, 360.0);
             let panel = panel_bounds(s, true, 360.0);
-            assert_eq!(wh(&page), (0.0, 80.0, page_w, 688.0), "page at {w}");
-            assert_eq!(wh(&panel), (page_w, 80.0, panel_w, 688.0), "panel at {w}");
-            assert_eq!(page_w + panel_w, w, "exact tiling at {w}");
+            assert_eq!(wh(&page), (8.0, 88.0, page_w, 672.0), "page at {w}");
+            assert_eq!(
+                wh(&panel),
+                (8.0 + page_w + 8.0, 88.0, panel_w, 672.0),
+                "panel at {w}"
+            );
+            assert_eq!(8.0 + page_w + 8.0 + panel_w + 8.0, w, "card layout at {w}");
         }
-        // Stored 480 at a 480 window: displayed clamps to min(480, 480-160)
-        // = 320 while the stored value is untouched (pure inputs), so
+        // Stored 480 at a 480 window: displayed clamps to min(480, 480-24-160)
+        // = 296 while the stored value is untouched (pure inputs), so
         // widening the window restores the full stored width.
         let narrow = PhysicalSize::new(480, 600);
         assert_eq!(
             wh(&page_bounds_for(narrow, true, 480.0)),
-            (0.0, 80.0, 160.0, 520.0)
+            (8.0, 88.0, 160.0, 504.0)
         );
         assert_eq!(
             wh(&panel_bounds(narrow, true, 480.0)),
-            (160.0, 80.0, 320.0, 520.0)
+            (176.0, 88.0, 296.0, 504.0)
         );
         assert_eq!(
             wh(&panel_bounds(size, true, 480.0)),
-            (544.0, 80.0, 480.0, 688.0)
+            (536.0, 88.0, 480.0, 672.0)
         );
-        // Cheat open: chrome covers the full window; page/panel bounds
-        // underneath are the same panel-aware values (frozen by hiding).
+        assert_eq!(
+            wh(&page_bounds_for(size, true, 480.0)),
+            (8.0, 88.0, 520.0, 672.0)
+        );
+        // Cheat open (and HTML/video full screen): covers the full window with no insets.
         assert_eq!(wh(&full_bounds(size)), (0.0, 0.0, 1024.0, 768.0));
-        assert_eq!(wh(&page_bounds_for(size, true, 360.0)).2, 664.0);
-        // Tiny heights never go negative.
+        assert_eq!(wh(&page_bounds_for(size, true, 360.0)).2, 640.0);
+        // Minimum window size 480x320.
+        let min_win = PhysicalSize::new(480, 320);
+        assert_eq!(
+            wh(&page_bounds_for(min_win, false, 360.0)),
+            (8.0, 88.0, 464.0, 224.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(min_win, true, 360.0)),
+            (8.0, 88.0, 160.0, 224.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(min_win, true, 360.0)),
+            (176.0, 88.0, 296.0, 224.0)
+        );
+        // Very small windows never produce negative dimensions or reserve an orphan gap.
+        let too_narrow_for_panel = PhysicalSize::new(180, 200);
+        assert_eq!(
+            wh(&panel_bounds(too_narrow_for_panel, true, 360.0)),
+            (172.0, 88.0, 0.0, 104.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(too_narrow_for_panel, true, 360.0)),
+            (8.0, 88.0, 164.0, 104.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(PhysicalSize::new(480, 92), false, 0.0)).3,
+            0.0
+        );
         assert_eq!(
             wh(&page_bounds_for(PhysicalSize::new(480, 40), false, 0.0)).3,
             0.0
         );
-        assert_eq!(wh(&chrome_bounds(size)).3, 80.0);
+        assert_eq!(
+            wh(&page_bounds_for(PhysicalSize::new(10, 40), true, 360.0)),
+            (8.0, 40.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(PhysicalSize::new(0, 0), true, 360.0)),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(wh(&chrome_bounds(size)).3, 88.0);
+        // Frame colors match light, dark, and private specs and stay distinct.
+        assert_eq!(
+            frame_color(WindowKind::Normal, tao::window::Theme::Light),
+            (0xE6, 0xE9, 0xF5, 255)
+        );
+        assert_eq!(
+            frame_color(WindowKind::Normal, tao::window::Theme::Dark),
+            (0x14, 0x18, 0x29, 255)
+        );
+        assert_eq!(
+            frame_color(WindowKind::Private, tao::window::Theme::Light),
+            (0x2E, 0x22, 0x38, 255)
+        );
+        assert_eq!(
+            frame_color(WindowKind::Private, tao::window::Theme::Dark),
+            (0x2E, 0x22, 0x38, 255)
+        );
         // Drag-store clamp: 280..480, non-finite falls back to default.
         assert_eq!(clamp_panel_width(100.0), 280.0);
         assert_eq!(clamp_panel_width(999.0), 480.0);

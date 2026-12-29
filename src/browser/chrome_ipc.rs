@@ -56,6 +56,10 @@ pub enum ChromeCommand {
     ExtensionsMenu {
         rect: [f64; 4],
     },
+    /// Drag the window from empty space in the tab strip or toolbar.
+    DragWindow,
+    /// Double-click on empty space in the tab strip or toolbar.
+    TitlebarDoubleClick,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +97,10 @@ pub enum ChromeEvent {
     /// `?private=1` URL param so the theme is correct before any event.
     WindowKindChanged {
         private: bool,
+    },
+    /// Native macOS full-screen state: hides traffic-light padding when true.
+    WindowFullscreenChanged {
+        fullscreen: bool,
     },
     /// External-agent access pill state (D-09); resent on Ready.
     ExternalAccessChanged {
@@ -201,6 +209,14 @@ mod tests {
             parse_command(r#"{"type":"set_zoom","percent":150.0}"#),
             Some(ChromeCommand::SetZoom { percent: 150.0 })
         );
+        assert_eq!(
+            parse_command(r#"{"type":"drag_window"}"#),
+            Some(ChromeCommand::DragWindow)
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"titlebar_double_click"}"#),
+            Some(ChromeCommand::TitlebarDoubleClick)
+        );
     }
 
     #[test]
@@ -221,5 +237,12 @@ mod tests {
         assert_eq!(json, r#"{"type":"progress_changed","progress":0.5}"#);
         let json = serde_json::to_string(&ChromeEvent::TabActivated { tab_id: 3 }).unwrap();
         assert_eq!(json, r#"{"type":"tab_activated","tab_id":3}"#);
+        let json =
+            serde_json::to_string(&ChromeEvent::WindowFullscreenChanged { fullscreen: true })
+                .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"window_fullscreen_changed","fullscreen":true}"#
+        );
     }
 }

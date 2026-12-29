@@ -421,6 +421,15 @@ fn main() -> Result<()> {
                 }
             }
             Event::WindowEvent {
+                event: WindowEvent::ThemeChanged(theme),
+                window_id,
+                ..
+            } => {
+                if let Some(i) = by_id(&windows, window_id) {
+                    windows[i].apply_theme(theme);
+                }
+            }
+            Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 window_id,
                 ..
