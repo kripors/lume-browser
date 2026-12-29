@@ -1402,14 +1402,8 @@ fn isolation_probe() {
         // from the printed process tree, never to make a failure pass
         // silently. Node/npm appear because the pinned npx adapter
         // runs on them; the agent's own binary is its adapter wrapper.
-        "codex" => (
-            codex(),
-            &["codex", "lume-mcp", "node", "npx", "npm"],
-        ),
-        "opencode" => (
-            opencode(),
-            &["opencode", "lume-mcp", "node", "npm"],
-        ),
+        "codex" => (codex(), &["codex", "lume-mcp", "node", "npx", "npm"]),
+        "opencode" => (opencode(), &["opencode", "lume-mcp", "node", "npm"]),
         other => panic!("no isolation probe for agent {other}"),
     };
     let outside = short_dir("probe-out");
@@ -1935,11 +1929,12 @@ fn resolve_with_temp_path_fixtures_missing_node_and_cli() {
     let empty = dir.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     // Empty injected PATH: head resolution fails first per agent.
-    let err = resolve_command_in(&super::agent::claude_code(), &[empty.clone()]).unwrap_err();
+    let err =
+        resolve_command_in(&super::agent::claude_code(), std::slice::from_ref(&empty)).unwrap_err();
     assert_eq!(err, AcpError::MissingBinary("npx".into()));
-    let err = resolve_command_in(&codex(), &[empty.clone()]).unwrap_err();
+    let err = resolve_command_in(&codex(), std::slice::from_ref(&empty)).unwrap_err();
     assert_eq!(err, AcpError::MissingBinary("npx".into()));
-    let err = resolve_command_in(&opencode(), &[empty.clone()]).unwrap_err();
+    let err = resolve_command_in(&opencode(), std::slice::from_ref(&empty)).unwrap_err();
     assert_eq!(err, AcpError::MissingBinary("opencode".into()));
     assert_eq!(
         StartError::classify(&opencode(), "missing_binary:opencode", None),
