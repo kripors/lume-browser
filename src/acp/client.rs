@@ -218,6 +218,8 @@ struct ChunkAccum {
     /// A tool-call notification arrived this turn (page action seen):
     /// the model fallback must not retry over it.
     saw_action: bool,
+    /// Ids of the calls announced this turn for Lume's own server.
+    lume_calls: std::collections::HashSet<String>,
 }
 
 impl ChunkAccum {
@@ -1237,6 +1239,7 @@ async fn run_client_inner(
     let accum = Arc::new(std::sync::Mutex::new(ChunkAccum::default()));
     let accum_notif = accum.clone();
     let accum_main = accum.clone();
+    let accum_perm = accum.clone();
     let display_name_main = def.display_name;
     let supports_model_fallback = def.supports_model_fallback;
     let exited = Arc::new(AtomicBool::new(false));
@@ -1256,7 +1259,14 @@ async fn run_client_inner(
                             accum_notif.lock().unwrap().push(agent_id, &text.text);
                         }
                     }
-                    SessionUpdate::ToolCall(_) => accum_notif.lock().unwrap().page_action(),
+                    SessionUpdate::ToolCall(call) => {
+                        let mut accum = accum_notif.lock().unwrap();
+                        accum.page_action();
+                        let server = call.raw_input.as_ref().and_then(|v| v.get("server"));
+                        if server.and_then(|v| v.as_str()) == Some("lume") {
+                            accum.lume_calls.insert(call.tool_call_id.0.to_string());
+                        }
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -1264,7 +1274,19 @@ async fn run_client_inner(
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
-            async move |request: RequestPermissionRequest, responder, _cx| {
+            async move |mut request: RequestPermissionRequest, responder, _cx| {
+                // Codex names the server only in the call it announced
+                // just before asking; the request repeats the id alone.
+                let call = &mut request.tool_call;
+                if call.fields.raw_input.is_none()
+                    && accum_perm
+                        .lock()
+                        .unwrap()
+                        .lume_calls
+                        .contains(&*call.tool_call_id.0)
+                {
+                    call.fields.raw_input = Some(serde_json::json!({ "server": "lume" }));
+                }
                 responder.respond(decide_permission(&perm_def, &request))
             },
             agent_client_protocol::on_receive_request!(),

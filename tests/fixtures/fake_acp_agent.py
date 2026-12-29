@@ -8,8 +8,8 @@ Modes (--mode or FAKE_ACP_MODE):
   gate-user-click   click tab ids 1..6 in order (first user tab parks at the D-03 gate)
   summary-click     click user tab 1 on every prompt (summary-refusal / gate proofs)
   hostile-permission ask permission for a non-lume tool then a lume tool
-  codex-shape      permission shapes (lume/other/edit), modelNotFound
-                    on prompt 1, success after set_config_option
+  codex-shape      modelNotFound on prompt 1; after
+                    set_config_option, permission shapes, then success
   codex-shape-slow codex-shape with a delayed set_config_option reply
   codex-model-fail modelNotFound on every prompt (fallback gives up)
   opencode-shape   claude-shaped name cancelled, lume_ name allowed
@@ -223,7 +223,7 @@ def call_mcp_calls(server, calls):
                 pass
 
 
-def request_permission(req_id, session_id, tool_call, options):
+def request_permission(req_id, session_id, tool_call, options, meta=None):
     send(
         {
             "jsonrpc": "2.0",
@@ -233,6 +233,7 @@ def request_permission(req_id, session_id, tool_call, options):
                 "sessionId": session_id,
                 "toolCall": tool_call,
                 "options": options,
+                **({"_meta": meta} if meta else {}),
             },
         }
     )
@@ -428,28 +429,59 @@ def handle_prompt(req_id, session_id):
         send_chunk(session_id, "after")
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE in ("codex-shape", "codex-shape-slow", "codex-model-fail"):
-        if _PROMPT_COUNT[0] == 1:
+        if _PROMPT_COUNT[0] == 1 or MODE == "codex-model-fail":
+            # The real adapter streams the refusal as reply text first.
+            send_chunk(session_id, "The model is not supported.")
+            send_error(
+                req_id,
+                -32603,
+                "Internal error",
+                data={
+                    "message": "Codex turn failed.",
+                    "codexErrorInfo": "modelNotFound",
+                },
+            )
+        else:
             opts = [
                 {"optionId": "always-x", "name": "Allow always", "kind": "allow_always"},
                 {"optionId": "once-x", "name": "Allow once", "kind": "allow_once"},
                 {"optionId": "reject-x", "name": "Deny", "kind": "reject_once"},
             ]
 
-            def mcp_tool(server):
-                return {
-                    "toolCallId": "tc-" + server,
-                    "name": "call_tool",
-                    "title": "Call tool",
-                    "kind": "other",
-                    "status": "pending",
-                    "rawInput": {"server": server, "tool": "snapshot"},
-                    "_meta": {"is_mcp_tool_approval": True},
-                }
+            approval = {"is_mcp_tool_approval": True}
 
-            lume = request_permission(910, session_id, mcp_tool("lume"), opts)
+            # Real adapter 2.18.0: the call is announced with its server,
+            # then the request repeats only the id.
+            def mcp_tool(server):
+                call_id = "tc-" + server
+                if server != "unannounced":
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": call_id,
+                                    "title": server + ": snapshot",
+                                    "kind": "execute",
+                                    "status": "in_progress",
+                                    "rawInput": {"server": server, "tool": "snapshot"},
+                                },
+                            },
+                        }
+                    )
+                return {"toolCallId": call_id, "kind": "execute", "status": "pending"}
+
+            lume = request_permission(910, session_id, mcp_tool("lume"), opts, approval)
             log("permission_outcome", label="codex-lume", result=lume)
-            other = request_permission(911, session_id, mcp_tool("other"), opts)
+            other = request_permission(911, session_id, mcp_tool("other"), opts, approval)
             log("permission_outcome", label="codex-other", result=other)
+            unannounced = request_permission(
+                913, session_id, mcp_tool("unannounced"), opts, approval
+            )
+            log("permission_outcome", label="codex-unannounced", result=unannounced)
             edit = request_permission(
                 912,
                 session_id,
@@ -463,22 +495,6 @@ def handle_prompt(req_id, session_id):
                 opts,
             )
             log("permission_outcome", label="codex-edit", result=edit)
-            # The real adapter streams the refusal as reply text first.
-            send_chunk(session_id, "The model is not supported.")
-            send_error(
-                req_id,
-                -32000,
-                "model not available",
-                data={"codexErrorInfo": "modelNotFound"},
-            )
-        elif MODE == "codex-model-fail":
-            send_error(
-                req_id,
-                -32000,
-                "model not available",
-                data={"codexErrorInfo": "modelNotFound"},
-            )
-        else:
             send_chunk(session_id, "fallback ok")
             send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "opencode-shape":

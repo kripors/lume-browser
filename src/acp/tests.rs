@@ -1510,6 +1510,34 @@ fn isolation_probe() {
     }
 }
 
+/// Real agent, real permission policy, no window: one page task in a
+/// running Lume. Needs LUME_BRIDGE_SOCK, LUME_BRIDGE_TOKEN and
+/// LUME_TASK; prints the reply.
+#[test]
+#[ignore = "live: page task"]
+fn live_page_task() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} not set"));
+    let def = crate::acp::agent::agent_def_by_id(&var("LUME_PROBE_AGENT")).unwrap();
+    let dir = short_dir("task");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        def,
+        AcpConfig {
+            bridge_socket: var("LUME_BRIDGE_SOCK").into(),
+            bridge_token: var("LUME_BRIDGE_TOKEN"),
+            ..test_config(&dir)
+        },
+    );
+    assert!(client.prompt(var("LUME_TASK")));
+    let events = wait_for(&client, Duration::from_secs(150));
+    for event in &events {
+        println!("--- {event:?}");
+    }
+    println!("=== {}", final_md_text(&events));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn fake_def_with(mode: &str, log_path: &Path, base: AgentDef) -> AgentDef {
     let mut def = base;
     let fixture = fake_agent_path();
@@ -1663,6 +1691,10 @@ fn fake_codex_shape_model_fallback_and_permissions() {
     assert_eq!(by_label["codex-lume"]["outcome"]["optionId"], "once-x");
     assert_eq!(by_label["codex-other"]["outcome"]["outcome"], "cancelled");
     assert_eq!(by_label["codex-edit"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(
+        by_label["codex-unannounced"]["outcome"]["outcome"],
+        "cancelled"
+    );
     // Spawn-env recipe captured by the fake (values, not just wiring).
     let spawn = log_events(&log, "spawn");
     assert_eq!(spawn.len(), 1);
@@ -1703,6 +1735,8 @@ fn fake_codex_model_fallback_gives_up_after_one_retry() {
             }
             Ok(AcpEvent::SystemLine { .. }) => continue,
             Ok(AcpEvent::StartingPhase { .. }) => continue,
+            // The second refusal stays visible: it says why.
+            Ok(AcpEvent::AssistantMarkdown { .. }) => continue,
             other => panic!("expected AgentError after one fallback, got {other:?}"),
         }
     }
