@@ -1935,6 +1935,18 @@ impl Shared {
         if !url.is_empty() && !page_may_load(url) {
             return Deny;
         }
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let from = {
+                let state = self.0.lock().unwrap();
+                let page = state.pages.get(&opener);
+                page.and_then(|p| p.view.as_ref()).map(|v| v.webview())
+            };
+            if from.is_some_and(|wv| super::context_menu::take_private(&wv, url)) {
+                return Deny;
+            }
+        }
         let (window, size, id, in_front) = {
             let mut state = self.0.lock().unwrap();
             let Some(window) = state.window.clone() else {
@@ -2155,6 +2167,7 @@ impl Shared {
         {
             use wry::WebViewExtMacOS;
             install_driver_world(&view);
+            super::context_menu::install(&view.webview());
             suppress_page_focus(&view.webview(), self.active_id() != Some(id));
             // Popup blocker: window.open needs a click or key press.
             unsafe {
@@ -5405,7 +5418,6 @@ impl BrowserWindow {
         self.shared.is_cheat_open()
     }
 
-    #[allow(dead_code)] // plan-mandated seam for later plans
     pub fn navigate_active(&self, input: &str) {
         self.shared.navigate(input);
     }

@@ -533,6 +533,16 @@ fn main() -> Result<()> {
                         win.execute_action(action);
                     }
                 }
+                #[cfg(target_os = "macos")]
+                for url in browser::context_menu::drain_private_links() {
+                    if let Ok(w) = open_private_window(
+                        event_loop,
+                        acp_runtime.as_ref().map(|r| r.handle().clone()),
+                    ) {
+                        w.navigate_active(&url);
+                        windows.push(w);
+                    }
+                }
                 // Poll every window; a window whose last tab closed is
                 // closed now (no confirmation). Quit only when none remain.
                 let mut idx = 0;

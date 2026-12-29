@@ -2,6 +2,8 @@ pub mod address;
 pub mod bridge;
 pub mod chats;
 pub mod chrome_ipc;
+#[cfg(target_os = "macos")]
+pub mod context_menu;
 // The driver API's only in-tree caller today is the debug harness
 // (Phase 3 wires MCP); in release much of it is legitimately unused.
 #[allow(dead_code)]
