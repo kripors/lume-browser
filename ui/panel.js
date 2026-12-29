@@ -523,6 +523,16 @@ function renderErrorCard(event) {
   const body = document.createElement("div");
   body.textContent = event.body || "";
   card.appendChild(body);
+  if (event.link_url) {
+    const link = document.createElement("a");
+    link.href = event.link_url;
+    link.textContent = event.link_label || event.link_url;
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      send({ type: "open_user_tab", url: event.link_url });
+    });
+    card.appendChild(link);
+  }
   const buttons = document.createElement("div");
   buttons.className = "error-card-buttons";
   const primary = document.createElement("button");

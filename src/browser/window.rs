@@ -774,6 +774,8 @@ struct ErrorCardData {
     body: String,
     reason: Option<String>,
     primary_label: String,
+    /// Optional install link, opened host-side as a user tab.
+    link: Option<(&'static str, &'static str)>,
 }
 
 fn crash_card_data(agent: &str) -> ErrorCardData {
@@ -785,6 +787,7 @@ fn crash_card_data(agent: &str) -> ErrorCardData {
         ),
         reason: None,
         primary_label: format!("Restart {agent}"),
+        link: None,
     }
 }
 
@@ -805,8 +808,16 @@ fn error_card_data(
     agent: &str,
     agent_id: &str,
 ) -> Option<ErrorCardData> {
-    if let Some(name) = code.strip_prefix("missing_binary:") {
-        if name == "node" || name == "npx" {
+    use crate::acp::client::StartError;
+    // Fail-closed Codex config (unparseable user config.toml): the
+    // launch never happened, so this is the crash card, restartable.
+    if code == "config_unparseable" {
+        return Some(crash_card_data(agent));
+    }
+    let def =
+        crate::acp::agent::agent_def_by_id(agent_id).unwrap_or_else(crate::acp::agent::claude_code);
+    match StartError::classify(&def, code, reason.as_deref()) {
+        Some(StartError::MissingNode) => {
             return Some(ErrorCardData {
                 kind: "retry",
                 heading: format!("Node.js is needed by {agent}."),
@@ -815,48 +826,59 @@ fn error_card_data(
                 ),
                 reason: None,
                 primary_label: "Try again".into(),
+                link: Some(("https://nodejs.org", "https://nodejs.org")),
             });
         }
-        return Some(ErrorCardData {
-            kind: "retry",
-            heading: format!("Lume couldn't find {name}."),
-            body: format!("Install {agent}, then try again. Check in Terminal: `{name} --version`"),
-            reason: None,
-            primary_label: "Try again".into(),
-        });
+        Some(StartError::MissingCli(name)) => {
+            let link = (name == "opencode")
+                .then_some(("https://opencode.ai/docs/", "https://opencode.ai/docs/"));
+            return Some(ErrorCardData {
+                kind: "retry",
+                heading: format!("Lume couldn't find {name}."),
+                body: format!(
+                    "Install {agent}, then try again. Check in Terminal: `{name} --version`"
+                ),
+                reason: None,
+                primary_label: "Try again".into(),
+                link,
+            });
+        }
+        Some(StartError::DownloadFailed) => {
+            return Some(ErrorCardData {
+                kind: "retry",
+                heading: format!("Lume couldn't download the {agent} connector."),
+                body: "Check your connection, then try again.".into(),
+                reason: None,
+                primary_label: "Try again".into(),
+                link: None,
+            });
+        }
+        Some(StartError::NotSignedIn) => {
+            let cmd = sign_in_command(agent_id);
+            let body = if cmd.is_empty() {
+                format!(
+                    "Sign in with {agent}'s own command in Terminal, then try again. Lume never asks for your password or key."
+                )
+            } else {
+                format!(
+                    "Sign in with {agent}'s own command in Terminal ({cmd}), then try again. Lume never asks for your password or key."
+                )
+            };
+            return Some(ErrorCardData {
+                kind: "retry",
+                heading: format!("{agent} is not signed in."),
+                body,
+                reason: None,
+                primary_label: "Try again".into(),
+                link: None,
+            });
+        }
+        None => {}
     }
+    // An adapter-less agent (opencode) that never answers initialize
+    // is a crash, not a failed download.
     if code == "initialize_failed" || code == "session_new_failed" {
-        return Some(ErrorCardData {
-            kind: "retry",
-            heading: format!("Lume couldn't download the {agent} connector."),
-            body: "Check your connection, then try again.".into(),
-            reason: None,
-            primary_label: "Try again".into(),
-        });
-    }
-    // Not signed in: told apart by the agent's "Authentication required".
-    let is_auth = code == "agent_error_-32000"
-        && reason
-            .as_deref()
-            .is_some_and(|r| r.contains("Authentication required"));
-    if is_auth {
-        let cmd = sign_in_command(agent_id);
-        let body = if cmd.is_empty() {
-            format!(
-                "Sign in with {agent}'s own command in Terminal, then try again. Lume never asks for your password or key."
-            )
-        } else {
-            format!(
-                "Sign in with {agent}'s own command in Terminal ({cmd}), then try again. Lume never asks for your password or key."
-            )
-        };
-        return Some(ErrorCardData {
-            kind: "retry",
-            heading: format!("{agent} is not signed in."),
-            body,
-            reason: None,
-            primary_label: "Try again".into(),
-        });
+        return Some(crash_card_data(agent));
     }
     // Refusal/quota with the agent's own reason: card with reason shown.
     if let Some(reason) = reason.filter(|r| !r.is_empty()) {
@@ -866,6 +888,7 @@ fn error_card_data(
             body: "You can try again later, or pick another agent above.".into(),
             reason: Some(reason),
             primary_label: "Try again".into(),
+            link: None,
         });
     }
     None
@@ -2666,6 +2689,8 @@ impl Shared {
                 body: card.body,
                 reason: card.reason,
                 primary_label: card.primary_label,
+                link_url: card.link.map(|(url, _label)| url.to_string()),
+                link_label: card.link.map(|(_url, label)| label.to_string()),
             }),
             None => self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
                 text: format!(
@@ -3594,6 +3619,8 @@ impl Shared {
                     body: card.body,
                     reason: card.reason,
                     primary_label: card.primary_label,
+                    link_url: None,
+                    link_label: None,
                 });
                 continue;
             }
@@ -5176,6 +5203,60 @@ mod tests {
         // No reason: no card (inline refusal line is emitted instead).
         assert!(error_card_data("agent_error_-32603", None, "Codex", "codex").is_none());
         assert!(error_card_data("turn_active", None, "Codex", "codex").is_none());
+
+        // Install links ride the missing-tool cards only.
+        assert_eq!(
+            node.link,
+            Some(("https://nodejs.org", "https://nodejs.org"))
+        );
+        assert_eq!(
+            cli.link,
+            Some(("https://opencode.ai/docs/", "https://opencode.ai/docs/"))
+        );
+        assert_eq!(dl.link, None);
+        assert_eq!(auth.link, None);
+        // opencode never answers initialize: crash card, not download.
+        let oc_init =
+            error_card_data("initialize_failed", None, "opencode", "opencode").expect("crash");
+        assert_eq!(oc_init.kind, "crash");
+        assert_eq!(oc_init.heading, "opencode stopped unexpectedly.");
+        // Per-agent sign-in commands, exact.
+        let codex_auth = error_card_data(
+            "agent_error_-32000",
+            Some("Authentication required".into()),
+            "Codex",
+            "codex",
+        )
+        .expect("codex auth card");
+        assert_eq!(codex_auth.heading, "Codex is not signed in.");
+        assert!(
+            codex_auth.body.contains("codex login"),
+            "{}",
+            codex_auth.body
+        );
+        let oc_auth = error_card_data(
+            "agent_error_-32000",
+            Some("Authentication required".into()),
+            "opencode",
+            "opencode",
+        )
+        .expect("opencode auth card");
+        assert_eq!(oc_auth.heading, "opencode is not signed in.");
+        assert!(
+            oc_auth.body.contains("opencode auth login"),
+            "{}",
+            oc_auth.body
+        );
+        // Codex fail-closed config is the crash card.
+        let unparseable =
+            error_card_data("config_unparseable", None, "Codex", "codex").expect("crash card");
+        assert_eq!(unparseable.kind, "crash");
+        // No card ever carries a curl-pipe-shell install line.
+        for card in [&node, &cli, &dl, &auth, &codex_auth, &oc_auth, &oc_init] {
+            let all = format!("{} {} {}", card.heading, card.body, card.primary_label);
+            assert!(!all.contains("curl"), "{all}");
+            assert!(!all.contains("| bash") && !all.contains("|bash"), "{all}");
+        }
     }
 
     #[test]

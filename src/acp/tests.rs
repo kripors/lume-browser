@@ -1876,3 +1876,151 @@ fn switch_confirm_kills_old_group_and_next_prompt_uses_new_definition() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn start_error_classify_table() {
+    use super::client::StartError;
+    let claude = super::agent::claude_code();
+    let codex_def = codex();
+    let oc = opencode();
+    assert_eq!(
+        StartError::classify(&claude, "missing_binary:node", None),
+        Some(StartError::MissingNode)
+    );
+    assert_eq!(
+        StartError::classify(&codex_def, "missing_binary:npx", None),
+        Some(StartError::MissingNode)
+    );
+    assert_eq!(
+        StartError::classify(&oc, "missing_binary:opencode", None),
+        Some(StartError::MissingCli("opencode".into()))
+    );
+    assert_eq!(
+        StartError::classify(&claude, "initialize_failed", None),
+        Some(StartError::DownloadFailed)
+    );
+    assert_eq!(
+        StartError::classify(&codex_def, "session_new_failed", None),
+        Some(StartError::DownloadFailed)
+    );
+    assert_eq!(StartError::classify(&oc, "initialize_failed", None), None);
+    assert_eq!(
+        StartError::classify(&oc, "agent_error_-32000", Some("Authentication required")),
+        Some(StartError::NotSignedIn)
+    );
+    assert_eq!(
+        StartError::classify(&codex_def, "agent_error_-32000", Some("quota exceeded")),
+        None
+    );
+    assert_eq!(StartError::classify(&claude, "connection_lost", None), None);
+}
+
+#[test]
+fn resolve_with_temp_path_fixtures_missing_node_and_cli() {
+    use super::agent::{AcpError, resolve_command_in};
+    use super::client::StartError;
+    let dir = short_dir("pathfix");
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    // Empty injected PATH: head resolution fails first per agent.
+    let err = resolve_command_in(&super::agent::claude_code(), &[empty.clone()]).unwrap_err();
+    assert_eq!(err, AcpError::MissingBinary("npx".into()));
+    let err = resolve_command_in(&codex(), &[empty.clone()]).unwrap_err();
+    assert_eq!(err, AcpError::MissingBinary("npx".into()));
+    let err = resolve_command_in(&opencode(), &[empty.clone()]).unwrap_err();
+    assert_eq!(err, AcpError::MissingBinary("opencode".into()));
+    assert_eq!(
+        StartError::classify(&opencode(), "missing_binary:opencode", None),
+        Some(StartError::MissingCli("opencode".into()))
+    );
+    // npx present, node absent: still MissingNode.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("npx");
+    std::fs::write(&stub, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let err = resolve_command_in(&super::agent::claude_code(), &[bin]).unwrap_err();
+    assert_eq!(err, AcpError::MissingBinary("node".into()));
+    assert_eq!(
+        StartError::classify(&super::agent::claude_code(), "missing_binary:node", None),
+        Some(StartError::MissingNode)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fake_auth_new_error_maps_to_not_signed_in_code() {
+    let dir = short_dir("authnew");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def_with("auth-new-error", &log, codex()),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    let (code, reason) = recv_error(&client);
+    assert_eq!(code, "agent_error_-32000");
+    assert_eq!(reason.as_deref(), Some("Authentication required"));
+    assert_eq!(
+        super::client::StartError::classify(&codex(), &code, reason.as_deref()),
+        Some(super::client::StartError::NotSignedIn)
+    );
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fake_exit_before_initialize_is_download_for_npx_agents() {
+    let dir = short_dir("exitinit");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def_with("exit-init", &log, super::agent::claude_code()),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    let (code, reason) = recv_error(&client);
+    assert_eq!(code, "initialize_failed");
+    assert_eq!(
+        super::client::StartError::classify(&super::agent::claude_code(), &code, reason.as_deref()),
+        Some(super::client::StartError::DownloadFailed)
+    );
+    assert_eq!(
+        super::client::StartError::classify(&opencode(), &code, reason.as_deref()),
+        None,
+        "opencode has no adapter download: crash path owns it"
+    );
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fake_auth_error_at_prompt_maps_to_not_signed_in() {
+    let dir = short_dir("authprompt");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def_with("auth-error", &log, opencode()),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    let (code, reason) = recv_error(&client);
+    assert_eq!(code, "agent_error_-32000");
+    assert_eq!(
+        super::client::StartError::classify(&opencode(), &code, reason.as_deref()),
+        Some(super::client::StartError::NotSignedIn),
+        "only reached when the agent actually returns the auth error"
+    );
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}

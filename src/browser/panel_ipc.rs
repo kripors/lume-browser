@@ -102,6 +102,10 @@ pub enum PanelEvent {
         body: String,
         reason: Option<String>,
         primary_label: String,
+        /// Install link opened host-side as a user tab (never
+        /// navigated to by the panel itself).
+        link_url: Option<String>,
+        link_label: Option<String>,
     },
     /// One polite announcement per completed agent message.
     AgentReplied {

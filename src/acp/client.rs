@@ -30,6 +30,47 @@ use super::agent::{AcpError, AgentDef, PermissionRule, SessionParams, resolve_co
 use super::markdown::markdown_to_nodes;
 use crate::browser::bridge::{ConversationHub, ConversationId, TurnKind};
 
+/// Typed start failures at the client boundary (04-06 Task 3). The
+/// host maps these (and only these) to the missing-tool / download /
+/// sign-in cards; everything else stays the crash path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartError {
+    /// `node`/`npx` could not be resolved (Claude Code / Codex).
+    MissingNode,
+    /// The agent CLI itself could not be resolved (opencode).
+    MissingCli(String),
+    /// An npx adapter exited before answering `initialize` (first
+    /// download failed, e.g. no network).
+    DownloadFailed,
+    /// The agent answered `Authentication required` (-32000).
+    NotSignedIn,
+}
+
+impl StartError {
+    /// Classify a wire error code (+ sanitized reason) for `def`.
+    /// `None` = not a start failure (crash/refusal paths own it).
+    pub fn classify(def: &AgentDef, code: &str, reason: Option<&str>) -> Option<StartError> {
+        if let Some(name) = code.strip_prefix("missing_binary:") {
+            return Some(if name == "node" || name == "npx" {
+                StartError::MissingNode
+            } else {
+                StartError::MissingCli(name.to_string())
+            });
+        }
+        if (code == "initialize_failed" || code == "session_new_failed")
+            && def.needed_binaries.contains(&"npx")
+        {
+            return Some(StartError::DownloadFailed);
+        }
+        if code == "agent_error_-32000"
+            && reason.is_some_and(|r| r.contains("Authentication required"))
+        {
+            return Some(StartError::NotSignedIn);
+        }
+        None
+    }
+}
+
 /// Events from the ACP task to the host (std mpsc; the main loop drains).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpEvent {

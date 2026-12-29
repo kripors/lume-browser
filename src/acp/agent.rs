@@ -82,6 +82,7 @@ pub struct AgentDef {
     pub supports_model_fallback: bool,
 }
 
+#[derive(Debug)]
 pub struct ResolvedCommand {
     pub argv: Vec<String>,
     pub path_env: String,
