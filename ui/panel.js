@@ -358,6 +358,67 @@ function showThinking() {
   thinkingEl = appendStatus("Thinking…", false);
 }
 
+function removeErrorCard() {
+  for (const card of messagesEl.querySelectorAll(".error-card")) card.remove();
+  errorCardPresent = false;
+  applyGateWaiting();
+}
+
+function renderErrorCard(event) {
+  hideEmpty();
+  clearThinking();
+  clearStarting();
+  failRunningTools();
+  setRunning(false);
+  // One card at a time: a new failure replaces the old card node.
+  removeErrorCard();
+  const card = document.createElement("div");
+  card.className = "error-card";
+  card.setAttribute("role", "alert");
+  const heading = document.createElement("h3");
+  heading.textContent = event.heading || "";
+  card.appendChild(heading);
+  if (event.reason) {
+    const reason = document.createElement("div");
+    reason.className = "error-reason";
+    reason.textContent = event.reason;
+    card.appendChild(reason);
+  }
+  const body = document.createElement("div");
+  body.textContent = event.body || "";
+  card.appendChild(body);
+  const buttons = document.createElement("div");
+  buttons.className = "error-card-buttons";
+  const primary = document.createElement("button");
+  primary.type = "button";
+  primary.textContent = event.primary_label || "Try again";
+  primary.addEventListener("click", () => {
+    const wasCrash = event.kind === "crash";
+    removeErrorCard();
+    if (wasCrash) {
+      send({ type: "restart_agent" });
+    } else {
+      showThinking();
+      send({ type: "retry_last" });
+    }
+  });
+  buttons.appendChild(primary);
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "plain";
+  dismiss.textContent = "Dismiss error";
+  dismiss.addEventListener("click", () => {
+    removeErrorCard();
+    send({ type: "dismiss_error" });
+  });
+  buttons.appendChild(dismiss);
+  card.appendChild(buttons);
+  messagesEl.appendChild(card);
+  errorCardPresent = true;
+  applyGateWaiting();
+  afterAppend();
+}
+
 function showStarting(text) {
   clearThinking();
   if (!startingEl) {
@@ -645,20 +706,14 @@ window.__lume_receive = (event) => {
     case "starting_phase":
       showStarting(event.text || "");
       break;
-    case "agent_error":
-      clearThinking();
-      clearStarting();
-      failRunningTools();
-      setRunning(false);
-      appendStatus("The agent couldn't complete that reply.", true);
+    case "error_card":
+      renderErrorCard(event);
       break;
-    case "agent_exited":
-      clearThinking();
-      clearStarting();
-      failRunningTools();
-      setRunning(false);
-      appendStatus("The agent stopped unexpectedly. Send again to restart it.", true);
+    case "agent_replied": {
+      const live = $("live-polite");
+      if (live) live.textContent = event.text || "";
       break;
+    }
     case "panel_opened":
       inputEl.focus();
       break;
@@ -717,7 +772,7 @@ window.__lume_receive = (event) => {
       setRunning(false);
       agentBlocks.clear();
       toolCalls.clear();
-      errorCardPresent = false;
+      removeErrorCard();
       setStuck(true);
       messagesEl.textContent = "";
       if (emptyEl) {

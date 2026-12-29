@@ -1001,9 +1001,15 @@ async fn run_client_inner(
         _ => None,
     };
     let emit_error = |code: AcpError| {
+        // Keep the missing binary's name for the host's error card;
+        // it is a host-known command name, never agent text.
+        let code_str = match &code {
+            AcpError::MissingBinary(name) => format!("missing_binary:{name}"),
+            other => other.code().to_string(),
+        };
         events.send_blocking(AcpEvent::AgentError {
             seq: 0,
-            code: code.code().to_string(),
+            code: code_str,
             reason: None,
         });
     };

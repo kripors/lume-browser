@@ -69,12 +69,21 @@ pub enum PanelEvent {
     /// Previous process died (crash or escalation kill): the next
     /// prompt started a new process/new conversation.
     NewConversationStarted,
-    AgentError {
-        code: String,
-        reason: Option<String>,
+    /// Agent-start phase line (Finding/Starting/Waiting).
+    StartingPhase {
+        text: String,
     },
-    AgentExited {
-        code: String,
+    /// Host-built error card (exact UI-SPEC copy; one at a time).
+    ErrorCard {
+        kind: String,
+        heading: String,
+        body: String,
+        reason: Option<String>,
+        primary_label: String,
+    },
+    /// One polite announcement per completed agent message.
+    AgentReplied {
+        text: String,
     },
     /// The user opened the panel: the composer takes the cursor.
     PanelOpened,
@@ -158,11 +167,9 @@ mod tests {
             nodes: serde_json::json!({"t":"root","c":[]}),
         })
         .unwrap();
-        assert!(
-            wire.starts_with(
-                r#"{"type":"assistant_markdown","message_id":"msg-1","complete":true"#
-            ),
-            "{wire}"
+        assert_eq!(
+            wire,
+            r#"{"type":"assistant_markdown","seq":7,"message_id":"msg-1","complete":true,"nodes":{"t":"root","c":[]}}"#
         );
     }
 }

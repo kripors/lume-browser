@@ -3705,6 +3705,38 @@ mod tests {
     }
 
     #[test]
+    fn restart_revoke_clears_gate_answers_and_next_call_asks_again() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(1, TabOwner::User, false)]);
+        let now = gate_clock(&hub);
+        // Allow the user tab in this conversation.
+        let handle = spawn_click(&fake, &hub, 1, 1);
+        let (pending_id, ..) = wait_visible(&hub, conv);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, pending_id, true));
+        let v = handle.join().unwrap();
+        assert!(v.get("result").is_some(), "{v}");
+        assert_eq!(hub.recorded_answer(conv, TabId(1)), Some(true));
+        // Restart path (client drop / crash): revoke_full clears answers.
+        hub.revoke_full(conv);
+        assert_eq!(
+            hub.recorded_answer(conv, TabId(1)),
+            None,
+            "gate answers empty after restart hook"
+        );
+        // A changing call in the next conversation parks and asks again.
+        let (conv2, _) = hub.mint_launched();
+        assert!(hub.attach_session(42, conv2));
+        hub.begin_turn(conv2, TurnKind::Message).unwrap();
+        let handle = spawn_click(&fake, &hub, 42, 1);
+        let (pending_id, ..) = wait_visible(&hub, conv2);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv2, pending_id, false));
+        let v = handle.join().unwrap();
+        assert!(v.get("error").is_some(), "{v}");
+        assert_eq!(hub.recorded_answer(conv2, TabId(1)), Some(false));
+    }
+
+    #[test]
     fn drop_does_not_hang_when_socket_file_is_gone() {
         let (server, _state, sock) = fake_server(0);
         std::fs::remove_file(&sock).unwrap();

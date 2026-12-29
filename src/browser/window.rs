@@ -638,6 +638,110 @@ fn system_language() -> String {
 /// LUME_ACP_FAKE=<absolute path> to use that command instead (live panel
 /// checks without the user's quota); the variable does not exist in
 /// release builds.
+/// Host-built error card copy (UI-SPEC States, exact strings).
+struct ErrorCardData {
+    kind: &'static str,
+    heading: String,
+    body: String,
+    reason: Option<String>,
+    primary_label: String,
+}
+
+fn crash_card_data(agent: &str) -> ErrorCardData {
+    ErrorCardData {
+        kind: "crash",
+        heading: format!("{agent} stopped unexpectedly."),
+        body: format!(
+            "Your page work so far is unchanged. Restart {agent} to keep chatting — the conversation will start over."
+        ),
+        reason: None,
+        primary_label: format!("Restart {agent}"),
+    }
+}
+
+fn sign_in_command(agent_id: &str) -> &'static str {
+    match agent_id {
+        "claude" => "claude auth login",
+        "codex" => "codex login",
+        "opencode" => "opencode auth login",
+        _ => "",
+    }
+}
+
+/// Map an agent failure code to its card; None = inline refusal line.
+/// `reason` is the agent's own sanitized text (already cut at 280).
+fn error_card_data(
+    code: &str,
+    reason: Option<String>,
+    agent: &str,
+    agent_id: &str,
+) -> Option<ErrorCardData> {
+    if let Some(name) = code.strip_prefix("missing_binary:") {
+        if name == "node" || name == "npx" {
+            return Some(ErrorCardData {
+                kind: "retry",
+                heading: format!("Node.js is needed by {agent}."),
+                body: format!(
+                    "Lume couldn't find Node.js, which {agent} runs on. Install Node 22 or later, then try again. Check in Terminal: `node --version`"
+                ),
+                reason: None,
+                primary_label: "Try again".into(),
+            });
+        }
+        return Some(ErrorCardData {
+            kind: "retry",
+            heading: format!("Lume couldn't find {name}."),
+            body: format!("Install {agent}, then try again. Check in Terminal: `{name} --version`"),
+            reason: None,
+            primary_label: "Try again".into(),
+        });
+    }
+    if code == "initialize_failed" || code == "session_new_failed" {
+        return Some(ErrorCardData {
+            kind: "retry",
+            heading: format!("Lume couldn't download the {agent} connector."),
+            body: "Check your connection, then try again.".into(),
+            reason: None,
+            primary_label: "Try again".into(),
+        });
+    }
+    // Not signed in: told apart by the agent's "Authentication required".
+    let is_auth = code == "agent_error_-32000"
+        && reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Authentication required"));
+    if is_auth {
+        let cmd = sign_in_command(agent_id);
+        let body = if cmd.is_empty() {
+            format!(
+                "Sign in with {agent}'s own command in Terminal, then try again. Lume never asks for your password or key."
+            )
+        } else {
+            format!(
+                "Sign in with {agent}'s own command in Terminal ({cmd}), then try again. Lume never asks for your password or key."
+            )
+        };
+        return Some(ErrorCardData {
+            kind: "retry",
+            heading: format!("{agent} is not signed in."),
+            body,
+            reason: None,
+            primary_label: "Try again".into(),
+        });
+    }
+    // Refusal/quota with the agent's own reason: card with reason shown.
+    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+        return Some(ErrorCardData {
+            kind: "retry",
+            heading: format!("{agent} couldn't do that."),
+            body: "You can try again later, or pick another agent above.".into(),
+            reason: Some(reason),
+            primary_label: "Try again".into(),
+        });
+    }
+    None
+}
+
 fn agent_def_for_window() -> crate::acp::agent::AgentDef {
     #[cfg(debug_assertions)]
     if let Ok(path) = std::env::var("LUME_ACP_FAKE")
@@ -2292,6 +2396,28 @@ impl Shared {
         state.bridge_socket = Some(socket);
     }
 
+    /// Emit the host-built error surface for a failure code: a card
+    /// when the mapping has one, else the inline refusal line.
+    fn emit_error(&self, code: &str, reason: Option<String>) {
+        let def = agent_def_for_window();
+        match error_card_data(code, reason, def.display_name, def.id) {
+            Some(card) => self.emit_panel(&super::panel_ipc::PanelEvent::ErrorCard {
+                kind: card.kind.to_string(),
+                heading: card.heading,
+                body: card.body,
+                reason: card.reason,
+                primary_label: card.primary_label,
+            }),
+            None => self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
+                text: format!(
+                    "{} refused this request. Try again later, or pick another agent above.",
+                    def.display_name
+                ),
+                allow_line_id: None,
+            }),
+        }
+    }
+
     fn emit_panel(&self, event: &super::panel_ipc::PanelEvent) {
         let Ok(json) = serde_json::to_string(event) else {
             return;
@@ -2642,10 +2768,7 @@ impl Shared {
             return;
         }
         let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
-            self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
-                code: "bridge_unavailable".to_string(),
-                reason: None,
-            });
+            self.emit_error("bridge_unavailable", None);
             return;
         };
         let prompt_text = build_prompt(&text, &context);
@@ -2674,10 +2797,7 @@ impl Shared {
         ) {
             self.0.lock().unwrap().last_failed_prompt =
                 Some((retry_text, super::bridge::TurnKind::Message));
-            self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
-                code: "connection_lost".to_string(),
-                reason: None,
-            });
+            self.emit_error("connection_lost", None);
         }
     }
 
@@ -2854,10 +2974,7 @@ impl Shared {
         ) {
             self.0.lock().unwrap().last_failed_prompt =
                 Some((retry_text, super::bridge::TurnKind::Summary));
-            self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
-                code: "connection_lost".to_string(),
-                reason: None,
-            });
+            self.emit_error("connection_lost", None);
         }
     }
 
@@ -2998,6 +3115,38 @@ impl Shared {
             if suppress {
                 continue;
             }
+            if let AcpEvent::AgentError { code, reason, .. } = &ev {
+                self.emit_error(code, reason.clone());
+                continue;
+            }
+            if let AcpEvent::AgentExited { .. } = &ev {
+                let def = agent_def_for_window();
+                let card = crash_card_data(def.display_name);
+                self.emit_panel(&super::panel_ipc::PanelEvent::ErrorCard {
+                    kind: card.kind.to_string(),
+                    heading: card.heading,
+                    body: card.body,
+                    reason: card.reason,
+                    primary_label: card.primary_label,
+                });
+                continue;
+            }
+            let replied = if let AcpEvent::AssistantMarkdown {
+                complete: true,
+                nodes,
+                ..
+            } = &ev
+            {
+                let plain = crate::acp::markdown::plain_text_of(nodes);
+                let collapsed: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+                Some(format!(
+                    "{} replied. {}",
+                    agent_def_for_window().display_name,
+                    collapsed
+                ))
+            } else {
+                None
+            };
             let panel_ev = match ev {
                 AcpEvent::AssistantMarkdown {
                     seq,
@@ -3020,14 +3169,14 @@ impl Shared {
                 AcpEvent::TurnStopped { killed, .. } => {
                     super::panel_ipc::PanelEvent::TurnStopped { killed }
                 }
-                AcpEvent::AgentError { code, reason, .. } => {
-                    super::panel_ipc::PanelEvent::AgentError { code, reason }
-                }
-                AcpEvent::AgentExited { code, .. } => {
-                    super::panel_ipc::PanelEvent::AgentExited { code }
+                AcpEvent::AgentError { .. } | AcpEvent::AgentExited { .. } => {
+                    unreachable!("handled above")
                 }
             };
             self.emit_panel(&panel_ev);
+            if let Some(text) = replied {
+                self.emit_panel(&super::panel_ipc::PanelEvent::AgentReplied { text });
+            }
         }
         if saw_terminal {
             self.emit_summarize_state();
@@ -4402,6 +4551,71 @@ mod tests {
         assert!(tracker.new_line_pending, "caller keeps the fresh-line flag");
         // Idle terminal (no outstanding prompt) is never suppressed.
         assert!(!tracker.on_terminal());
+    }
+
+    #[test]
+    fn error_card_copy_exact_and_refusal_reason_cut() {
+        let crash = crash_card_data("Claude Code");
+        assert_eq!(crash.kind, "crash");
+        assert_eq!(crash.heading, "Claude Code stopped unexpectedly.");
+        assert_eq!(
+            crash.body,
+            "Your page work so far is unchanged. Restart Claude Code to keep chatting — the conversation will start over."
+        );
+        assert_eq!(crash.primary_label, "Restart Claude Code");
+
+        let node = error_card_data("missing_binary:node", None, "Claude Code", "claude")
+            .expect("node card");
+        assert_eq!(node.heading, "Node.js is needed by Claude Code.");
+        assert_eq!(
+            node.body,
+            "Lume couldn't find Node.js, which Claude Code runs on. Install Node 22 or later, then try again. Check in Terminal: `node --version`"
+        );
+        assert_eq!(node.primary_label, "Try again");
+
+        let cli = error_card_data("missing_binary:opencode", None, "opencode", "opencode")
+            .expect("cli card");
+        assert_eq!(cli.heading, "Lume couldn't find opencode.");
+        assert_eq!(
+            cli.body,
+            "Install opencode, then try again. Check in Terminal: `opencode --version`"
+        );
+
+        let dl =
+            error_card_data("initialize_failed", None, "Codex", "codex").expect("download card");
+        assert_eq!(dl.heading, "Lume couldn't download the Codex connector.");
+        assert_eq!(dl.body, "Check your connection, then try again.");
+
+        let auth = error_card_data(
+            "agent_error_-32000",
+            Some("Authentication required".into()),
+            "Claude Code",
+            "claude",
+        )
+        .expect("auth card");
+        assert_eq!(auth.heading, "Claude Code is not signed in.");
+        assert!(auth.body.contains("claude auth login"), "{}", auth.body);
+        assert!(
+            auth.body.contains("never asks for your password"),
+            "{}",
+            auth.body
+        );
+
+        // Refusal with a reason: card carrying the (already cut) reason.
+        let long = crate::acp::client::sanitize_reason(&"x".repeat(500)).unwrap();
+        assert_eq!(long.chars().count(), 281, "280 chars + ellipsis");
+        let refused = error_card_data("agent_error_-32000", Some(long.clone()), "Codex", "codex")
+            .expect("refusal card");
+        assert_eq!(refused.heading, "Codex couldn't do that.");
+        assert_eq!(refused.reason.as_deref(), Some(long.as_str()));
+        assert_eq!(
+            refused.body,
+            "You can try again later, or pick another agent above."
+        );
+
+        // No reason: no card (inline refusal line is emitted instead).
+        assert!(error_card_data("agent_error_-32603", None, "Codex", "codex").is_none());
+        assert!(error_card_data("turn_active", None, "Codex", "codex").is_none());
     }
 
     #[test]
