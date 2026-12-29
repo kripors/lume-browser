@@ -25,6 +25,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 # child itself and connects over ByteStreams.
 agent-client-protocol = "5.10.0"
 schemars = "1"
+pulldown-cmark = "0.13"
 
 [[bin]]
 name = "lume-mcp"

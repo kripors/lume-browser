@@ -2567,6 +2567,7 @@ impl Shared {
         let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
             self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
                 code: "bridge_unavailable".to_string(),
+                reason: None,
             });
             return;
         };
@@ -2595,6 +2596,7 @@ impl Shared {
         ) {
             self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
                 code: "connection_lost".to_string(),
+                reason: None,
             });
         }
     }
@@ -2771,6 +2773,7 @@ impl Shared {
         ) {
             self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
                 code: "connection_lost".to_string(),
+                reason: None,
             });
         }
     }
@@ -2861,14 +2864,28 @@ impl Shared {
                 continue;
             }
             let panel_ev = match ev {
-                AcpEvent::AgentChunk(text) => super::panel_ipc::PanelEvent::AssistantChunk { text },
+                AcpEvent::AssistantMarkdown {
+                    message_id,
+                    complete,
+                    nodes,
+                } => super::panel_ipc::PanelEvent::AssistantMarkdown {
+                    message_id,
+                    complete,
+                    nodes,
+                },
+                AcpEvent::StartingPhase { text } => super::panel_ipc::PanelEvent::SystemLine {
+                    text,
+                    allow_line_id: None,
+                },
                 AcpEvent::TurnFinished { stop_reason } => {
                     super::panel_ipc::PanelEvent::TurnFinished { stop_reason }
                 }
                 AcpEvent::TurnStopped { killed } => {
                     super::panel_ipc::PanelEvent::TurnStopped { killed }
                 }
-                AcpEvent::AgentError { code } => super::panel_ipc::PanelEvent::AgentError { code },
+                AcpEvent::AgentError { code, reason } => {
+                    super::panel_ipc::PanelEvent::AgentError { code, reason }
+                }
                 AcpEvent::AgentExited { code } => {
                     super::panel_ipc::PanelEvent::AgentExited { code }
                 }

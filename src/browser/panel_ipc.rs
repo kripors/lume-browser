@@ -33,8 +33,10 @@ pub enum PanelCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PanelEvent {
-    AssistantChunk {
-        text: String,
+    AssistantMarkdown {
+        message_id: String,
+        complete: bool,
+        nodes: serde_json::Value,
     },
     TurnFinished {
         stop_reason: String,
@@ -49,6 +51,7 @@ pub enum PanelEvent {
     NewConversationStarted,
     AgentError {
         code: String,
+        reason: Option<String>,
     },
     AgentExited {
         code: String,
@@ -124,10 +127,17 @@ mod tests {
             None
         );
         assert_eq!(parse_panel_command("not json"), None);
-        let wire = serde_json::to_string(&PanelEvent::AssistantChunk {
-            text: "hi".to_string(),
+        let wire = serde_json::to_string(&PanelEvent::AssistantMarkdown {
+            message_id: "msg-1".to_string(),
+            complete: true,
+            nodes: serde_json::json!({"t":"root","c":[]}),
         })
         .unwrap();
-        assert_eq!(wire, r#"{"type":"assistant_chunk","text":"hi"}"#);
+        assert!(
+            wire.starts_with(
+                r#"{"type":"assistant_markdown","message_id":"msg-1","complete":true"#
+            ),
+            "{wire}"
+        );
     }
 }

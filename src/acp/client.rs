@@ -25,12 +25,23 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::agent::{AcpError, AgentDef, PermissionRule, SessionParams, resolve_command};
+use super::markdown::markdown_to_nodes;
 use crate::browser::bridge::{ConversationHub, ConversationId, TurnKind};
 
 /// Events from the ACP task to the host (std mpsc; the main loop drains).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpEvent {
-    AgentChunk(String),
+    /// Accumulated agent text re-parsed host-side into a node tree
+    /// (panel never sees raw agent HTML). `complete` at turn end.
+    AssistantMarkdown {
+        message_id: String,
+        complete: bool,
+        nodes: serde_json::Value,
+    },
+    /// Host-visible agent-start phase line (Finding/Starting/Waiting).
+    StartingPhase {
+        text: String,
+    },
     TurnFinished {
         stop_reason: String,
     },
@@ -46,6 +57,9 @@ pub enum AcpEvent {
     },
     AgentError {
         code: String,
+        /// The agent's own sanitized reason (plain text, cut at 280
+        /// chars) when it sent one; never SDK/local error text.
+        reason: Option<String>,
     },
 }
 
@@ -92,6 +106,122 @@ pub fn build_summary_prompt(tab: &ActiveTabContext, system_language: &str) -> St
     format!(
         "{context}Summarize the page identified above for the user, in the user's system language ({system_language}). Read it with the snapshot/extract tools. Do not change anything on the page. Keep it concise."
     )
+}
+
+/// Cap on accumulated text per agent message (T-04-19 DoS bound).
+const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Streaming re-parse coalescing window.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Per-turn accumulation of agent message chunks, keyed by message id
+/// (synthesized when the agent omits it). Shared between the
+/// notification handler (push) and the connection loop (final flush).
+#[derive(Default)]
+struct ChunkAccum {
+    /// (message_id, text, dirty since last emit), in first-seen order.
+    msgs: Vec<(String, String, bool)>,
+    last_emit: Option<std::time::Instant>,
+    synth_current: Option<String>,
+    synth_counter: u64,
+}
+
+impl ChunkAccum {
+    /// Append a chunk; returns the message id and whether to emit now.
+    fn push(&mut self, message_id: Option<String>, text: &str) -> (String, bool) {
+        let id = match message_id {
+            Some(id) => {
+                self.synth_current = None;
+                id
+            }
+            None => {
+                if self.synth_current.is_none() {
+                    self.synth_counter += 1;
+                    self.synth_current = Some(format!("msg-{}", self.synth_counter));
+                }
+                self.synth_current.clone().expect("just set")
+            }
+        };
+        let now = std::time::Instant::now();
+        let pos = match self.msgs.iter().position(|(m, _, _)| *m == id) {
+            Some(p) => p,
+            None => {
+                self.msgs.push((id.clone(), String::new(), false));
+                self.msgs.len() - 1
+            }
+        };
+        let entry = &mut self.msgs[pos];
+        if entry.1.len() < MAX_MESSAGE_BYTES {
+            let room = MAX_MESSAGE_BYTES - entry.1.len();
+            let mut slice = text;
+            if slice.len() > room {
+                let mut end = room;
+                while !slice.is_char_boundary(end) {
+                    end -= 1;
+                }
+                slice = &slice[..end];
+            }
+            entry.1.push_str(slice);
+        }
+        entry.2 = true;
+        let due = match self.last_emit {
+            None => true,
+            Some(t) => now.duration_since(t) >= FLUSH_INTERVAL,
+        };
+        (id, due)
+    }
+
+    fn text_of(&self, id: &str) -> Option<String> {
+        self.msgs
+            .iter()
+            .find(|(m, _, _)| m == id)
+            .map(|(_, t, _)| t.clone())
+    }
+
+    fn mark_emitted(&mut self, id: &str) {
+        self.last_emit = Some(std::time::Instant::now());
+        if let Some(e) = self.msgs.iter_mut().find(|(m, _, _)| m == id) {
+            e.2 = false;
+        }
+    }
+
+    /// Drain all messages for the final complete emit; resets turn.
+    fn take_dirty(&mut self) -> Vec<(String, String)> {
+        let out: Vec<(String, String)> = self
+            .msgs
+            .iter()
+            .map(|(m, t, _)| (m.clone(), t.clone()))
+            .collect();
+        self.msgs.clear();
+        self.synth_current = None;
+        self.last_emit = None;
+        out
+    }
+}
+
+async fn flush_final(accum: &Arc<std::sync::Mutex<ChunkAccum>>, tx: &EventTx) {
+    let dirty = accum.lock().unwrap().take_dirty();
+    for (message_id, text) in dirty {
+        send_reliable_async(
+            tx,
+            AcpEvent::AssistantMarkdown {
+                message_id,
+                complete: true,
+                nodes: markdown_to_nodes(&text),
+            },
+        )
+        .await;
+    }
+}
+
+/// The agent's own reason, sanitized to plain text and cut at 280
+/// chars. Only ever applied to a peer error's message.
+pub(crate) fn sanitize_reason(message: &str) -> Option<String> {
+    let cleaned = crate::browser::bridge::clean_title(message, 280);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 /// Bounded host event channel (T-04-06): capacity is fixed, so memory
@@ -838,6 +968,7 @@ async fn run_client_inner(
     let emit_error = |code: AcpError| {
         events.send_blocking(AcpEvent::AgentError {
             code: code.code().to_string(),
+            reason: None,
         });
     };
     // Lazily wait for the first prompt before resolving or spawning anything.
@@ -849,6 +980,12 @@ async fn run_client_inner(
             None => return,
         }
     };
+    events.send_blocking(AcpEvent::StartingPhase {
+        text: format!(
+            "Finding {}…",
+            def.command.first().map(String::as_str).unwrap_or("")
+        ),
+    });
     let resolved = match resolve_command(&def) {
         Ok(r) => r,
         Err(e) => {
@@ -915,10 +1052,17 @@ async fn run_client_inner(
         emit_error(AcpError::SpawnFailed);
         return;
     };
+    events.send_blocking(AcpEvent::StartingPhase {
+        text: format!("Starting {}…", def.display_name),
+    });
     let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
     let perm_def = def.clone();
     let tx_notif = events.clone();
     let tx_main = events.clone();
+    let accum = Arc::new(std::sync::Mutex::new(ChunkAccum::default()));
+    let accum_notif = accum.clone();
+    let accum_main = accum.clone();
+    let display_name_main = def.display_name;
     let exited = Arc::new(AtomicBool::new(false));
     let exited_outer = exited.clone();
     let mut first_prompt = Some(first);
@@ -932,7 +1076,27 @@ async fn run_client_inner(
                 if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
                     && let ContentBlock::Text(text) = chunk.content
                 {
-                    send_reliable_async(&tx_notif, AcpEvent::AgentChunk(text.text)).await;
+                    let message_id = chunk.message_id.map(|m| m.0.to_string());
+                    let (id, due) = {
+                        let mut acc = accum_notif.lock().unwrap();
+                        let r = acc.push(message_id, &text.text);
+                        r
+                    };
+                    if due {
+                        let snapshot = accum_notif.lock().unwrap().text_of(&id);
+                        if let Some(text) = snapshot {
+                            accum_notif.lock().unwrap().mark_emitted(&id);
+                            send_reliable_async(
+                                &tx_notif,
+                                AcpEvent::AssistantMarkdown {
+                                    message_id: id,
+                                    complete: false,
+                                    nodes: markdown_to_nodes(&text),
+                                },
+                            )
+                            .await;
+                        }
+                    }
                 }
                 Ok(())
             },
@@ -986,12 +1150,20 @@ async fn run_client_inner(
                         &tx_main,
                         AcpEvent::AgentError {
                             code: AcpError::InitializeFailed.code().to_string(),
+                            reason: None,
                         },
                     )
                     .await;
                 }
                 return Ok(());
             }
+            send_reliable_async(
+                &tx_main,
+                AcpEvent::StartingPhase {
+                    text: format!("Waiting for {display_name_main} to be ready…"),
+                },
+            )
+            .await;
             let session = await_start!(cx.send_request(session_request).block_task());
             let session_id = match session {
                 Ok(s) => s.session_id,
@@ -1009,6 +1181,7 @@ async fn run_client_inner(
                             &tx_main,
                             AcpEvent::AgentError {
                                 code: AcpError::SessionNewFailed.code().to_string(),
+                                reason: None,
                             },
                         )
                         .await;
@@ -1040,6 +1213,7 @@ async fn run_client_inner(
                                 &tx_main,
                                 AcpEvent::AgentError {
                                     code: AcpError::TurnActive.code().to_string(),
+                                    reason: None,
                                 },
                             )
                             .await;
@@ -1094,6 +1268,7 @@ async fn run_client_inner(
                                 hub.end_turn(*conversation, n);
                                 hub.set_summary_flag(*conversation, false);
                             }
+                            flush_final(&accum_main, &tx_main).await;
                             send_reliable_async(
                                 &tx_main,
                                 AcpEvent::TurnStopped { killed: true },
@@ -1128,6 +1303,7 @@ async fn run_client_inner(
                                     hub.end_turn(*conversation, n);
                                     hub.set_summary_flag(*conversation, false);
                                 }
+                                flush_final(&accum_main, &tx_main).await;
                                 return Ok(());
                             }
                         }
@@ -1137,6 +1313,7 @@ async fn run_client_inner(
                     hub.end_turn(*conversation, n);
                     hub.set_summary_flag(*conversation, false);
                 }
+                flush_final(&accum_main, &tx_main).await;
                 match response {
                     Ok(resp) => {
                         // Cancelled turn: TurnStopped (session usable),
@@ -1172,6 +1349,7 @@ async fn run_client_inner(
                             &tx_main,
                             AcpEvent::AgentError {
                                 code: format!("agent_error_{}", e.code.value()),
+                                reason: sanitize_reason(&e.message),
                             },
                         )
                         .await;
@@ -1194,6 +1372,7 @@ async fn run_client_inner(
     )
     .await;
     if result.is_err() && !exited_outer.swap(true, Ordering::SeqCst) {
+        flush_final(&accum, &events).await;
         send_reliable_async(
             &events,
             AcpEvent::AgentExited {

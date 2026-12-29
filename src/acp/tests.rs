@@ -102,6 +102,34 @@ fn wait_for(client: &AcpClient, timeout: Duration) -> Vec<AcpEvent> {
     }
 }
 
+/// Plain text of the last complete markdown event (single-message tests).
+fn final_md_text(events: &[AcpEvent]) -> String {
+    let mut text = String::new();
+    for ev in events {
+        if let AcpEvent::AssistantMarkdown {
+            nodes,
+            complete: true,
+            ..
+        } = ev
+        {
+            text = crate::acp::markdown::plain_text_of(nodes);
+        }
+    }
+    text
+}
+
+/// First AgentError, skipping StartingPhase lines.
+fn recv_error(client: &AcpClient) -> (String, Option<String>) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::StartingPhase { .. }) => continue,
+            Ok(AcpEvent::AgentError { code, reason }) => return (code, reason),
+            other => panic!("expected AgentError, got {other:?}"),
+        }
+    }
+}
+
 fn log_lines(path: &Path) -> Vec<Value> {
     let Ok(body) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -147,12 +175,12 @@ fn acp_stream_lazy_spawn_pid_pgid_and_one_session_new() {
 
     assert!(client.prompt("first"));
     let events = wait_for(&client, Duration::from_secs(15));
-    assert_eq!(
-        events,
-        vec![
-            AcpEvent::AgentChunk("Hello ".to_string()),
-            AcpEvent::AgentChunk("world".to_string()),
-        ]
+    assert_eq!(final_md_text(&events), "Hello world");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AcpEvent::AssistantMarkdown { complete: true, .. })),
+        "complete markdown tree emitted: {events:?}"
     );
     let spawns = log_events(&log, "spawn");
     assert_eq!(spawns.len(), 1, "exactly one spawn");
@@ -258,12 +286,12 @@ fn acp_nonjson_line_turn_completes() {
     );
     assert!(client.prompt("hello"));
     let events = wait_for(&client, Duration::from_secs(15));
-    assert_eq!(
-        events,
-        vec![
-            AcpEvent::AgentChunk("Hello ".to_string()),
-            AcpEvent::AgentChunk("world".to_string()),
-        ]
+    assert_eq!(final_md_text(&events), "Hello world");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AcpEvent::AssistantMarkdown { complete: true, .. })),
+        "complete markdown tree emitted: {events:?}"
     );
     drop(client);
     drop(rt);
@@ -339,10 +367,9 @@ fn acp_missing_mcp_server_is_typed_and_spawns_nothing() {
     let rt = runtime();
     let client = AcpClient::new(rt.handle(), fake_def("stream", &log, 0), cfg);
     assert!(client.prompt("hello"));
-    match client.recv_timeout(Duration::from_secs(10)) {
-        Ok(AcpEvent::AgentError { code }) => assert_eq!(code, "missing_mcp_server"),
-        other => panic!("expected missing_mcp_server event, got {other:?}"),
-    }
+    let (code, reason) = recv_error(&client);
+    assert_eq!(code, "missing_mcp_server");
+    assert_eq!(reason, None);
     assert!(
         log_lines(&log).is_empty(),
         "no process spawned on missing lume-mcp"
@@ -364,10 +391,14 @@ fn acp_crash_mid_turn_reports_agent_exited() {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !saw_exit {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(AcpEvent::AgentChunk(text)) => {
-                assert_eq!(text, "partial ");
+            Ok(AcpEvent::AssistantMarkdown {
+                nodes, complete, ..
+            }) => {
+                let _ = complete;
+                assert_eq!(crate::acp::markdown::plain_text_of(&nodes), "partial");
                 saw_chunk = true;
             }
+            Ok(AcpEvent::StartingPhase { .. }) => {}
             Ok(AcpEvent::AgentExited { code }) => {
                 assert_eq!(code, "connection_lost");
                 saw_exit = true;
@@ -467,22 +498,20 @@ fn acp_prompt_error_live_agent_keeps_session() {
         test_config(&dir),
     );
     assert!(client.prompt("first"));
-    match client.recv_timeout(Duration::from_secs(15)) {
-        Ok(AcpEvent::AgentError { code }) => {
-            assert_eq!(code, "agent_error_-32000");
-            assert!(!code.contains("SECRET"));
-        }
-        other => panic!("expected AgentError agent_error_-32000, got {other:?}"),
-    }
+    let (code, reason) = recv_error(&client);
+    assert_eq!(code, "agent_error_-32000");
+    assert!(!code.contains("SECRET"));
+    // The agent's own reason only, sanitized; no SDK wrapper text.
+    assert_eq!(reason.as_deref(), Some("SECRET-LEAK authentication failed"));
     // The session keeps accepting prompts.
     assert!(client.prompt("second"));
     let events = wait_for(&client, Duration::from_secs(15));
-    assert_eq!(
-        events,
-        vec![
-            AcpEvent::AgentChunk("Hello ".to_string()),
-            AcpEvent::AgentChunk("world".to_string()),
-        ]
+    assert_eq!(final_md_text(&events), "Hello world");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AcpEvent::AssistantMarkdown { complete: true, .. })),
+        "complete markdown tree emitted: {events:?}"
     );
     drop(client);
     drop(rt);
@@ -533,17 +562,27 @@ fn acp_flood_backpressure_delivers_every_chunk_in_order() {
     // Slow reader: the channel fills and the task applies backpressure
     // instead of dropping; queue size stays bounded by the capacity.
     std::thread::sleep(Duration::from_secs(1));
-    let mut chunks: Vec<String> = Vec::new();
+    let mut chunks: Vec<(String, bool)> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(AcpEvent::AgentChunk(text)) => chunks.push(text),
+            Ok(AcpEvent::AssistantMarkdown {
+                nodes, complete, ..
+            }) => chunks.push((crate::acp::markdown::plain_text_of(&nodes), complete)),
+            Ok(AcpEvent::StartingPhase { .. }) => {}
             Ok(AcpEvent::TurnFinished { .. }) => break,
-            other => panic!("unexpected {other:?} after {} chunks", chunks.len()),
+            other => panic!(
+                "unexpected {other:?} after {} markdown events",
+                chunks.len()
+            ),
         }
     }
-    let expected: Vec<String> = (0..2000).map(|i| i.to_string()).collect();
-    assert_eq!(chunks, expected, "every chunk delivered in order");
+    // Coalesced by ~100 ms batches; the final complete tree carries
+    // every chunk's text in order.
+    let expected: String = (0..2000).map(|i| i.to_string()).collect();
+    let (final_text, final_complete) = chunks.last().expect("markdown emitted");
+    assert!(final_complete, "last markdown event is complete");
+    assert_eq!(final_text, &expected, "every chunk delivered in order");
     drop(client);
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
@@ -627,10 +666,9 @@ fn acp_prespawn_error_revokes_conversation_and_ends_client() {
     let client = AcpClient::new(rt.handle(), fake_def("stream", &log, 0), cfg);
     let conversation = client.conversation().unwrap();
     assert!(client.prompt("hello"));
-    match client.recv_timeout(Duration::from_secs(10)) {
-        Ok(AcpEvent::AgentError { code }) => assert_eq!(code, "missing_mcp_server"),
-        other => panic!("expected missing_mcp_server, got {other:?}"),
-    }
+    let (code, reason) = recv_error(&client);
+    assert_eq!(code, "missing_mcp_server");
+    assert_eq!(reason, None);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if client.is_ended() {
@@ -942,8 +980,8 @@ fn acp_stop_during_ignore_cancel_following_prompt_completes() {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(AcpEvent::AgentChunk(text)) => {
-                assert_eq!(text, "working ");
+            Ok(AcpEvent::AssistantMarkdown { nodes, .. }) => {
+                assert_eq!(crate::acp::markdown::plain_text_of(&nodes), "working");
                 break;
             }
             Ok(_) => {}
@@ -1021,8 +1059,8 @@ fn wait_chunk(client: &AcpClient, expect: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(AcpEvent::AgentChunk(text)) => {
-                assert_eq!(text, expect);
+            Ok(AcpEvent::AssistantMarkdown { nodes, .. }) => {
+                assert_eq!(crate::acp::markdown::plain_text_of(&nodes), expect);
                 return;
             }
             Ok(_) => {}
@@ -1043,7 +1081,7 @@ fn acp_cooperative_cancel_turn_stopped_session_continues() {
     let client = AcpClient::new(rt.handle(), fake_def("cooperative-cancel", &log, 0), cfg);
     let conversation = client.conversation().unwrap();
     assert!(client.prompt("first"));
-    wait_chunk(&client, "partial ");
+    wait_chunk(&client, "partial");
     assert!(client.cancel_turn());
     // Second press while stopping: harmless, must not poison anything.
     assert!(client.cancel_turn());
@@ -1105,7 +1143,7 @@ fn acp_ignore_cancel_escalation_kills_group() {
     let rt = runtime();
     let client = AcpClient::new(rt.handle(), fake_def("ignore-cancel-die", &log, 0), cfg);
     assert!(client.prompt("first"));
-    wait_chunk(&client, "working ");
+    wait_chunk(&client, "working");
     let pid = client.pid().expect("spawned");
     assert!(client.cancel_turn());
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1346,7 +1384,9 @@ fn isolation_probe() {
             processes.extend(descendants(pid));
         }
         match client.recv_timeout(Duration::from_millis(200)) {
-            Ok(AcpEvent::AgentChunk(chunk)) => text.push_str(&chunk),
+            Ok(AcpEvent::AssistantMarkdown { nodes, .. }) => {
+                text = crate::acp::markdown::plain_text_of(&nodes);
+            }
             Ok(event) => break event,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(e) => panic!("event channel closed: {e}"),

@@ -4890,7 +4890,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(AcpEvent::AgentChunk(t)) if t == "working " => break,
+                Ok(AcpEvent::AssistantMarkdown { nodes, .. })
+                    if crate::acp::markdown::plain_text_of(&nodes) == "working" =>
+                {
+                    break;
+                }
                 Ok(_) => {}
                 Err(e) => panic!("{e:?}"),
             }
