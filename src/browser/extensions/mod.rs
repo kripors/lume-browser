@@ -595,6 +595,9 @@ fn load(id: &'static str, dir: &Path) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    if let Err(e) = install::remove_worker_sockets(dir) {
+        tracing::warn!("extension {id} may hang: {e}");
+    }
     let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
     let done = RcBlock::new(move |extension: *mut WKWebExtension, error: *mut NSError| {
         let result = match unsafe { extension.as_ref() } {

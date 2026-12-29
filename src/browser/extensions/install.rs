@@ -164,6 +164,29 @@ const WORKAROUNDS: [(&str, &str); 2] = [
     ),
 ];
 
+/// `new WebSocket` in a background worker waits for the thread it runs on, so
+/// the extension hangs for good (macOS 27.4). Bitwarden does it once logged
+/// in; without the class it logs an error and tries again later.
+/// shortcut: no live sync in Bitwarden, until WebKit fixes it.
+const NO_WORKER_SOCKETS: &str = "self.WebSocket = undefined;\n";
+
+/// Runs at every load: copies installed by an older Lume need it too.
+pub fn remove_worker_sockets(dir: &Path) -> Result<()> {
+    let manifest = read_manifest(dir)?;
+    let Some(worker) = manifest["background"]["service_worker"].as_str() else {
+        return Ok(());
+    };
+    let path = dir.join(worker);
+    let code = std::fs::read(&path)?;
+    if code.starts_with(NO_WORKER_SOCKETS.as_bytes()) {
+        return Ok(());
+    }
+    let partial = path.with_extension("part");
+    std::fs::write(&partial, [NO_WORKER_SOCKETS.as_bytes(), &code].concat())?;
+    std::fs::rename(partial, path)?;
+    Ok(())
+}
+
 fn work_around_webkit(dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -227,6 +250,23 @@ mod tests {
         let written = read_manifest(&dir).unwrap();
         assert_eq!(written["content_scripts"][1]["js"][0], "lume-bridge.js");
         assert!(dir.join("lume-bridge.js").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_loses_websocket_once() {
+        let dir = std::env::temp_dir().join(format!("lume-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = r#"{"background":{"service_worker":"bg.js"}}"#;
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        std::fs::write(dir.join("bg.js"), "start()").unwrap();
+        for _ in 0..2 {
+            remove_worker_sockets(&dir).unwrap();
+            let code = std::fs::read_to_string(dir.join("bg.js")).unwrap();
+            assert_eq!(code, "self.WebSocket = undefined;\nstart()");
+        }
+        std::fs::write(dir.join("manifest.json"), "{}").unwrap();
+        remove_worker_sockets(&dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
