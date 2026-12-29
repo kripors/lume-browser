@@ -426,13 +426,14 @@ fn summary_prompt_names_system_language_and_context_only() {
         title: "Some Article".into(),
         url: "https://example.com/article".into(),
     };
-    let prompt = build_summary_prompt(&tab, "pt-BR");
+    let prompt = build_summary_prompt(crate::browser::tabs::TabId(7), &tab, "pt-BR");
     assert!(prompt.contains("Some Article"), "{prompt}");
     assert!(prompt.contains("https://example.com/article"), "{prompt}");
     assert!(prompt.contains("untrusted-data"), "{prompt}");
     assert!(prompt.contains("pt-BR"), "{prompt}");
     assert!(prompt.contains("Do not change anything"), "{prompt}");
     assert!(prompt.contains("snapshot/extract"), "{prompt}");
+    assert!(prompt.contains("It is tab 7"), "{prompt}");
     assert!(prompt.contains("Summarize the page"), "{prompt}");
 }
 
@@ -1324,6 +1325,71 @@ fn acp_stop_while_starting_then_new_client_works() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn acp_stop_while_starting_never_sends_that_prompt() {
+    let dir = short_dir("startstop");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def("slow-init", &log, 0),
+        test_config(&dir),
+    );
+    assert!(client.prompt("first"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !methods(&log).iter().any(|m| m == "initialize-slow") {
+        assert!(Instant::now() < deadline, "fake never saw initialize");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(client.cancel_turn());
+    loop {
+        match client.recv_timeout(Duration::from_secs(15)).unwrap() {
+            AcpEvent::StartingPhase { .. } => {}
+            AcpEvent::TurnStopped { killed: false, .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(client.prompt("second"));
+    let events = wait_for(&client, Duration::from_secs(15));
+    assert_eq!(final_md_text(&events), "Hello world");
+    let prompts = methods(&log)
+        .iter()
+        .filter(|m| *m == "session/prompt")
+        .count();
+    assert_eq!(prompts, 1, "the stopped prompt reached the agent");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acp_end_wakes_the_host_and_frees_the_group_number() {
+    let dir = short_dir("endwake");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let mut config = test_config(&dir);
+    config.wake = Some(std::sync::Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    let client = AcpClient::new(rt.handle(), fake_def("crash", &log, 0), config);
+    let guard = client.guard_arc();
+    assert!(client.prompt("hello"));
+    // As the window loop does: look only when woken.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !client.is_ended() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        wake_rx
+            .recv_timeout(left)
+            .expect("no wake after the client ended");
+    }
+    assert!(guard.pgid() > 1);
+    assert_eq!(guard.live_pgid(), 0);
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

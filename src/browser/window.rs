@@ -3284,36 +3284,22 @@ impl Shared {
         prompt_text: String,
         kind: super::bridge::TurnKind,
     ) -> bool {
-        let mut client = {
+        // An ended client leaves here, with its events shown and its
+        // unanswered prompts already on a new process.
+        self.drain_acp_events();
+        let existing = {
             let mut state = self.0.lock().unwrap();
             state.agent_picker.cancel_pending();
-            match state.acp_client.take() {
-                Some(existing) if !existing.is_ended() => Some(existing),
-                other => {
-                    state.acp_client_agent = None;
-                    drop(other);
-                    None
-                }
-            }
+            state.acp_client.take()
         };
-        let mut sent = false;
-        for _ in 0..2 {
-            if client.is_none() {
-                client = self.make_acp_client(hub, socket, runtime, window_arc.clone());
-                if client.is_none() {
-                    break;
-                }
-            }
-            if client
-                .as_ref()
-                .unwrap()
-                .prompt_kind(prompt_text.clone(), kind)
-            {
-                sent = true;
-                break;
-            }
-            client = None;
+        let client =
+            existing.or_else(|| self.make_acp_client(hub, socket, runtime, window_arc.clone()));
+        // Refused only while the process is ending. The prompt still
+        // counts as sent: the drain that follows the end relaunches it.
+        if let Some(client) = &client {
+            client.prompt_kind(prompt_text.clone(), kind);
         }
+        let sent = client.is_some();
         let fresh_line = if sent {
             let mut state = self.0.lock().unwrap();
             state.acp_runs.on_send(prompt_text, kind);
@@ -3405,23 +3391,24 @@ impl Shared {
             return;
         }
         let chip = self.chip_label();
-        let (hub, socket, runtime, window_arc, context) = {
+        let (hub, socket, runtime, window_arc, tab, context) = {
             let state = self.0.lock().unwrap();
             if state.kind == WindowKind::Private {
                 return;
             }
-            let context = match state.model.active_tab() {
-                Some(tab) => ActiveTabContext::Normal {
-                    title: tab.title.clone(),
-                    url: tab.url.clone(),
-                },
-                None => return,
+            let Some(tab) = state.model.active_tab() else {
+                return;
+            };
+            let context = ActiveTabContext::Normal {
+                title: tab.title.clone(),
+                url: tab.url.clone(),
             };
             (
                 state.bridge_hub.clone(),
                 state.bridge_socket.clone(),
                 state.runtime.clone(),
                 state.window.clone(),
+                tab.id,
                 context,
             )
         };
@@ -3430,7 +3417,7 @@ impl Shared {
         };
         let chip_label = chip.unwrap_or_else(|| "No page attached".into());
         self.0.lock().unwrap().agent_picker.has_messages = true;
-        let prompt_text = build_summary_prompt(&context, &system_language());
+        let prompt_text = build_summary_prompt(tab, &context, &system_language());
         let was_open = self.0.lock().unwrap().panel_open;
         if !was_open {
             self.toggle_panel_from(

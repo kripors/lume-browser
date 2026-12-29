@@ -182,10 +182,15 @@ pub fn build_prompt(user_text: &str, tab: &ActiveTabContext) -> String {
 /// Summary prompt (ACP-06): the D-04 block for the active tab plus a
 /// read-only instruction naming the system language. Page content is
 /// never put in the prompt; the agent reads the page with the tools.
-pub fn build_summary_prompt(tab: &ActiveTabContext, system_language: &str) -> String {
-    let context = build_prompt("", tab);
+pub fn build_summary_prompt(
+    tab: crate::browser::tabs::TabId,
+    context: &ActiveTabContext,
+    system_language: &str,
+) -> String {
+    let context = build_prompt("", context);
+    let tab = tab.0;
     format!(
-        "{context}Summarize the page identified above for the user, in the user's system language ({system_language}). Read it with the snapshot/extract tools. Do not change anything on the page. Keep it concise."
+        "{context}Summarize the page identified above for the user, in the user's system language ({system_language}). It is tab {tab}: read it with the snapshot/extract tools and pass that tab id. Do not change anything on the page. Keep it concise."
     )
 }
 
@@ -397,6 +402,13 @@ impl ProcessGroupGuard {
 
     pub fn pgid(&self) -> i32 {
         self.state.lock().unwrap().pgid
+    }
+
+    /// The group while Lume may still signal it; 0 once it was killed
+    /// or reaped, because the system can reuse the number.
+    pub fn live_pgid(&self) -> i32 {
+        let state = self.state.lock().unwrap();
+        if state.fired { 0 } else { state.pgid }
     }
 
     /// Begin graceful shutdown: the task owns signalling now.
@@ -1076,6 +1088,7 @@ async fn run_client(
         (Some(hub), Some(conversation)) => Some((hub.clone(), conversation)),
         _ => None,
     };
+    let host = events.clone();
     run_client_inner(
         def,
         config,
@@ -1093,6 +1106,9 @@ async fn run_client(
     if let Some((hub, conversation)) = revoke_target {
         hub.revoke_full(conversation);
     }
+    // The last event came before the process was gone: without this the
+    // host would not look again until something else happens.
+    host.wake();
 }
 
 #[allow(clippy::too_many_arguments)] // one Arc per shared client state
@@ -1429,6 +1445,19 @@ async fn run_client_inner(
                         None => return Ok(()),
                     }
                 };
+                // Stop pressed while starting applies to this prompt: it
+                // is never sent. A cancel sent before it would be ignored.
+                if std::mem::take(&mut pending_cancel) {
+                    send_reliable_async(
+                        &tx_main,
+                        AcpEvent::TurnStopped {
+                            seq: 0,
+                            killed: false,
+                        },
+                    )
+                    .await;
+                    continue;
+                }
                 let turn = match &turn_hub {
                     Some((hub, conversation)) => match hub.begin_turn(*conversation, kind) {
                         Ok(n) => Some(n),
@@ -1454,19 +1483,8 @@ async fn run_client_inner(
                     // sent, cleared when it resolves (below / Stop).
                     hub.set_summary_flag(*conversation, true);
                 }
-                // Stop pressed while starting (before this turn existed)
-                // applies to this prompt instead of vanishing.
                 let mut cancel_req = false;
                 let mut cancel_deadline: Option<tokio::time::Instant> = None;
-                if pending_cancel {
-                    pending_cancel = false;
-                    cancel_req = true;
-                    cancel_deadline = Some(tokio::time::Instant::now() + cancel_escalation);
-                    if let (Some((hub, conversation)), Some(_n)) = (&turn_hub, turn) {
-                        hub.clear_turn_on_stop(*conversation);
-                    }
-                    let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
-                }
                 // Text that trailed in after the previous turn ended.
                 *accum_main.lock().unwrap() = ChunkAccum::default();
                 let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);

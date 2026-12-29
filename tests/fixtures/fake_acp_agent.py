@@ -25,6 +25,7 @@ Modes (--mode or FAKE_ACP_MODE):
   grandchild-mcp    grandchild plus a live lume-mcp child in the group
   prompt-error      first prompt gets a JSON-RPC error, later prompts stream
   hang-init         never answer initialize (stays pending)
+  slow-init         answer initialize after 1 s, then stream
   flood             emit 2000 chunks then end_turn
   crash-grandchild  spawn a grandchild then exit without answering
   stubborn          stream, then ignore stdin EOF and SIGTERM
@@ -319,6 +320,9 @@ def main():
         if method == "initialize" and MODE == "hang-init":
             log("method", method="initialize-hang")
             continue
+        if method == "initialize" and MODE == "slow-init":
+            log("method", method="initialize-slow")
+            time.sleep(1)
         if method == "initialize" and MODE == "exit-init":
             log("method", method="initialize-exit")
             os._exit(1)
@@ -537,7 +541,7 @@ def handle_prompt(req_id, session_id):
         for i in range(2000):
             send_chunk(session_id, str(i))
         send_result(req_id, {"stopReason": "end_turn"})
-    elif MODE in ("stream", "stubborn"):
+    elif MODE in ("stream", "stubborn", "slow-init"):
         send_chunk(session_id, "Hello ")
         send_chunk(session_id, "world")
         send_result(req_id, {"stopReason": "end_turn"})

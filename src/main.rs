@@ -257,7 +257,7 @@ fn main() -> Result<()> {
             // the process dies, every pipe/socket closes, and agents
             // exit on stdin EOF (kill -9 evidence: groups empty).
             let guards: Vec<_> = windows.iter().filter_map(|w| w.agent_guard()).collect();
-            let pgids: Vec<i32> = guards.iter().map(|g| g.pgid()).collect();
+            let pgids: Vec<i32> = guards.iter().map(|g| g.live_pgid()).collect();
             crate::acp::client::terminate_groups_sync(
                 &pgids,
                 std::time::Duration::from_millis(500),

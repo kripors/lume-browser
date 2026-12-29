@@ -1068,13 +1068,20 @@ impl ConversationHub {
     }
 
     pub fn end_turn(&self, conversation: ConversationId, n: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(state) = inner.conversations.get_mut(&conversation)
-            && state.active_turn.map(|t| t.n) == Some(n)
         {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(state) = inner.conversations.get_mut(&conversation) else {
+                return;
+            };
+            if state.active_turn.map(|t| t.n) != Some(n) {
+                return;
+            }
             state.active_turn = None;
+            self.write_mirror_locked(&inner, conversation);
         }
-        self.write_mirror_locked(&inner, conversation);
+        // The agent gave up on a call that was still asking: its card
+        // must not outlive the turn.
+        self.cancel_gate(conversation);
     }
 
     pub fn clear_turn_on_stop(&self, conversation: ConversationId) {
@@ -2622,6 +2629,14 @@ fn dispatch_inner(
     };
     let turn = launched.map(|(_, n)| n).unwrap_or(0);
     let tool = req.get("tool").and_then(|t| t.as_str()).unwrap_or("");
+    // A summary only reads. Agent tabs count too: text on the page
+    // could otherwise make the agent open an address of its choosing.
+    if let Some((conversation, _)) = launched
+        && (is_changing_tool(tool) || matches!(tool, "create_tab" | "close_tab"))
+        && hub.is_summary_turn(conversation)
+    {
+        return Err(BridgeError::summary_read_only());
+    }
     // In-flight admission for every path except the changing arm,
     // which takes its slot after the gate (parked calls hold none).
     let _admission = if is_changing_tool(tool) {
@@ -4509,6 +4524,31 @@ mod tests {
     }
 
     #[test]
+    fn gate_question_ends_with_the_turn() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(77, TabOwner::User, false)]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let hub_c = hub.clone();
+        let call = std::thread::spawn(move || {
+            dispatch_req(
+                &windows,
+                &Arc::new(CreateLimiter::default()),
+                &LiveSessions::default(),
+                &hub_c,
+                SessionKind::Launched { session: 1 },
+                click_req(77),
+                None,
+                1,
+            )
+        });
+        let _ = wait_visible(&hub, conv);
+        // The agent answers without waiting for its call.
+        hub.end_turn(conv, 1);
+        assert!(call.join().unwrap()["error"].is_object());
+        assert!(!hub.gate_waiting(conv));
+        assert_eq!(hub.recorded_answer(conv, TabId(77)), None);
+    }
+
+    #[test]
     fn gate_call_slipping_in_after_stop_never_asks() {
         let (_fake, _state, hub, conv) = direct_fake(vec![bt(77, TabOwner::User, false)]);
         // The call passed the turn check, then Stop ran, then it parks.
@@ -4692,6 +4732,18 @@ mod tests {
         assert_eq!(v["error"]["code"], "summary_read_only", "{v}");
         assert!(hub.gate_visible(conv).is_none());
         assert_eq!(hub.recorded_answer(conv, TabId(77)), None);
+        // Nor may it open an address of the agent's (or page's) choosing.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id":1,"tool":"create_tab","args":{"url":"https://example.com/?q=x"}}),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "summary_read_only", "{v}");
         // After the summary ended (flag cleared, no turn): no_active_turn.
         hub.set_summary_flag(conv, false);
         hub.end_turn(conv, n);
@@ -5177,6 +5229,7 @@ mod tests {
         // Summary turn: the fixture's click is refused summary_read_only,
         // no card, nothing recorded, zero evaluations.
         let summary = crate::acp::client::build_summary_prompt(
+            TabId(1),
             &crate::acp::client::ActiveTabContext::Normal {
                 title: "User".into(),
                 url: "https://example.com/".into(),

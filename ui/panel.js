@@ -1056,7 +1056,7 @@ inputEl.addEventListener("keydown", (e) => {
     // IME confirmation Enter must never send.
     if (imeActive) return;
     e.preventDefault();
-    if (!running || stopping) sendMessage();
+    if (!running) sendMessage();
   }
   // Esc here is handled by the document-level priority handler
   // (IME → switch bar → card → close), draft kept either way.
