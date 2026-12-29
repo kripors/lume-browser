@@ -799,7 +799,7 @@ fn agent_def_for_window() -> crate::acp::agent::AgentDef {
     if let Ok(path) = std::env::var("LUME_ACP_FAKE")
         && std::path::Path::new(&path).is_absolute()
     {
-        return crate::acp::agent::env_fake_agent_def(&path);
+        return crate::acp::agent::env_fake_agent_def(&path, &crate::acp::agent::claude_code());
     }
     #[allow(unreachable_code)]
     crate::acp::agent::claude_code()
@@ -3254,6 +3254,8 @@ impl Shared {
                 hub: Some(hub.clone()),
                 wake,
                 cancel_escalation: Duration::from_secs(5),
+                codex_user_servers: None,
+                app_data_dir: None,
             },
         ))
     }
@@ -3426,6 +3428,10 @@ impl Shared {
                 AcpEvent::TurnStopped { killed, .. } => {
                     super::panel_ipc::PanelEvent::TurnStopped { killed }
                 }
+                AcpEvent::SystemLine { text, .. } => super::panel_ipc::PanelEvent::SystemLine {
+                    text,
+                    allow_line_id: None,
+                },
                 AcpEvent::AgentError { .. } | AcpEvent::AgentExited { .. } => {
                     unreachable!("handled above")
                 }

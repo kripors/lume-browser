@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::agent::{
-    AcpError, AgentDef, PermissionRule, SessionParams, claude_session_options, nvm_bin_dirs,
+    AcpError, AgentDef, PermissionRule, SessionParams, claude_session_options, codex,
+    codex_config_json, codex_user_server_names, nvm_bin_dirs, opencode,
 };
 use super::client::{
     AcpClient, AcpConfig, AcpEvent, ActiveTabContext, build_prompt, build_summary_prompt,
@@ -64,6 +65,7 @@ fn fake_def(mode: &str, log_path: &Path, delay_ms: u64) -> AgentDef {
         env: no_env,
         session_options: claude_session_options,
         permission_rule: PermissionRule::ClaudeNamePrefix,
+        supports_model_fallback: false,
     }
 }
 
@@ -76,6 +78,10 @@ fn test_config(dir: &Path) -> AcpConfig {
         hub: None,
         wake: None,
         cancel_escalation: Duration::from_secs(5),
+        // Tests never read the real ~/.codex/config.toml or write the
+        // real app-data dir; per-test overrides replace these.
+        codex_user_servers: Some(Vec::new()),
+        app_data_dir: Some(dir.join("appdata")),
     }
 }
 
@@ -356,6 +362,8 @@ fn acp_missing_mcp_server_is_typed_and_spawns_nothing() {
         lume_mcp_path: dir.join("missing-lume-mcp"),
         bridge_socket: dir.join("bridge.sock"),
         bridge_token: "tok".to_string(),
+        codex_user_servers: Some(Vec::new()),
+        opencode_config_dir: dir.join("appdata/opencode-config"),
     };
     assert_eq!(
         claude_session_options(&params).err(),
@@ -1414,6 +1422,8 @@ fn isolation_probe() {
             hub: None,
             wake: None,
             cancel_escalation: Duration::from_secs(5),
+            codex_user_servers: None,
+            app_data_dir: None,
         },
     );
     assert!(client.prompt(format!(
@@ -1461,4 +1471,368 @@ fn isolation_probe() {
             "unexpected process: {command}"
         );
     }
+}
+
+fn fake_def_with(mode: &str, log_path: &Path, base: AgentDef) -> AgentDef {
+    let mut def = base;
+    let fixture = fake_agent_path();
+    def.command = vec![
+        fixture.to_string_lossy().into_owned(),
+        "--mode".to_string(),
+        mode.to_string(),
+        "--log".to_string(),
+        log_path.to_string_lossy().into_owned(),
+        "--delay-ms".to_string(),
+        "0".to_string(),
+    ];
+    def.needed_binaries = Vec::new();
+    def
+}
+
+#[test]
+fn agent_registry_order_and_pins() {
+    let registry = super::agent::agent_registry();
+    let ids: Vec<&str> = registry.iter().map(|d| d.id).collect();
+    assert_eq!(ids, ["claude", "codex", "opencode"]);
+    let names: Vec<&str> = registry.iter().map(|d| d.display_name).collect();
+    assert_eq!(names, ["Claude Code", "Codex", "opencode"]);
+    assert_eq!(
+        registry[1].command,
+        ["npx", "-y", "@agentclientprotocol/codex-acp@2.18.0"]
+    );
+    assert_eq!(registry[1].needed_binaries, ["npx", "node"]);
+    assert_eq!(registry[2].command, ["opencode", "acp"]);
+    assert_eq!(registry[2].needed_binaries, ["opencode"]);
+    assert!(registry[1].supports_model_fallback);
+    assert!(!registry[0].supports_model_fallback);
+    assert!(!registry[2].supports_model_fallback);
+}
+
+#[test]
+fn codex_config_json_recipe_key_for_key() {
+    let value: Value = serde_json::from_str(&codex_config_json(&[
+        "alpha".to_string(),
+        "my.server".to_string(),
+    ]))
+    .unwrap();
+    assert_eq!(value["approval_policy"], "on-request");
+    assert_ne!(value["approval_policy"], "never");
+    assert_eq!(value["sandbox_mode"], "read-only");
+    assert_eq!(value["web_search"], "disabled");
+    assert_eq!(value["project_doc_max_bytes"], 0);
+    assert_eq!(value["tools"]["view_image"], false);
+    assert_eq!(super::agent::CODEX_FEATURES_OFF.len(), 28);
+    for feature in super::agent::CODEX_FEATURES_OFF {
+        assert_eq!(value["features"][feature], false, "{feature}");
+    }
+    assert_eq!(value["mcp_servers"]["alpha"]["enabled"], false);
+    assert_eq!(value["mcp_servers"]["my.server"]["enabled"], false);
+    let servers = value["mcp_servers"].as_object().unwrap();
+    assert_eq!(servers.len(), 2, "exactly the named servers: {servers:?}");
+}
+
+#[test]
+fn codex_user_server_names_parses_names_only() {
+    let dir = short_dir("codexnames");
+    let write = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let secret = "SECRET-VALUE-DO-NOT-LEAK";
+    let basic = write(
+        "basic.toml",
+        &format!(
+            "[mcp_servers.alpha]\ncommand = \"x\"\nargs = [\"{secret}\"]\n\
+             [mcp_servers.beta.env]\nFOO = \"{secret}\"\n\
+             [mcp_servers.\"my.server\"] # trailing comment\n\
+             [mcp_servers.'literal name']\n\
+             [[mcp_servers.arrayed]]\n[mcp_servers]\n[other]\nx = 1\n"
+        ),
+    );
+    let names = codex_user_server_names(&basic).expect("parseable");
+    assert_eq!(
+        names,
+        ["alpha", "beta", "my.server", "literal name", "arrayed"]
+    );
+    assert!(
+        !names.iter().any(|n| n.contains(secret)),
+        "values never returned: {names:?}"
+    );
+    // Dotted assignment + inline table at the root only.
+    let dotted = write(
+        "dotted.toml",
+        "mcp_servers.one = { command = \"x\" }\nmcp_servers.two.env = {}\n\
+         mcp_servers = { three = {}, \"four.deep\" = { command = \"y\" } }\n\
+         [profile]\nmcp_servers.ignored = {}\n",
+    );
+    assert_eq!(
+        codex_user_server_names(&dotted),
+        Some(vec![
+            "one".into(),
+            "two".into(),
+            "three".into(),
+            "four.deep".into()
+        ])
+    );
+    // CRLF + comments.
+    let crlf = write(
+        "crlf.toml",
+        "# hi\r\n[mcp_servers.crlf] # yo\r\ncommand = \"{secret}\"\r\n",
+    );
+    assert_eq!(codex_user_server_names(&crlf), Some(vec!["crlf".into()]));
+    // Missing file = empty, never an error.
+    assert_eq!(
+        codex_user_server_names(&dir.join("absent.toml")),
+        Some(Vec::new())
+    );
+    // Malformed non-mcp content never panics and yields no names.
+    let junk = write("junk.toml", "not toml at all\n= = =\n[mcp_servers\n");
+    // The unterminated mcp_servers header fails closed (None), never empty-ok.
+    assert_eq!(codex_user_server_names(&junk), None);
+    let junk2 = write("junk2.toml", "not toml at all\n= = =\n");
+    assert_eq!(codex_user_server_names(&junk2), Some(Vec::new()));
+    // Unreadable (a directory) fails closed.
+    assert_eq!(codex_user_server_names(&dir), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_user_server_names_huge_file_fails_closed() {
+    let dir = short_dir("codexhuge");
+    let path = dir.join("huge.toml");
+    let mut body = String::from("# pad\n");
+    while body.len() <= (1 << 20) {
+        body.push_str(&"x".repeat(4096));
+        body.push('\n');
+    }
+    std::fs::write(&path, body).unwrap();
+    assert_eq!(codex_user_server_names(&path), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opencode_env_deny_all_first_and_lume_config_dir() {
+    let dir = short_dir("ocenv");
+    let params = SessionParams {
+        cwd: dir.join("work"),
+        lume_mcp_path: dir.join("lume-mcp"),
+        bridge_socket: dir.join("s.sock"),
+        bridge_token: "t".into(),
+        codex_user_servers: Some(Vec::new()),
+        opencode_config_dir: dir.join("appdata").join("lume").join("opencode-config"),
+    };
+    let env: std::collections::HashMap<String, String> =
+        (opencode().env)(&params).into_iter().collect();
+    let content: Value = serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+    let permissions = content["permissions"].as_array().unwrap();
+    assert_eq!(permissions.len(), 2);
+    assert_eq!(permissions[0]["action"], "*");
+    assert_eq!(permissions[0]["effect"], "deny");
+    assert_eq!(permissions[1]["action"], "lume_*");
+    assert_eq!(permissions[1]["effect"], "allow");
+    assert_eq!(
+        env["XDG_CONFIG_HOME"],
+        dir.join("appdata/lume/opencode-config").to_string_lossy()
+    );
+    assert!(
+        !env.contains_key("HOME"),
+        "HOME stays inherited (real), never overridden"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fake_codex_shape_model_fallback_and_permissions() {
+    let dir = short_dir("codexshape");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let mut cfg = test_config(&dir);
+    cfg.codex_user_servers = Some(vec!["srv1".to_string(), "srv2".to_string()]);
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def_with("codex-shape", &log, codex()),
+        cfg,
+    );
+    assert!(client.prompt("hello"));
+    let events = wait_for(&client, Duration::from_secs(20));
+    assert_eq!(final_md_text(&events), "fallback ok");
+    let lines: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            AcpEvent::SystemLine { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        ["Codex can't use gpt-bad with your account. Using gpt-good."]
+    );
+    // set_config_option: mode read-only first, then the model fallback.
+    let sets: Vec<Value> = log_events(&log, "method")
+        .into_iter()
+        .filter(|v| v["method"] == "session/set_config_option")
+        .collect();
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert_eq!(sets[0]["params"]["configId"], "mode");
+    assert_eq!(sets[0]["params"]["value"], "read-only");
+    assert_eq!(sets[1]["params"]["configId"], "model");
+    assert_eq!(sets[1]["params"]["value"], "gpt-good");
+    // The prompt was retried exactly once with the same text.
+    let prompts = log_events(&log, "prompt");
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    // Permission outcomes by rule: lume allowed once, other + edit cancelled.
+    let outcomes = log_events(&log, "permission_outcome");
+    let by_label: std::collections::HashMap<&str, &Value> = outcomes
+        .iter()
+        .map(|v| (v["label"].as_str().unwrap(), &v["result"]))
+        .collect();
+    assert_eq!(by_label["codex-lume"]["outcome"]["outcome"], "selected");
+    assert_eq!(by_label["codex-lume"]["outcome"]["optionId"], "once-x");
+    assert_eq!(by_label["codex-other"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(by_label["codex-edit"]["outcome"]["outcome"], "cancelled");
+    // Spawn-env recipe captured by the fake (values, not just wiring).
+    let spawn = log_events(&log, "spawn");
+    assert_eq!(spawn.len(), 1);
+    let codex_env: Value =
+        serde_json::from_str(spawn[0]["env"]["CODEX_CONFIG"].as_str().unwrap()).unwrap();
+    assert_eq!(codex_env["approval_policy"], "on-request");
+    assert_ne!(codex_env["approval_policy"], "never");
+    assert_eq!(codex_env["mcp_servers"]["srv1"]["enabled"], false);
+    assert_eq!(codex_env["mcp_servers"]["srv2"]["enabled"], false);
+    assert_eq!(codex_env["features"]["shell_tool"], false);
+    assert_eq!(
+        spawn[0]["env"]["HOME"],
+        serde_json::Value::String(std::env::var("HOME").unwrap_or_default())
+    );
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fake_codex_model_fallback_gives_up_after_one_retry() {
+    let dir = short_dir("codexfail");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def_with("codex-model-fail", &log, codex()),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match client.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AcpEvent::AgentError { code, .. }) => {
+                assert!(code.starts_with("agent_error_"), "{code}");
+                break;
+            }
+            Ok(AcpEvent::SystemLine { .. }) => continue,
+            Ok(AcpEvent::StartingPhase { .. }) => continue,
+            other => panic!("expected AgentError after one fallback, got {other:?}"),
+        }
+    }
+    let prompts = log_events(&log, "prompt");
+    assert_eq!(prompts.len(), 2, "exactly one retry: {prompts:?}");
+    let model_sets: Vec<Value> = log_events(&log, "method")
+        .into_iter()
+        .filter(|v| {
+            v["method"] == "session/set_config_option" && v["params"]["configId"] == "model"
+        })
+        .collect();
+    assert_eq!(model_sets.len(), 1, "{model_sets:?}");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fake_codex_shape_stop_during_fallback() {
+    let dir = short_dir("codexslow");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def_with("codex-shape-slow", &log, codex()),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    // Wait until the fallback set_config_option is in flight (the fake
+    // sleeps 1.2 s before answering it), then Stop.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let in_flight = log_events(&log, "method").iter().any(|v| {
+            v["method"] == "session/set_config_option" && v["params"]["configId"] == "model"
+        });
+        if in_flight {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fallback never started");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(client.cancel_turn());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut saw_stopped = false;
+    while Instant::now() < deadline && !saw_stopped {
+        match client.recv_timeout(Duration::from_millis(200)) {
+            Ok(AcpEvent::TurnStopped { killed: false, .. }) => saw_stopped = true,
+            Ok(AcpEvent::TurnFinished { .. }) => {
+                panic!("fallback retry ran to completion after Stop")
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(saw_stopped, "no TurnStopped after Stop during fallback");
+    assert!(
+        methods(&log).iter().any(|m| m == "session/cancel"),
+        "cancel reached the agent: {:?}",
+        methods(&log)
+    );
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fake_opencode_shape_permissions_and_env() {
+    let dir = short_dir("ocshape");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def_with("opencode-shape", &log, opencode()),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    let events = wait_for(&client, Duration::from_secs(20));
+    assert_eq!(final_md_text(&events), "opencode ok");
+    let outcomes = log_events(&log, "permission_outcome");
+    let by_label: std::collections::HashMap<&str, &Value> = outcomes
+        .iter()
+        .map(|v| (v["label"].as_str().unwrap(), &v["result"]))
+        .collect();
+    // Claude's rule never applies to opencode, and vice versa.
+    assert_eq!(
+        by_label["opencode-claude-shape"]["outcome"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(by_label["opencode-lume"]["outcome"]["outcome"], "selected");
+    assert_eq!(by_label["opencode-lume"]["outcome"]["optionId"], "once-x");
+    let spawn = log_events(&log, "spawn");
+    let content: Value =
+        serde_json::from_str(spawn[0]["env"]["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap();
+    assert_eq!(content["permissions"][0]["effect"], "deny");
+    assert_eq!(content["permissions"][1]["action"], "lume_*");
+    let xdg = dir.join("appdata/opencode-config");
+    assert_eq!(
+        spawn[0]["env"]["XDG_CONFIG_HOME"],
+        serde_json::Value::String(xdg.to_string_lossy().into_owned())
+    );
+    assert!(xdg.is_dir(), "Lume-owned config dir created at spawn");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
 }

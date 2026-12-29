@@ -8,6 +8,13 @@ Modes (--mode or FAKE_ACP_MODE):
   gate-user-click   click tab ids 1..6 in order (first user tab parks at the D-03 gate)
   summary-click     click user tab 1 on every prompt (summary-refusal / gate proofs)
   hostile-permission ask permission for a non-lume tool then a lume tool
+  codex-shape      permission shapes (lume/other/edit), modelNotFound
+                    on prompt 1, success after set_config_option
+  codex-shape-slow codex-shape with a delayed set_config_option reply
+  codex-model-fail modelNotFound on every prompt (fallback gives up)
+  opencode-shape   claude-shaped name cancelled, lume_ name allowed
+  auth-new-error   session/new fails -32000 Authentication required
+  exit-init        exit(1) on initialize without answering
   crash             emit one chunk then exit without answering the prompt
   ignore-cancel     emit one chunk and ignore session/cancel
   ignore-cancel-die ignore cancel, issue one late tool call, then hang
@@ -66,8 +73,11 @@ def send_result(req_id, result):
     send({"jsonrpc": "2.0", "id": req_id, "result": result})
 
 
-def send_error(req_id, code, message):
-    send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+def send_error(req_id, code, message, data=None):
+    error = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    send({"jsonrpc": "2.0", "id": req_id, "error": error})
 
 
 def read_message():
@@ -238,6 +248,35 @@ def request_permission(req_id, session_id, tool_call, options):
 
 mcp_servers = []
 
+config_state = {"model": "gpt-bad", "mode": "full-access"}
+
+
+def codex_config_options():
+    return [
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": config_state["mode"],
+            "options": [
+                {"value": "read-only", "name": "Read only"},
+                {"value": "full-access", "name": "Full access"},
+            ],
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": config_state["model"],
+            "options": [
+                {"value": "gpt-bad", "name": "Bad"},
+                {"value": "gpt-good", "name": "Good"},
+            ],
+        },
+    ]
+
 
 def main():
     global mcp_servers
@@ -249,6 +288,15 @@ def main():
         pgid=os.getpgrp(),
         cwd=os.getcwd(),
         argv=sys.argv,
+        env={
+            key: os.environ.get(key)
+            for key in (
+                "HOME",
+                "CODEX_CONFIG",
+                "OPENCODE_CONFIG_CONTENT",
+                "XDG_CONFIG_HOME",
+            )
+        },
     )
     session_id = None
     mcp_servers = []
@@ -269,6 +317,9 @@ def main():
         if method == "initialize" and MODE == "hang-init":
             log("method", method="initialize-hang")
             continue
+        if method == "initialize" and MODE == "exit-init":
+            log("method", method="initialize-exit")
+            os._exit(1)
         if method == "initialize":
             log("method", method="initialize", protocol=params.get("protocolVersion"))
             send_result(
@@ -279,6 +330,18 @@ def main():
                     "agentInfo": {"name": "fake-acp", "version": "0.1"},
                 },
             )
+        elif method == "session/new" and MODE == "auth-new-error":
+            log("method", method="session/new-auth-error")
+            send_error(req_id, -32000, "Authentication required")
+        elif method == "session/set_config_option":
+            log("method", method="session/set_config_option", params=params)
+            if MODE == "codex-shape-slow" and params.get("configId") == "model":
+                time.sleep(1.2)
+            if params.get("configId") == "model":
+                config_state["model"] = params.get("value") or config_state["model"]
+            elif params.get("configId") == "mode":
+                config_state["mode"] = params.get("value") or config_state["mode"]
+            send_result(req_id, {"configOptions": codex_config_options()})
         elif method == "session/new":
             session_id = "sess-1"
             mcp_servers = params.get("mcpServers") or []
@@ -305,7 +368,10 @@ def main():
                 pid=os.getpid(),
                 pgid=os.getpgrp(),
             )
-            send_result(req_id, {"sessionId": session_id})
+            result = {"sessionId": session_id}
+            if MODE.startswith("codex-"):
+                result["configOptions"] = codex_config_options()
+            send_result(req_id, result)
         elif method == "session/prompt":
             texts = []
             for block in params.get("prompt") or []:
@@ -359,6 +425,92 @@ def handle_prompt(req_id, session_id):
         )
         time.sleep(0.5)
         send_chunk(session_id, "after")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE in ("codex-shape", "codex-shape-slow", "codex-model-fail"):
+        if _PROMPT_COUNT[0] == 1:
+            opts = [
+                {"optionId": "always-x", "name": "Allow always", "kind": "allow_always"},
+                {"optionId": "once-x", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-x", "name": "Deny", "kind": "reject_once"},
+            ]
+
+            def mcp_tool(server):
+                return {
+                    "toolCallId": "tc-" + server,
+                    "name": "call_tool",
+                    "title": "Call tool",
+                    "kind": "other",
+                    "status": "pending",
+                    "rawInput": {"server": server, "tool": "snapshot"},
+                    "_meta": {"is_mcp_tool_approval": True},
+                }
+
+            lume = request_permission(910, session_id, mcp_tool("lume"), opts)
+            log("permission_outcome", label="codex-lume", result=lume)
+            other = request_permission(911, session_id, mcp_tool("other"), opts)
+            log("permission_outcome", label="codex-other", result=other)
+            edit = request_permission(
+                912,
+                session_id,
+                {
+                    "toolCallId": "tc-edit",
+                    "name": "apply_patch",
+                    "title": "Edit a file",
+                    "kind": "edit",
+                    "status": "pending",
+                },
+                opts,
+            )
+            log("permission_outcome", label="codex-edit", result=edit)
+            send_error(
+                req_id,
+                -32000,
+                "model not available",
+                data={"codexErrorInfo": "modelNotFound"},
+            )
+        elif MODE == "codex-model-fail":
+            send_error(
+                req_id,
+                -32000,
+                "model not available",
+                data={"codexErrorInfo": "modelNotFound"},
+            )
+        else:
+            send_chunk(session_id, "fallback ok")
+            send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "opencode-shape":
+        opts = [
+            {"optionId": "always-x", "name": "Allow always", "kind": "allow_always"},
+            {"optionId": "once-x", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "reject-x", "name": "Deny", "kind": "reject_once"},
+        ]
+        claude_shaped = request_permission(
+            920,
+            session_id,
+            {
+                "toolCallId": "tc-claude-shape",
+                "name": "mcp__lume__snapshot",
+                "title": "Snapshot",
+                "kind": "other",
+                "status": "pending",
+            },
+            opts,
+        )
+        log("permission_outcome", label="opencode-claude-shape", result=claude_shaped)
+        lume = request_permission(
+            921,
+            session_id,
+            {
+                "toolCallId": "tc-lume-snapshot",
+                "name": "lume_snapshot",
+                "title": "Snapshot",
+                "kind": "other",
+                "status": "pending",
+            },
+            opts,
+        )
+        log("permission_outcome", label="opencode-lume", result=lume)
+        send_chunk(session_id, "opencode ok")
         send_result(req_id, {"stopReason": "end_turn"})
     elif MODE == "auth-error":
         send_error(req_id, -32000, "Authentication required")

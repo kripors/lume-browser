@@ -4924,6 +4924,7 @@ mod tests {
             env: no_env,
             session_options: claude_session_options,
             permission_rule: PermissionRule::ClaudeNamePrefix,
+            supports_model_fallback: false,
         }
     }
 
@@ -4986,6 +4987,8 @@ mod tests {
                     hub: Some(server.conversation_hub()),
                     wake: None,
                     cancel_escalation: Duration::from_secs(5),
+                    codex_user_servers: Some(Vec::new()),
+                    app_data_dir: Some(dir.join("appdata")),
                 },
             );
             assert!(client.prompt("hello"));
@@ -5063,6 +5066,8 @@ mod tests {
                 hub: Some(server.conversation_hub()),
                 wake: None,
                 cancel_escalation,
+                codex_user_servers: Some(Vec::new()),
+                app_data_dir: Some(dir.join("appdata")),
             },
         );
         (rt, client)

@@ -16,7 +16,9 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    StopReason, TextContent,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, is_connection_terminated, is_incoming_transport_closed,
@@ -69,6 +71,11 @@ pub enum AcpEvent {
         /// chars) when it sent one; never SDK/local error text.
         reason: Option<String>,
     },
+    /// Host-built thread line (Codex model fallback notice).
+    SystemLine {
+        seq: u64,
+        text: String,
+    },
 }
 
 impl AcpEvent {
@@ -79,7 +86,8 @@ impl AcpEvent {
             | AcpEvent::TurnFinished { seq, .. }
             | AcpEvent::TurnStopped { seq, .. }
             | AcpEvent::AgentExited { seq, .. }
-            | AcpEvent::AgentError { seq, .. } => *seq,
+            | AcpEvent::AgentError { seq, .. }
+            | AcpEvent::SystemLine { seq, .. } => *seq,
         }
     }
 
@@ -91,7 +99,8 @@ impl AcpEvent {
             | AcpEvent::TurnFinished { seq: s, .. }
             | AcpEvent::TurnStopped { seq: s, .. }
             | AcpEvent::AgentExited { seq: s, .. }
-            | AcpEvent::AgentError { seq: s, .. } => *s = seq,
+            | AcpEvent::AgentError { seq: s, .. }
+            | AcpEvent::SystemLine { seq: s, .. } => *s = seq,
         }
     }
 }
@@ -167,6 +176,9 @@ struct ChunkAccum {
     /// follows an action starts a new block below its line.
     segment: usize,
     bytes: usize,
+    /// A tool-call notification arrived this turn (page action seen):
+    /// the model fallback must not retry over it.
+    saw_action: bool,
 }
 
 impl ChunkAccum {
@@ -198,6 +210,12 @@ impl ChunkAccum {
 
     fn page_action(&mut self) {
         self.segment = self.blocks.len();
+        self.saw_action = true;
+    }
+
+    /// Nothing visible produced yet: no text and no page action.
+    fn is_empty(&self) -> bool {
+        !self.saw_action && self.blocks.iter().all(|b| b.text.is_empty())
     }
 
     fn take_dirty(&mut self) -> Vec<(String, String)> {
@@ -670,6 +688,14 @@ pub struct AcpConfig {
     /// How long a cancelled turn may run before Lume terminates the
     /// group itself. Production: 5 s.
     pub cancel_escalation: Duration,
+    /// Test seam: Codex user-server names injected instead of reading
+    /// the real `~/.codex/config.toml`. `None` = read the real file
+    /// (production); the probe passes `None` deliberately.
+    pub codex_user_servers: Option<Vec<String>>,
+    /// Test seam: app-data dir override (the Lume app-data dir; the
+    /// opencode config dir is `<app_data>/opencode-config`).
+    /// `None` = `<data_dir>/lume`.
+    pub app_data_dir: Option<PathBuf>,
 }
 
 enum ClientCommand {
@@ -940,6 +966,68 @@ pub fn decide_permission(
     RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
 }
 
+/// A prompt error is the Codex `modelNotFound` shape: the error data
+/// carries `codexErrorInfo: modelNotFound`, or the message names it.
+fn is_model_not_found(error: &agent_client_protocol::Error) -> bool {
+    error.message.contains("modelNotFound")
+        || error
+            .data
+            .as_ref()
+            .is_some_and(|data| data.to_string().contains("modelNotFound"))
+}
+
+/// `(current, next)` values of the advertised model select option:
+/// the option whose id is `model` or whose category is `model`, with
+/// a next value different from the current one.
+fn next_model_value(options: &[SessionConfigOption]) -> Option<(String, String)> {
+    let select = options.iter().find(|option| {
+        &*option.id.0 == "model"
+            || matches!(option.category, Some(SessionConfigOptionCategory::Model))
+    })?;
+    let SessionConfigKind::Select(select) = &select.kind else {
+        return None;
+    };
+    let values: Vec<String> = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(list) => {
+            list.iter().map(|o| o.value.0.to_string()).collect()
+        }
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|g| g.options.iter().map(|o| o.value.0.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let current = select.current_value.0.to_string();
+    values
+        .into_iter()
+        .find(|value| *value != current)
+        .map(|next| (current, next))
+}
+
+/// The read-only value of an advertised mode select option, when one
+/// exists and is not already current.
+fn read_only_mode_value(options: &[SessionConfigOption]) -> Option<String> {
+    let select = options.iter().find(|option| {
+        &*option.id.0 == "mode"
+            || matches!(option.category, Some(SessionConfigOptionCategory::Mode))
+    })?;
+    let SessionConfigKind::Select(select) = &select.kind else {
+        return None;
+    };
+    let values: Vec<String> = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(list) => {
+            list.iter().map(|o| o.value.0.to_string()).collect()
+        }
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|g| g.options.iter().map(|o| o.value.0.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    values.into_iter().find(|value| {
+        value.to_ascii_lowercase().contains("read") && value != &*select.current_value.0
+    })
+}
 #[allow(clippy::too_many_arguments)] // one Arc per shared client state
 async fn run_client(
     def: AgentDef,
@@ -1040,11 +1128,43 @@ async fn run_client_inner(
             }
         },
     };
+    let app_data = config
+        .app_data_dir
+        .clone()
+        .or_else(|| dirs::data_dir().map(|d| d.join("lume")))
+        .unwrap_or_else(|| config.workdir.join("lume-data"));
+    let opencode_config_dir = app_data.join("opencode-config");
+    // Codex only: names-only scan of the user's config.toml (missing
+    // file = no names). Unparseable = fail closed below, never a
+    // silently-enabled user MCP server.
+    let codex_user_servers = if def.id == "codex" {
+        match &config.codex_user_servers {
+            Some(names) => Some(names.clone()),
+            None => match dirs::home_dir() {
+                Some(home) => {
+                    super::agent::codex_user_server_names(&home.join(".codex/config.toml"))
+                }
+                None => Some(Vec::new()),
+            },
+        }
+    } else {
+        Some(Vec::new())
+    };
+    if def.id == "codex" && codex_user_servers.is_none() {
+        emit_error(AcpError::ConfigUnparseable);
+        return;
+    }
+    if def.id == "opencode" && std::fs::create_dir_all(&opencode_config_dir).is_err() {
+        emit_error(AcpError::Workdir);
+        return;
+    }
     let params = SessionParams {
         cwd: config.workdir.clone(),
         lume_mcp_path,
         bridge_socket: config.bridge_socket.clone(),
         bridge_token: config.bridge_token.clone(),
+        codex_user_servers,
+        opencode_config_dir,
     };
     let session_request = match (def.session_options)(&params) {
         Ok(r) => r,
@@ -1096,6 +1216,7 @@ async fn run_client_inner(
     let accum_notif = accum.clone();
     let accum_main = accum.clone();
     let display_name_main = def.display_name;
+    let supports_model_fallback = def.supports_model_fallback;
     let exited = Arc::new(AtomicBool::new(false));
     let exited_outer = exited.clone();
     let mut first_prompt = Some(first);
@@ -1177,7 +1298,7 @@ async fn run_client_inner(
             )
             .await;
             let session = await_start!(cx.send_request(session_request).block_task());
-            let session_id = match session {
+            let (session_id, mut session_config_options) = match session {
                 Ok(s) => {
                     send_reliable_async(
                         &tx_main,
@@ -1187,7 +1308,7 @@ async fn run_client_inner(
                         },
                     )
                     .await;
-                    s.session_id
+                    (s.session_id, s.config_options.unwrap_or_default())
                 }
                 Err(e) => {
                     if is_connection_terminated(&e) || is_incoming_transport_closed(&e) {
@@ -1218,6 +1339,36 @@ async fn run_client_inner(
                     return Ok(());
                 }
             };
+            // Codex mode via advertised configOptions, when present:
+            // keep the user's model as advertised, but move an
+            // advertised mode selector to its read-only value. No
+            // `session/set_mode` call anywhere.
+            if supports_model_fallback
+                && let Some(mode_value) = read_only_mode_value(&session_config_options)
+            {
+                let mode_option = session_config_options
+                    .iter()
+                    .find(|option| {
+                        &*option.id.0 == "mode"
+                            || matches!(
+                                option.category,
+                                Some(SessionConfigOptionCategory::Mode)
+                            )
+                    });
+                if let Some(option) = mode_option {
+                    let request = SetSessionConfigOptionRequest::new(
+                        session_id.clone(),
+                        option.id.clone(),
+                        agent_client_protocol::v1::schema::SessionConfigOptionValue::value_id(
+                            mode_value,
+                        ),
+                    );
+                    let applied = await_start!(cx.send_request(request).block_task());
+                    if let Ok(applied) = applied {
+                        session_config_options = applied.config_options;
+                    }
+                }
+            }
             loop {
                 let (text, kind) = if let Some(t) = first_prompt.take() {
                     t
@@ -1259,10 +1410,6 @@ async fn run_client_inner(
                     // sent, cleared when it resolves (below / Stop).
                     hub.set_summary_flag(*conversation, true);
                 }
-                let request = PromptRequest::new(
-                    session_id.clone(),
-                    vec![ContentBlock::Text(TextContent::new(text))],
-                );
                 // Stop pressed while starting (before this turn existed)
                 // applies to this prompt instead of vanishing.
                 let mut cancel_req = false;
@@ -1280,9 +1427,18 @@ async fn run_client_inner(
                 *accum_main.lock().unwrap() = ChunkAccum::default();
                 let mut flush_tick = tokio::time::interval(FLUSH_INTERVAL);
                 flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let fut = cx.send_request(request).block_task();
-                tokio::pin!(fut);
+                // One-shot Codex model fallback: a `modelNotFound`
+                // prompt error before any text or page action retries
+                // the prompt once after `session/set_config_option`.
+                let mut fallback_used = false;
                 let response = loop {
+                    let request = PromptRequest::new(
+                        session_id.clone(),
+                        vec![ContentBlock::Text(TextContent::new(text.clone()))],
+                    );
+                    let fut = cx.send_request(request).block_task();
+                    tokio::pin!(fut);
+                    let res = loop {
                     tokio::select! {
                         biased;
                         res = &mut fut => break res,
@@ -1345,6 +1501,107 @@ async fn run_client_inner(
                                 return Ok(());
                             }
                         }
+                    }
+                    };
+                    // Fallback decision (once, generic over the
+                    // definition flag; never over produced output).
+                    let fallback = if supports_model_fallback
+                        && !fallback_used
+                        && !cancel_req
+                    {
+                        match &res {
+                            Err(e)
+                                if !is_connection_terminated(e)
+                                    && !is_incoming_transport_closed(e)
+                                    && is_model_not_found(e)
+                                    && accum_main.lock().unwrap().is_empty() =>
+                            {
+                                next_model_value(&session_config_options)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some((current_model, next_model)) = fallback else {
+                        break res;
+                    };
+                    let Some(model_option) = session_config_options.iter().find(|option| {
+                        &*option.id.0 == "model"
+                            || matches!(
+                                option.category,
+                                Some(SessionConfigOptionCategory::Model)
+                            )
+                    }) else {
+                        break res;
+                    };
+                    let set_request = SetSessionConfigOptionRequest::new(
+                        session_id.clone(),
+                        model_option.id.clone(),
+                        agent_client_protocol::v1::schema::SessionConfigOptionValue::value_id(
+                            next_model.clone(),
+                        ),
+                    );
+                    let set_fut = cx.send_request(set_request).block_task();
+                    tokio::pin!(set_fut);
+                    // Stop during the fallback is remembered and
+                    // applied to the retry; Shutdown ends here.
+                    let set_res = loop {
+                        tokio::select! {
+                            biased;
+                            res2 = &mut set_fut => break Some(res2),
+                            cmd = cmd_rx.recv() => match cmd {
+                                Some(ClientCommand::Prompt { text, kind }) => {
+                                    pending.push_back((text, kind))
+                                }
+                                Some(ClientCommand::Cancel) => pending_cancel = true,
+                                Some(ClientCommand::Shutdown) | None => {
+                                    if let (Some((hub, conversation)), Some(n)) =
+                                        (&turn_hub, turn)
+                                    {
+                                        hub.end_turn(*conversation, n);
+                                        hub.set_summary_flag(*conversation, false);
+                                    }
+                                    flush_final(&accum_main, &tx_main).await;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    };
+                    match set_res {
+                        Some(Ok(applied)) => {
+                            fallback_used = true;
+                            if !applied.config_options.is_empty() {
+                                session_config_options = applied.config_options;
+                            }
+                            send_reliable_async(
+                                &tx_main,
+                                AcpEvent::SystemLine {
+                                    seq: 0,
+                                    text: format!(
+                                        "{display_name_main} can't use {current_model} with your account. Using {next_model}."
+                                    ),
+                                },
+                            )
+                            .await;
+                            if pending_cancel {
+                                pending_cancel = false;
+                                cancel_req = true;
+                                cancel_deadline = Some(
+                                    tokio::time::Instant::now() + cancel_escalation,
+                                );
+                                if let (Some((hub, conversation)), Some(_n)) =
+                                    (&turn_hub, turn)
+                                {
+                                    hub.clear_turn_on_stop(*conversation);
+                                }
+                                let _ = cx.send_notification(CancelNotification::new(
+                                    session_id.clone(),
+                                ));
+                            }
+                            continue;
+                        }
+                        _ => break res,
                     }
                 };
                 if let (Some((hub, conversation)), Some(n)) = (&turn_hub, turn) {
