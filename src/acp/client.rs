@@ -37,6 +37,7 @@ pub enum AcpEvent {
 }
 
 /// D-04: the active tab's kind is decided host-side, never by the panel.
+#[allow(dead_code)] // Private constructed by later plans' context builders
 pub enum ActiveTabContext {
     Normal { title: String, url: String },
     Private,
@@ -76,11 +77,45 @@ pub fn build_prompt(user_text: &str, tab: &ActiveTabContext) -> String {
 /// giving up only when the receiver is gone. Nothing is ever dropped.
 pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 
-async fn send_reliable_async(events: &std::sync::mpsc::SyncSender<AcpEvent>, event: AcpEvent) {
+/// Event sender with a wake callback (the host's `request_redraw`), so
+/// the main loop drains promptly instead of waiting for the next event.
+#[derive(Clone)]
+pub struct EventTx {
+    inner: std::sync::mpsc::SyncSender<AcpEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl EventTx {
+    pub fn new(
+        inner: std::sync::mpsc::SyncSender<AcpEvent>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self { inner, wake }
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+
+    /// Blocking send for the few pre-spawn error emits (channel cannot
+    /// be full then: no event has been sent yet).
+    fn send_blocking(&self, event: AcpEvent) {
+        if self.inner.send(event).is_ok() {
+            self.wake();
+        }
+    }
+}
+
+async fn send_reliable_async(events: &EventTx, event: AcpEvent) {
     let mut event = event;
     loop {
-        match events.try_send(event) {
-            Ok(()) => return,
+        match events.inner.try_send(event) {
+            Ok(()) => {
+                events.wake();
+                return;
+            }
             Err(std::sync::mpsc::TrySendError::Full(back)) => {
                 event = back;
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -203,6 +238,8 @@ pub struct AcpConfig {
     /// When set, the client mints its launched conversation token before
     /// spawn and drives the conversation's active turn around each prompt.
     pub hub: Option<ConversationHub>,
+    /// Called after each event lands (host loop wake, e.g. request_redraw).
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 enum ClientCommand {
@@ -213,6 +250,7 @@ enum ClientCommand {
 /// Host handle to one conversation's ACP task. Constructing it spawns no
 /// process; the first prompt lazily spawns the agent.
 pub struct AcpClient {
+    #[allow(dead_code)] // read via pid() (test seam)
     pid: Arc<AtomicU32>,
     guard: Arc<ProcessGroupGuard>,
     ended: Arc<AtomicBool>,
@@ -237,6 +275,7 @@ impl Drop for AcpClient {
 impl AcpClient {
     pub fn new(runtime: &tokio::runtime::Handle, def: AgentDef, mut config: AcpConfig) -> Self {
         let (event_tx, event_rx) = std::sync::mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
+        let event_tx = EventTx::new(event_tx, config.wake.clone());
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let pid = Arc::new(AtomicU32::new(0));
         let task_pid = pid.clone();
@@ -278,6 +317,7 @@ impl AcpClient {
         }
     }
 
+    #[allow(dead_code)] // test seam
     pub fn conversation(&self) -> Option<ConversationId> {
         self.conversation
     }
@@ -309,6 +349,7 @@ impl AcpClient {
     }
 
     /// Child pid once spawned; None before the first prompt.
+    #[allow(dead_code)] // test seam
     pub fn pid(&self) -> Option<u32> {
         match self.pid.load(Ordering::SeqCst) {
             0 => None,
@@ -320,6 +361,7 @@ impl AcpClient {
         self.events.try_recv()
     }
 
+    #[allow(dead_code)] // test seam
     pub fn recv_timeout(
         &self,
         timeout: Duration,
@@ -420,7 +462,7 @@ async fn run_client(
     hub: Option<ConversationHub>,
     conversation: Option<ConversationId>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ClientCommand>,
-    events: std::sync::mpsc::SyncSender<AcpEvent>,
+    events: EventTx,
     pid_shared: Arc<AtomicU32>,
     guard: Arc<ProcessGroupGuard>,
     ended: Arc<AtomicBool>,
@@ -455,7 +497,7 @@ async fn run_client_inner(
     hub: Option<ConversationHub>,
     conversation: Option<ConversationId>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ClientCommand>,
-    events: std::sync::mpsc::SyncSender<AcpEvent>,
+    events: EventTx,
     pid_shared: Arc<AtomicU32>,
     guard: Arc<ProcessGroupGuard>,
 ) {
@@ -464,7 +506,7 @@ async fn run_client_inner(
         _ => None,
     };
     let emit_error = |code: AcpError| {
-        let _ = events.send(AcpEvent::AgentError {
+        events.send_blocking(AcpEvent::AgentError {
             code: code.code().to_string(),
         });
     };

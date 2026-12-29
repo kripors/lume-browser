@@ -37,6 +37,7 @@ impl AcpError {
 
 /// How an agent marks Lume's own MCP tool calls in `session/request_permission`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Codex/opencode rows land in 04-06
 pub enum PermissionRule {
     ClaudeNamePrefix,
     CodexMetaServer,
@@ -53,7 +54,9 @@ pub struct SessionParams {
 
 #[derive(Clone)]
 pub struct AgentDef {
+    #[allow(dead_code)] // picker labels land in 04-06
     pub id: &'static str,
+    #[allow(dead_code)]
     pub display_name: &'static str,
     /// argv template; argv[0] and needed binaries are resolved on PATH.
     pub command: Vec<String>,
@@ -86,6 +89,21 @@ pub fn claude_code() -> AgentDef {
             "@agentclientprotocol/claude-agent-acp@0.120.1".to_string(),
         ],
         needed_binaries: vec!["npx", "node"],
+        env: no_extra_env,
+        session_options: claude_session_options,
+        permission_rule: PermissionRule::ClaudeNamePrefix,
+    }
+}
+
+/// Debug-only: the fake fixture agent named by LUME_ACP_FAKE (set in
+/// window.rs `agent_def_for_window`); identical session recipe otherwise.
+#[cfg(debug_assertions)]
+pub fn env_fake_agent_def(path: &str) -> AgentDef {
+    AgentDef {
+        id: "fake",
+        display_name: "Fake ACP",
+        command: vec![path.to_string()],
+        needed_binaries: Vec::new(),
         env: no_extra_env,
         session_options: claude_session_options,
         permission_rule: PermissionRule::ClaudeNamePrefix,

@@ -41,6 +41,8 @@ pub enum ChromeCommand {
     AddressFocusChanged {
         focused: bool,
     },
+    /// Balloon click: toggle the agent panel (normal windows only).
+    TogglePanel,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +119,10 @@ pub enum ChromeEvent {
         rows: Vec<ShortcutRow>,
     },
     CheatSheetClosed,
+    /// Agent panel open state (balloon pressed state).
+    PanelOpenChanged {
+        open: bool,
+    },
 }
 
 pub fn parse_command(body: &str) -> Option<ChromeCommand> {

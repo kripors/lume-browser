@@ -15,9 +15,20 @@ const notSecure = $("not-secure-label");
 const zoomBtn = $("zoom-indicator");
 const privatePill = $("private-pill");
 const externalPill = $("external-pill");
+const chatBtn = $("chat-btn");
 function applyPrivate(isPrivate) {
   document.body.classList.toggle("private", !!isPrivate);
   if (privatePill) privatePill.hidden = !isPrivate;
+  if (chatBtn) {
+    // No `disabled` attribute: the tooltip reason must still show.
+    chatBtn.setAttribute("aria-disabled", isPrivate ? "true" : "false");
+    if (isPrivate) {
+      chatBtn.setAttribute("aria-pressed", "false");
+      chatBtn.title = "Agent chat is not available in a private window";
+    } else if (!chatBtn.title || chatBtn.title.startsWith("Agent chat is not")) {
+      chatBtn.title = "Agent chat (⌘⇧A)";
+    }
+  }
 }
 // Initial payload: host puts ?private=1 on the chrome URL for private
 // windows, so theme + pill are correct before any IPC event arrives.
@@ -334,6 +345,9 @@ window.__lume_receive = (event) => {
       cheatEl.hidden = true;
       document.body.classList.remove("cheat-open");
       break;
+    case "panel_open_changed":
+      if (chatBtn) chatBtn.setAttribute("aria-pressed", event.open ? "true" : "false");
+      break;
   }
 };
 
@@ -376,7 +390,10 @@ addressEl.addEventListener("keydown", (e) => {
 reloadStopBtn.addEventListener("click", () => send({ type: loading ? "stop" : "reload" }));
 $("back-btn").addEventListener("click", () => send({ type: "back" }));
 $("forward-btn").addEventListener("click", () => send({ type: "forward" }));
-$("chat-btn").addEventListener("click", () => { /* D-02: inert until Phase 4 */ });
+$("chat-btn").addEventListener("click", () => {
+  if (chatBtn && chatBtn.getAttribute("aria-disabled") === "true") return;
+  send({ type: "toggle_panel" });
+});
 $("new-tab-btn").addEventListener("click", () => send({ type: "new_tab" }));
 zoomBtn.addEventListener("click", () => send({ type: "set_zoom", percent: 100 }));
 $("cheat-scrim").addEventListener("click", () => send({ type: "close_shortcuts" }));

@@ -1,5 +1,3 @@
-// The ACP client's callers are wired in by Task 4 (panel) and 04-02.
-#[allow(dead_code)]
 mod acp;
 mod browser;
 
@@ -228,6 +226,9 @@ fn main() -> Result<()> {
     let mut bridge_server: Option<browser::bridge::BridgeServer> = None;
     let mut bridge_entry: Option<u64> = None;
     let mut bridge_window_id: Option<tao::window::WindowId> = None;
+    // Tokio runtime for the ACP clients, owned beside the bridge: tasks
+    // never touch wry; events cross back via channels + request_redraw.
+    let mut acp_runtime: Option<tokio::runtime::Runtime> = None;
 
     event_loop.run(move |event, event_loop, control_flow| {
         // WaitUntil ONLY for the next agent-tab park deadline.
@@ -240,14 +241,26 @@ fn main() -> Result<()> {
 
         if matches!(event, Event::LoopDestroyed) {
             // The process exits without dropping this closure: drop the
-            // bridge here so quitting removes its socket and external.json.
+            // windows first (each Drop kills its agent group and revokes
+            // its conversation), then the bridge (socket + external.json
+            // removal), then the runtime. Quit must not hang.
+            windows.clear();
             bridge_server = None;
+            acp_runtime = None;
             return;
         }
         if !booted {
             booted = true;
             set_dock_icon();
-            match BrowserWindow::new(event_loop) {
+            acp_runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .ok();
+            match BrowserWindow::new_with_kind(
+                event_loop,
+                browser::window::WindowKind::Normal,
+                acp_runtime.as_ref().map(|r| r.handle().clone()),
+            ) {
                 Ok(w) => windows.push(w),
                 Err(_) => {
                     *control_flow = ControlFlow::Exit;
@@ -260,6 +273,10 @@ fn main() -> Result<()> {
                         bridge_window_id = Some(w.window_id());
                         let driver = w.page_driver();
                         bridge_entry = server.register_window(driver, w.bridge_snapshot_fn());
+                        w.set_bridge(
+                            server.conversation_hub(),
+                            server.socket_path().to_path_buf(),
+                        );
                         #[cfg(debug_assertions)]
                         if server.owns_socket()
                             && std::env::var_os("LUME_DRIVER_HARNESS").is_some_and(|v| v == "1")
@@ -403,7 +420,10 @@ fn main() -> Result<()> {
                         // new tao window; every other action is scoped to
                         // the focused window's TabModel (SHELL-01/06).
                         if action == browser::shortcuts::ShortcutAction::NewPrivateWindow {
-                            if let Ok(w) = open_private_window(event_loop) {
+                            if let Ok(w) = open_private_window(
+                                event_loop,
+                                acp_runtime.as_ref().map(|r| r.handle().clone()),
+                            ) {
                                 windows.push(w);
                             }
                         } else {
@@ -457,7 +477,10 @@ fn main() -> Result<()> {
                     };
                     let Some(action) = action else { continue };
                     if action == ShortcutAction::NewPrivateWindow {
-                        if let Ok(w) = open_private_window(event_loop) {
+                        if let Ok(w) = open_private_window(
+                            event_loop,
+                            acp_runtime.as_ref().map(|r| r.handle().clone()),
+                        ) {
                             windows.push(w);
                         }
                     } else if let Some(win) = windows

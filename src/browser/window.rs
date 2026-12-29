@@ -133,6 +133,9 @@ fn watch_page_close(wv: &objc2_web_kit::WKWebView) {
 const CHROME_HTML: &str = include_str!("../../ui/chrome.html");
 const CHROME_CSS: &str = include_str!("../../ui/chrome.css");
 const CHROME_JS: &str = include_str!("../../ui/chrome.js");
+const PANEL_HTML: &str = include_str!("../../ui/panel.html");
+const PANEL_CSS: &str = include_str!("../../ui/panel.css");
+const PANEL_JS: &str = include_str!("../../ui/panel.js");
 const ERROR_HTML: &str = include_str!("../../ui/error.html");
 
 /// wry 0.58 exposes no navigation-failure callback (provisional or committed),
@@ -355,13 +358,52 @@ pub fn full_bounds(size: PhysicalSize<u32>) -> Rect {
     }
 }
 
-/// D-01/D-03: the page area is the window minus the 80px chrome rect.
-pub fn page_bounds(size: PhysicalSize<u32>) -> Rect {
+/// Displayed panel width: stored clamped to keep ≥160px of page; the
+/// clamp never writes back to the stored width. 0 when closed.
+fn displayed_panel_width(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> f64 {
+    if !panel_open {
+        return 0.0;
+    }
+    let max = (f64::from(size.width) - 160.0).max(0.0);
+    panel_width.clamp(0.0, 480.0).min(max)
+}
+
+/// The single page-bounds computation (plan Task 4): every tab —
+/// active, background agent, woken, popup — goes through here.
+/// Panel open subtracts the displayed width from the right edge.
+pub fn page_bounds_for(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> Rect {
+    let panel_w = displayed_panel_width(size, panel_open, panel_width);
     Rect {
         position: tao::dpi::LogicalPosition::new(0, CHROME_HEIGHT.min(size.height)).into(),
-        size: tao::dpi::LogicalSize::new(size.width, size.height.saturating_sub(CHROME_HEIGHT))
-            .into(),
+        size: tao::dpi::LogicalSize::new(
+            (f64::from(size.width) - panel_w).max(0.0),
+            f64::from(size.height.saturating_sub(CHROME_HEIGHT)),
+        )
+        .into(),
     }
+}
+
+/// Panel docked right, below the 80px chrome; chrome spans full width.
+pub fn panel_bounds(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> Rect {
+    let panel_w = displayed_panel_width(size, panel_open, panel_width);
+    Rect {
+        position: tao::dpi::LogicalPosition::new(
+            (f64::from(size.width) - panel_w).max(0.0),
+            f64::from(CHROME_HEIGHT.min(size.height)),
+        )
+        .into(),
+        size: tao::dpi::LogicalSize::new(
+            panel_w,
+            f64::from(size.height.saturating_sub(CHROME_HEIGHT)),
+        )
+        .into(),
+    }
+}
+
+/// D-01/D-03: the page area is the window minus the 80px chrome rect.
+#[allow(dead_code)] // retained wrapper; call sites use page_bounds_for
+pub fn page_bounds(size: PhysicalSize<u32>) -> Rect {
+    page_bounds_for(size, false, 0.0)
 }
 
 impl PageRuntime {
@@ -401,6 +443,13 @@ struct PageRuntime {
 
 struct State {
     chrome: Option<WebView>,
+    panel: Option<WebView>,
+    panel_open: bool,
+    panel_width: f64,
+    acp_client: Option<crate::acp::client::AcpClient>,
+    runtime: Option<tokio::runtime::Handle>,
+    bridge_hub: Option<super::bridge::ConversationHub>,
+    bridge_socket: Option<std::path::PathBuf>,
     window: Option<Arc<Window>>,
     size: PhysicalSize<u32>,
     model: TabModel,
@@ -433,6 +482,21 @@ struct PendingDriverCmd {
 #[derive(Clone)]
 struct Shared(Arc<Mutex<State>>);
 
+/// Agent for this window: Claude Code by default. Debug builds accept
+/// LUME_ACP_FAKE=<absolute path> to use that command instead (live panel
+/// checks without the user's quota); the variable does not exist in
+/// release builds.
+fn agent_def_for_window() -> crate::acp::agent::AgentDef {
+    #[cfg(debug_assertions)]
+    if let Ok(path) = std::env::var("LUME_ACP_FAKE")
+        && std::path::Path::new(&path).is_absolute()
+    {
+        return crate::acp::agent::env_fake_agent_def(&path);
+    }
+    #[allow(unreachable_code)]
+    crate::acp::agent::claude_code()
+}
+
 impl Shared {
     // State is main-thread-affine (wry WebViews are !Send); every access is
     // on the tao main thread, so Arc is used purely as a shared handle.
@@ -442,10 +506,18 @@ impl Shared {
         size: PhysicalSize<u32>,
         kind: WindowKind,
         writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
+        runtime: Option<tokio::runtime::Handle>,
     ) -> Self {
         let (driver_tx, driver_rx) = std::sync::mpsc::channel();
         Self(Arc::new(Mutex::new(State {
             chrome: None,
+            panel: None,
+            panel_open: false,
+            panel_width: 360.0,
+            acp_client: None,
+            runtime,
+            bridge_hub: None,
+            bridge_socket: None,
             window: Some(window),
             size,
             model: TabModel::new(),
@@ -733,7 +805,7 @@ impl Shared {
     /// touches first responder. No State lock held across the calls.
     fn restack_agent_tabs(&self) {
         let now = Instant::now();
-        let (candidates, active, size, cheat_open) = {
+        let (candidates, active, size, cheat_open, panel_open, panel_width) = {
             let state = self.0.lock().unwrap();
             let candidates = state
                 .model
@@ -749,14 +821,16 @@ impl Shared {
                 state.model.active_id(),
                 state.size,
                 state.cheat_open,
+                state.panel_open,
+                state.panel_width,
             )
         };
-        if cheat_open || candidates.is_empty() {
+        if cheat_open {
             return;
         }
         for id in candidates {
             self.with_page(id, |view| {
-                let _ = view.set_bounds(page_bounds(size));
+                let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width));
                 let _ = view.set_visible(true);
             });
             #[cfg(target_os = "macos")]
@@ -776,7 +850,34 @@ impl Shared {
             }
             self.0.lock().unwrap().pages.entry(id).or_default().stacked = true;
         }
+        self.order_panel();
     }
+
+    /// Z-order: pages < panel < chrome. Re-asserted after restacks
+    /// and webview creation (trap 1): panel directly below chrome.
+    #[cfg(target_os = "macos")]
+    fn order_panel(&self) {
+        use wry::WebViewExtMacOS;
+        let (panel_wv, chrome_wv) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.panel.as_ref().map(|v| v.webview()),
+                state.chrome.as_ref().map(|v| v.webview()),
+            )
+        };
+        if let (Some(panel_wv), Some(chrome_wv)) = (panel_wv, chrome_wv)
+            && let Some(parent) = unsafe { panel_wv.superview() }
+        {
+            parent.addSubview_positioned_relativeTo(
+                &panel_wv,
+                objc2_app_kit::NSWindowOrderingMode::Below,
+                Some(&chrome_wv),
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn order_panel(&self) {}
 
     /// Park idle agent tabs: hidden again, occlusion detection back on.
     /// The tab the user is looking at only gets its occlusion detection
@@ -1107,6 +1208,10 @@ impl Shared {
         let init_js = RECORDER_JS;
         #[cfg(not(target_os = "macos"))]
         let init_js = PRELUDE_JS;
+        let (panel_open, panel_width) = {
+            let state = self.0.lock().unwrap();
+            (state.panel_open, state.panel_width)
+        };
         let view = build_child(
             builder
                 .with_initialization_script(init_js)
@@ -1126,8 +1231,9 @@ impl Shared {
                     ipc.on_page_message(id, request.body());
                 }),
             window,
-            page_bounds(size),
+            page_bounds_for(size, panel_open, panel_width),
         )?;
+        self.order_panel();
         // macOS: install the driver prelude in the dedicated named
         // content world for every future document in this webview.
         // The on-demand verb ensure (js.rs) also covers documents that
@@ -1972,6 +2078,285 @@ impl Shared {
         }
     }
 
+    // ---- agent panel ----
+
+    fn set_bridge(&self, hub: super::bridge::ConversationHub, socket: std::path::PathBuf) {
+        let mut state = self.0.lock().unwrap();
+        state.bridge_hub = Some(hub);
+        state.bridge_socket = Some(socket);
+    }
+
+    fn emit_panel(&self, event: &super::panel_ipc::PanelEvent) {
+        let Ok(json) = serde_json::to_string(event) else {
+            return;
+        };
+        let script = format!("window.__lume_receive({json})");
+        // Clone the Retained WKWebView out, release the lock, then
+        // deliver (trap 4). Off macOS wry::WebView has no clone; the
+        // chrome `emit` pattern (evaluate under lock) is the fallback
+        // there, safe because panel JS never posts back synchronously.
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                state.panel.as_ref().map(|v| v.webview())
+            };
+            if let Some(wv) = wv {
+                use objc2_foundation::NSString;
+                unsafe {
+                    wv.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let state = self.0.lock().unwrap();
+            if let Some(panel) = &state.panel {
+                let _ = panel.evaluate_script(&script);
+            }
+        }
+    }
+
+    fn ensure_panel(&self) {
+        let (exists, window, size, open, width) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.panel.is_some(),
+                state.window.clone(),
+                state.size,
+                state.panel_open,
+                state.panel_width,
+            )
+        };
+        if exists {
+            return;
+        }
+        let Some(window) = window else { return };
+        let panel_ipc = self.clone();
+        let built = build_child(
+            WebViewBuilder::new()
+                .with_custom_protocol("lume".into(), chrome_protocol)
+                .with_url("lume://chrome/panel.html")
+                .with_background_color((236, 236, 236, 255))
+                .with_navigation_handler(|url| url.starts_with("lume://chrome/panel"))
+                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                .with_ipc_handler(move |request: Request<String>| {
+                    if let Some(cmd) = super::panel_ipc::parse_panel_command(request.body()) {
+                        panel_ipc.handle_panel_command(cmd);
+                    }
+                }),
+            &window,
+            panel_bounds(size, open, width),
+        );
+        match built {
+            Ok(view) => {
+                let _ = view.set_visible(open);
+                #[cfg(target_os = "macos")]
+                {
+                    use wry::WebViewExtMacOS;
+                    suppress_page_focus(&view.webview(), !open);
+                }
+                self.0.lock().unwrap().panel = Some(view);
+                self.order_panel();
+            }
+            Err(e) => self.log_create_error("panel webview creation failed", e),
+        }
+    }
+
+    fn reapply_panel_bounds(&self) {
+        let size = {
+            let state = self.0.lock().unwrap();
+            state.size
+        };
+        let (open, width, panel_view_visible) = {
+            let state = self.0.lock().unwrap();
+            (state.panel_open, state.panel_width, state.panel.is_some())
+        };
+        let bounds = page_bounds_for(size, open, width);
+        let panel_bounds = panel_bounds(size, open, width);
+        {
+            let state = self.0.lock().unwrap();
+            for page in state.pages.values() {
+                if let Some(view) = &page.view {
+                    let _ = view.set_bounds(bounds);
+                }
+            }
+            if let Some(panel) = &state.panel {
+                let _ = panel.set_bounds(panel_bounds);
+                let _ = panel.set_visible(open);
+            }
+        }
+        let _ = panel_view_visible;
+        self.restack_agent_tabs();
+    }
+
+    fn toggle_panel(&self, force: Option<bool>) {
+        let open = {
+            let mut state = self.0.lock().unwrap();
+            if state.kind == WindowKind::Private {
+                return;
+            }
+            state.panel_open = force.unwrap_or(!state.panel_open);
+            state.panel_open
+        };
+        if open {
+            self.ensure_panel();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(wv) = {
+            use wry::WebViewExtMacOS;
+            self.0.lock().unwrap().panel.as_ref().map(|v| v.webview())
+        } {
+            suppress_page_focus(&wv, !open);
+        }
+        self.reapply_panel_bounds();
+        self.emit(&ChromeEvent::PanelOpenChanged { open });
+    }
+
+    fn handle_panel_command(&self, cmd: super::panel_ipc::PanelCommand) {
+        use super::panel_ipc::PanelCommand;
+        match cmd {
+            PanelCommand::Ready => {}
+            PanelCommand::SendMessage { text } => self.panel_send_message(text),
+            PanelCommand::Stop => {
+                let state = self.0.lock().unwrap();
+                if let Some(client) = &state.acp_client {
+                    client.cancel();
+                }
+            }
+            PanelCommand::NewConversation => {
+                let client = {
+                    let mut state = self.0.lock().unwrap();
+                    state.acp_client.take()
+                };
+                drop(client);
+                self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
+            }
+            PanelCommand::ClosePanel => self.toggle_panel(Some(false)),
+        }
+    }
+
+    fn panel_send_message(&self, text: String) {
+        use crate::acp::client::{AcpConfig, ActiveTabContext, build_prompt};
+        let (private, hub, socket, runtime, window_arc, context) = {
+            let state = self.0.lock().unwrap();
+            let context = match state.model.active_tab() {
+                Some(tab) if tab.url.is_empty() || tab.url == "about:blank" => {
+                    ActiveTabContext::NewTab
+                }
+                Some(tab) => ActiveTabContext::Normal {
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                },
+                None => ActiveTabContext::NewTab,
+            };
+            (
+                state.kind == WindowKind::Private,
+                state.bridge_hub.clone(),
+                state.bridge_socket.clone(),
+                state.runtime.clone(),
+                state.window.clone(),
+                context,
+            )
+        };
+        if private {
+            return;
+        }
+        let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
+            self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
+                code: "bridge_unavailable".to_string(),
+            });
+            return;
+        };
+        let prompt_text = build_prompt(&text, &context);
+        let wake: Option<Arc<dyn Fn() + Send + Sync>> =
+            window_arc.map(|w| Arc::new(move || w.request_redraw()) as Arc<dyn Fn() + Send + Sync>);
+        let make_client = || {
+            let workdir = crate::acp::agent::lume_workdir().ok()?;
+            Some(crate::acp::client::AcpClient::new(
+                &runtime,
+                agent_def_for_window(),
+                AcpConfig {
+                    workdir,
+                    bridge_socket: socket.clone(),
+                    bridge_token: String::new(),
+                    lume_mcp_path: None,
+                    hub: Some(hub.clone()),
+                    wake: wake.clone(),
+                },
+            ))
+        };
+        let mut client = {
+            let mut state = self.0.lock().unwrap();
+            match state.acp_client.take() {
+                Some(existing) if !existing.is_ended() => Some(existing),
+                other => {
+                    drop(other);
+                    None
+                }
+            }
+        };
+        let mut sent = false;
+        for _ in 0..2 {
+            if client.is_none() {
+                client = make_client();
+                if client.is_none() {
+                    break;
+                }
+            }
+            if client.as_ref().unwrap().prompt(prompt_text.clone()) {
+                sent = true;
+                break;
+            }
+            client = None;
+        }
+        if !sent {
+            self.emit_panel(&super::panel_ipc::PanelEvent::AgentError {
+                code: "connection_lost".to_string(),
+            });
+        }
+        self.0.lock().unwrap().acp_client = client;
+    }
+
+    /// Drain ACP events into the panel (main loop, beside confirm_rx).
+    fn drain_acp_events(&self) {
+        use crate::acp::client::AcpEvent;
+        let (events, ended) = {
+            let state = self.0.lock().unwrap();
+            let Some(client) = &state.acp_client else {
+                return;
+            };
+            let mut events = Vec::new();
+            while let Ok(ev) = client.try_recv() {
+                events.push(ev);
+            }
+            (events, client.is_ended())
+        };
+        let mut saw_exit = ended;
+        for ev in events {
+            let panel_ev = match ev {
+                AcpEvent::AgentChunk(text) => super::panel_ipc::PanelEvent::AssistantChunk { text },
+                AcpEvent::TurnFinished { stop_reason } => {
+                    super::panel_ipc::PanelEvent::TurnFinished { stop_reason }
+                }
+                AcpEvent::AgentError { code } => super::panel_ipc::PanelEvent::AgentError { code },
+                AcpEvent::AgentExited { code } => {
+                    saw_exit = true;
+                    super::panel_ipc::PanelEvent::AgentExited { code }
+                }
+            };
+            self.emit_panel(&panel_ev);
+        }
+        if saw_exit {
+            let client = {
+                let mut state = self.0.lock().unwrap();
+                state.acp_client.take()
+            };
+            drop(client);
+        }
+    }
+
     // ---- command dispatch ----
 
     fn handle_command(&self, cmd: ChromeCommand) {
@@ -2023,6 +2408,7 @@ impl Shared {
                     self.set_zoom(id, percent);
                 }
             }
+            ChromeCommand::TogglePanel => self.toggle_panel(None),
             ChromeCommand::ToggleShortcuts => self.toggle_cheat_sheet(),
             ChromeCommand::CloseShortcuts => self.close_cheat_sheet(),
             ChromeCommand::AddressFocusChanged { focused } => {
@@ -2496,6 +2882,7 @@ impl Shared {
 
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
+        self.drain_acp_events();
         self.park_due_agent_tabs();
         #[cfg(target_os = "macos")]
         self.close_page_closed_tabs();
@@ -2668,7 +3055,14 @@ fn build_child(builder: WebViewBuilder, window: &Window, bounds: Rect) -> Result
 
 fn chrome_protocol(_id: wry::WebViewId, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let path = request.uri().path();
-    let (body, mime) = if path.ends_with("chrome.css") {
+    // Panel assets matched BEFORE the chrome fallback (plan Task 4).
+    let (body, mime) = if path.ends_with("panel.css") {
+        (PANEL_CSS, "text/css")
+    } else if path.ends_with("panel.js") {
+        (PANEL_JS, "text/javascript")
+    } else if path.ends_with("panel.html") {
+        (PANEL_HTML, "text/html")
+    } else if path.ends_with("chrome.css") {
         (CHROME_CSS, "text/css")
     } else if path.ends_with("chrome.js") {
         (CHROME_JS, "text/javascript")
@@ -2798,19 +3192,26 @@ impl Drop for BrowserWindow {
         // Arc cycle. Break it so the webviews, private store and tao window
         // are actually freed (the window closes when its last Arc drops).
         // Dropped after unlocking: webview teardown may re-enter handlers.
-        let teardown = {
+        // The ACP client is taken out and dropped after unlocking too:
+        // its Drop kills the agent group and revokes the conversation.
+        let (teardown, acp_client) = {
             let mut s = self.shared.0.lock().unwrap();
             #[cfg(target_os = "macos")]
             let store = s.private_store.take();
             #[cfg(not(target_os = "macos"))]
             let store = ();
             (
-                s.chrome.take(),
-                std::mem::take(&mut s.pages),
-                s.window.take(),
-                store,
+                (
+                    s.chrome.take(),
+                    s.panel.take(),
+                    std::mem::take(&mut s.pages),
+                    s.window.take(),
+                    store,
+                ),
+                s.acp_client.take(),
             )
         };
+        drop(acp_client);
         drop(teardown);
     }
 }
@@ -2818,21 +3219,21 @@ impl Drop for BrowserWindow {
 /// Open a new private window (⌘⇧N): its own tao window, its own shared
 /// non-persistent store, no session writer, no restore (D-15). Called
 /// repeatedly for independent private windows.
-pub fn open_private_window<T: 'static>(target: &EventLoopWindowTarget<T>) -> Result<BrowserWindow> {
-    BrowserWindow::new_with_kind(target, WindowKind::Private)
+pub fn open_private_window<T: 'static>(
+    target: &EventLoopWindowTarget<T>,
+    runtime: Option<tokio::runtime::Handle>,
+) -> Result<BrowserWindow> {
+    BrowserWindow::new_with_kind(target, WindowKind::Private, runtime)
 }
 
 impl BrowserWindow {
-    pub fn new<T: 'static>(target: &EventLoopWindowTarget<T>) -> Result<Self> {
-        Self::new_with_kind(target, WindowKind::Normal)
-    }
-
     /// Kind is chosen once here and drives store selection, session
     /// persistence, restore, chrome payload and title for the window's
     /// whole life (T-04-02).
     pub fn new_with_kind<T: 'static>(
         target: &EventLoopWindowTarget<T>,
         kind: WindowKind,
+        runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Self> {
         let title = match kind {
             WindowKind::Normal => "Lume",
@@ -2858,7 +3259,7 @@ impl BrowserWindow {
             WindowKind::Private => (None, None),
         };
         let writer_tx = writer.as_ref().and_then(|w| w.sender());
-        let shared = Shared::new(window.clone(), size, kind, writer_tx);
+        let shared = Shared::new(window.clone(), size, kind, writer_tx, runtime);
 
         let ipc = shared.clone();
         let chrome = build_child(
@@ -2957,10 +3358,14 @@ impl BrowserWindow {
             };
             let _ = chrome.set_bounds(bounds);
         }
+        let bounds = page_bounds_for(size, state.panel_open, state.panel_width);
         for page in state.pages.values() {
             if let Some(view) = &page.view {
-                let _ = view.set_bounds(page_bounds(size));
+                let _ = view.set_bounds(bounds);
             }
+        }
+        if let Some(panel) = &state.panel {
+            let _ = panel.set_bounds(panel_bounds(size, state.panel_open, state.panel_width));
         }
         drop(state);
         self.shared.restack_agent_tabs();
@@ -3022,6 +3427,12 @@ impl BrowserWindow {
         self.shared.set_external_access(on);
     }
 
+    /// Wire the bridge hub + socket for this window's agent panel
+    /// (owner window only; called by main after bridge start).
+    pub fn set_bridge(&self, hub: super::bridge::ConversationHub, socket: std::path::PathBuf) {
+        self.shared.set_bridge(hub, socket);
+    }
+
     /// D-10 first-enable confirmation as an NSAlert sheet (never
     /// runModal: a nested loop would stall the driver drain). The
     /// answer arrives on `tx`; the caller applies it on the main loop.
@@ -3080,6 +3491,24 @@ mod tests {
             _ => panic!("logical bounds expected"),
         };
         assert_eq!((y, w, h), (80.0, 1024.0, 688.0));
+        // Panel open: page narrows by displayed width for every tab.
+        let open_page = page_bounds_for(size, true, 360.0);
+        assert!(matches!(open_page.size, Size::Logical(s) if s.width == 664.0));
+        let panel = panel_bounds(size, true, 360.0);
+        assert!(matches!(panel.position, Position::Logical(p) if p.x == 664.0 && p.y == 80.0));
+        assert!(matches!(panel.size, Size::Logical(s) if s.width == 360.0));
+        // Narrow window clamps displayed width (page keeps >=160px).
+        let narrow = PhysicalSize::new(480, 600);
+        assert!(
+            matches!(page_bounds_for(narrow, true, 360.0).size, Size::Logical(s) if s.width == 160.0)
+        );
+        assert!(
+            matches!(panel_bounds(narrow, true, 360.0).size, Size::Logical(s) if s.width == 320.0)
+        );
+        // Closed panel subtracts nothing.
+        assert!(
+            matches!(page_bounds_for(size, false, 360.0).size, Size::Logical(s) if s.width == 1024.0)
+        );
         let tiny = page_bounds(PhysicalSize::new(480, 40));
         assert!(matches!(tiny.size, Size::Logical(s) if s.height == 0.0));
         assert!(matches!(chrome_bounds(size).size, Size::Logical(s) if s.height == 80.0));
