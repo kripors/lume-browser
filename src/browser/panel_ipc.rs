@@ -36,6 +36,8 @@ pub enum PanelEvent {
     AgentExited {
         code: String,
     },
+    /// The user opened the panel: the composer takes the cursor.
+    PanelOpened,
     /// Transcript cleared host-side (new conversation): panel resets.
     ConversationReset,
 }

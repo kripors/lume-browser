@@ -868,12 +868,38 @@ impl Shared {
         if let (Some(panel_wv), Some(chrome_wv)) = (panel_wv, chrome_wv)
             && let Some(parent) = unsafe { panel_wv.superview() }
         {
+            let views = parent.subviews();
+            let position = |wv: &objc2_web_kit::WKWebView| {
+                views.iter().position(|v| std::ptr::addr_eq(&*v, wv))
+            };
+            if let (Some(panel), Some(chrome)) = (position(&panel_wv), position(&chrome_wv))
+                && panel + 1 == chrome
+            {
+                return;
+            }
+            // Re-adding a view takes the keyboard from it: this runs on
+            // every restack, so move only when needed and hand it back.
+            let had_keyboard = self.panel_has_keyboard();
             parent.addSubview_positioned_relativeTo(
                 &panel_wv,
                 objc2_app_kit::NSWindowOrderingMode::Below,
                 Some(&chrome_wv),
             );
+            if had_keyboard && let Some(window) = panel_wv.window() {
+                window.makeFirstResponder(Some(&panel_wv));
+            }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn panel_has_keyboard(&self) -> bool {
+        use wry::WebViewExtMacOS;
+        let panel = self.0.lock().unwrap().panel.as_ref().map(|v| v.webview());
+        panel.is_some_and(|wv| {
+            wv.window()
+                .and_then(|w| w.firstResponder())
+                .is_some_and(|r| std::ptr::addr_eq(&*r, &*wv))
+        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2204,13 +2230,34 @@ impl Shared {
             self.ensure_panel();
         }
         #[cfg(target_os = "macos")]
-        if let Some(wv) = {
+        let had_keyboard = self.panel_has_keyboard();
+        #[cfg(target_os = "macos")]
+        let panel_wv = {
             use wry::WebViewExtMacOS;
             self.0.lock().unwrap().panel.as_ref().map(|v| v.webview())
-        } {
-            suppress_page_focus(&wv, !open);
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(wv) = &panel_wv {
+            suppress_page_focus(wv, !open);
         }
         self.reapply_panel_bounds();
+        // The user opened the panel to type in it; closing it from
+        // inside gives the keyboard back to the page.
+        #[cfg(target_os = "macos")]
+        if open {
+            if let Some(wv) = &panel_wv
+                && let Some(window) = wv.window()
+            {
+                window.makeFirstResponder(Some(wv));
+            }
+            self.emit_panel(&super::panel_ipc::PanelEvent::PanelOpened);
+        } else if had_keyboard && let Some(active) = self.active_id() {
+            self.with_cloned_wkwebview(active, |wv| {
+                if let Some(window) = wv.window() {
+                    window.makeFirstResponder(Some(wv));
+                }
+            });
+        }
         self.emit(&ChromeEvent::PanelOpenChanged { open });
     }
 
@@ -2327,11 +2374,14 @@ impl Shared {
             let Some(client) = &state.acp_client else {
                 return;
             };
+            // Read before draining: an event sent just before the end
+            // must not be dropped with the client.
+            let ended = client.is_ended();
             let mut events = Vec::new();
             while let Ok(ev) = client.try_recv() {
                 events.push(ev);
             }
-            (events, client.is_ended())
+            (events, ended)
         };
         let mut saw_exit = ended;
         for ev in events {

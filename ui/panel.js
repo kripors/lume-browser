@@ -114,6 +114,9 @@ window.__lume_receive = (event) => {
       setRunning(false);
       appendStatus("The agent stopped unexpectedly. Send again to restart it.", true);
       break;
+    case "panel_opened":
+      inputEl.focus();
+      break;
     case "conversation_reset":
       clearThinking();
       streamingBubble = null;
@@ -130,6 +133,7 @@ window.__lume_receive = (event) => {
 sendBtn.addEventListener("click", () => {
   if (running) stopReply();
   else sendMessage();
+  inputEl.focus();
 });
 $("new-conversation-btn").addEventListener("click", () => {
   send({ type: "new_conversation" });
@@ -153,4 +157,5 @@ inputEl.addEventListener("input", () => {
 });
 
 setRunning(false);
+inputEl.focus();
 send({ type: "ready" });
