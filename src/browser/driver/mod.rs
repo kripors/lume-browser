@@ -123,6 +123,10 @@ pub fn wait_text_matches(collapsed_haystack: &str, needle: &str) -> bool {
 /// (Rust `chars`), enforced host-side after decode.
 pub const EXTRACT_DEFAULT_CHARS: usize = 10_000;
 pub const EXTRACT_MAX_CHARS: usize = 50_000;
+/// Video transcript cap, in bytes: about an hour of speech. Together with
+/// a default extract it stays under the 25k-token tool result limit of
+/// Claude Code. shortcut: longer videos are cut, add paging if needed.
+pub const TRANSCRIPT_MAX_BYTES: usize = 60_000;
 /// Meta keys extract may report (allowlist, TOOL-07).
 pub const EXTRACT_META_KEYS: [&str; 4] = ["og:title", "og:description", "description", "canonical"];
 
@@ -156,6 +160,16 @@ pub struct Extracted {
     pub structured: StructuredData,
     pub truncated: bool,
     pub omitted_chars: usize,
+    /// What is said in the video on the page, with time marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<Transcript>,
+}
+
+/// Untrusted page text, like `Extracted::text`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transcript {
+    pub text: String,
+    pub truncated: bool,
 }
 
 /// Outcome of a host-side navigation (TOOL-04). `completed` reflects an
@@ -436,6 +450,28 @@ pub fn decode_extract(body: &str, limit: usize) -> Result<Extracted, DriverError
         structured,
         truncated,
         omitted_chars,
+        transcript: None,
+    })
+}
+
+/// One poll of the page's `transcript()`: None while it is still opening,
+/// `Some(None)` when the page has no transcript to give.
+pub fn decode_transcript(body: &str) -> Result<Option<Option<Transcript>>, DriverError> {
+    let value = decode_envelope(body)?;
+    Ok(match value.get("state").and_then(|v| v.as_str()) {
+        Some("pending") => None,
+        Some("ready") => {
+            let raw = value.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let mut text = strip_control_chars(raw);
+            let mut end = text.len().min(TRANSCRIPT_MAX_BYTES);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let truncated = end < text.len();
+            text.truncate(end);
+            Some((!text.is_empty()).then_some(Transcript { text, truncated }))
+        }
+        _ => Some(None),
     })
 }
 
@@ -1117,6 +1153,27 @@ mod tests {
         let snap = decode_snapshot(&body).expect("valid snapshot");
         assert_eq!(snap.nodes.len(), SNAPSHOT_NODE_CAP);
         assert_eq!(snap.truncated.unwrap().omitted, 8);
+    }
+
+    #[test]
+    fn transcript_poll_states_and_byte_cap() {
+        let poll = |v: serde_json::Value| {
+            decode_transcript(&serde_json::json!({"ok": true, "value": v}).to_string()).unwrap()
+        };
+        assert_eq!(poll(serde_json::json!({"state": "pending"})), None);
+        assert_eq!(poll(serde_json::json!({"state": "none"})), Some(None));
+        assert_eq!(
+            poll(serde_json::json!({"state": "ready", "text": ""})),
+            Some(None)
+        );
+        let short = poll(serde_json::json!({"state": "ready", "text": "[0:01] oi\u{0007}"}));
+        let short = short.unwrap().unwrap();
+        assert_eq!((short.text.as_str(), short.truncated), ("[0:01] oi", false));
+        // Three-byte characters: the cut must land between characters.
+        let long = "あ".repeat(TRANSCRIPT_MAX_BYTES);
+        let long = poll(serde_json::json!({"state": "ready", "text": format!("a{long}")}));
+        let long = long.unwrap().unwrap();
+        assert!(long.truncated && long.text.len() <= TRANSCRIPT_MAX_BYTES);
     }
 
     #[test]

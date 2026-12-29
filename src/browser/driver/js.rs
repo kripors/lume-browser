@@ -743,6 +743,25 @@ impl JsPageDriver {
         }
     }
 
+    /// Transcript of the video on the page, if it has one. A failed read
+    /// never fails the extract; only a revoked call does.
+    fn transcript(&self, tab: TabId) -> Result<Option<super::Transcript>, DriverError> {
+        // The page gives up first (4 s for the button, 8 s for the text).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            self.check_bridge_revoked()?;
+            let Ok(body) = self.dispatch(tab, self.verb_script("transcript()".into())) else {
+                break;
+            };
+            match super::decode_transcript(&body) {
+                Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+                Ok(Some(found)) => return Ok(found),
+                Err(_) => break,
+            }
+        }
+        Ok(None)
+    }
+
     /// Current field value by ref (late-revert check). None when the
     /// read cannot complete; never an error the caller must surface.
     fn read_value(&self, tab: TabId, r: &RefId) -> Option<String> {
@@ -1731,6 +1750,8 @@ impl PageDriver for JsPageDriver {
     fn extract(&self, tab: TabId, limits: ExtractLimits) -> Result<Extracted, DriverError> {
         let limit = clamp_extract_limit(limits.max_chars);
         let body = self.dispatch(tab, self.verb_script(format!("extract({limit})")))?;
-        decode_extract(&body, limit)
+        let mut extracted = decode_extract(&body, limit)?;
+        extracted.transcript = self.transcript(tab)?;
+        Ok(extracted)
     }
 }

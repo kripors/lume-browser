@@ -790,6 +790,67 @@
     } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
   }
 
+  // YouTube transcript, read through the page's own "Show transcript"
+  // button. The host polls this while `state` is "pending". One record
+  // per video: YouTube swaps videos without a new document.
+  let video = null;
+  function transcriptRows() {
+    return [...document.querySelectorAll('transcript-segment-view-model, ytd-transcript-segment-renderer')];
+  }
+  function transcriptText(rows) {
+    let out = '', lineStart = 0;
+    for (const row of rows) {
+      const timeEl = row.querySelector('.ytwTranscriptSegmentViewModelTimestamp, .segment-timestamp');
+      const textEl = row.querySelector('span[role="text"], .segment-text');
+      const text = _str(textEl ? textEl.textContent : '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const time = _str(timeEl ? timeEl.textContent : '').trim();
+      const secs = time.split(':').reduce((total, part) => total * 60 + (+part || 0), 0);
+      // One time mark per half minute keeps long videos short.
+      if (!out || secs - lineStart >= 30) {
+        out += (out ? '\n' : '') + (time ? '[' + time + '] ' : '') + text;
+        lineStart = secs;
+      } else out += ' ' + text;
+    }
+    return out;
+  }
+  function transcript() {
+    try {
+      const id = location.pathname === '/watch' && document.querySelector('ytd-app')
+        ? new URLSearchParams(location.search).get('v') : null;
+      if (!id) return { ok: true, value: { state: 'none' } };
+      const now = Date.now();
+      if (!video || video.id !== id) video = { id, since: now, before: '', opened: false, last: '', text: '' };
+      const v = video;
+      if (v.text) return { ok: true, value: { state: 'ready', text: v.text } };
+      const shown = transcriptRows().filter((row) => row.getClientRects().length > 0);
+      const text = transcriptText(shown);
+      // Unchanged since the last poll: the list is complete. Equal to what
+      // the page held before the click: it may be the previous video's.
+      if (text && text === v.last && text !== v.before) {
+        v.text = text;
+        if (v.opened) {
+          const panel = shown[0].closest('ytd-engagement-panel-section-list-renderer');
+          const close = panel && panel.querySelector('#visibility-button button');
+          if (close) close.click();
+        }
+        return { ok: true, value: { state: 'ready', text } };
+      }
+      v.last = text;
+      if (!text && !v.opened) {
+        const buttons = [...document.querySelectorAll('ytd-video-description-transcript-section-renderer button')];
+        const button = buttons.find((b) => b.getClientRects().length > 0) || buttons[0];
+        if (button) {
+          v.before = transcriptText(transcriptRows());
+          v.opened = true;
+          v.since = now;
+          button.click();
+        }
+      }
+      return { ok: true, value: { state: now - v.since > (v.opened ? 8000 : 4000) ? 'none' : 'pending' } };
+    } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
+  }
+
   function snapshot() {
     try {
       const visible = [], offViewport = [], unseen = [];
@@ -889,7 +950,7 @@
   }
 
   trackSecrets();
-  const api = Object.freeze({ snapshot, click, fill, readValue, prepareTrusted, armTrusted, trustedHit, focusTrusted, scroll, evidence, probe, extract });
+  const api = Object.freeze({ snapshot, click, fill, readValue, prepareTrusted, armTrusted, trustedHit, focusTrusted, scroll, evidence, probe, extract, transcript });
   try {
     Object.defineProperty(window, '__lume_page_driver', { value: api, writable: false, configurable: false, enumerable: true });
   } catch (e) {

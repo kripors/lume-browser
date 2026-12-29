@@ -190,7 +190,7 @@ pub fn build_summary_prompt(
     let context = build_prompt("", context);
     let tab = tab.0;
     format!(
-        "{context}Summarize the page identified above for the user, in the user's system language ({system_language}). It is tab {tab}: read it with the snapshot/extract tools and pass that tab id. Do not change anything on the page. Keep it concise."
+        "{context}Summarize the page identified above for the user, in the user's system language ({system_language}). It is tab {tab}: read it with the snapshot/extract tools and pass that tab id. Do not change anything on the page. Keep it concise. If the extract result has a `transcript`, the page is a video: summarize what is said in it, not its description. Open with one or two sentences (title, author, length, date, what the video is about), then group the content by topic under short headings, with the concrete steps, tools, numbers and conclusions, including problems the author ran into. End with costs, links or promotions worth knowing. If the transcript is marked truncated, say up to which time it goes. If the page is a video without a transcript, say in one line that the summary uses only the description."
     )
 }
 
