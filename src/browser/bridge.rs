@@ -685,6 +685,9 @@ pub enum GateNotification {
         title: String,
         expired: bool,
     },
+    /// The visible question's tab was closed: counts as no for that
+    /// tab, card disappears, thread line with no Allow button.
+    TabClosed,
 }
 
 #[derive(Default)]
@@ -1571,15 +1574,53 @@ impl ConversationHub {
         Some((line.tab, line.title, line.host))
     }
 
-    /// Drop recorded answers/lines for a closed tab in every
-    /// conversation (tab ids are never reused, but the answer must
-    /// not outlive the tab either).
+    /// A tab was closed: resolve its parked questions as no (the
+    /// visible card disappears and the thread gets the closed-tab
+    /// line; queued same-tab calls refuse too), then drop recorded
+    /// answers/lines for the tab in every conversation (tab ids are
+    /// never reused, but the answer must not outlive the tab either).
     pub fn forget_gate_tab(&self, tab: TabId) {
-        let mut convs = self.gate.convs.lock().unwrap();
-        for state in convs.values_mut() {
-            state.answers.remove(&tab);
-            state.epochs.remove(&tab);
-            state.lines.retain(|_, l| l.tab != tab);
+        let now = self.gate.now();
+        let mut affected: Vec<ConversationId> = Vec::new();
+        {
+            let mut convs = self.gate.convs.lock().unwrap();
+            for (conversation, state) in convs.iter_mut() {
+                let visible_here = state.visible.as_ref().is_some_and(|v| v.tab == tab);
+                let queued_here = state.queue.iter().any(|c| c.tab == tab);
+                if visible_here {
+                    let vis = state.visible.take().expect("checked above");
+                    state.record(vis.tab, false);
+                    state.finish(vis.clone(), GateDecision::RefuseNoAnswer);
+                    state
+                        .notifications
+                        .push_back(GateNotification::Resolved { pending_id: vis.id });
+                    state.notifications.push_back(GateNotification::TabClosed);
+                    state.release_same_tab(vis.tab);
+                    state.promote(now);
+                } else if queued_here {
+                    let mut keep = VecDeque::new();
+                    for call in std::mem::take(&mut state.queue) {
+                        if call.tab == tab {
+                            state.finish(call, GateDecision::RefuseNoAnswer);
+                        } else {
+                            keep.push_back(call);
+                        }
+                    }
+                    state.queue = keep;
+                }
+                if visible_here || queued_here {
+                    affected.push(*conversation);
+                }
+                state.answers.remove(&tab);
+                state.epochs.remove(&tab);
+                state.lines.retain(|_, l| l.tab != tab);
+            }
+        }
+        if !affected.is_empty() {
+            self.gate.cv.notify_all();
+            for conversation in affected {
+                self.gate.wake(conversation);
+            }
         }
     }
 
@@ -4284,6 +4325,61 @@ mod tests {
     }
 
     #[test]
+    fn gate_guard_restarts_on_reshow_for_card_and_line() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(77, TabOwner::User, false)]);
+        let now = gate_clock(&hub);
+        let handle = spawn_click(&fake, &hub, 1, 77);
+        let (pending_id, ..) = wait_visible(&hub, conv);
+        // 499 ms after first show: ignored; at 500 ms: accepted.
+        advance(&now, Duration::from_millis(499));
+        assert!(!hub.answer_permission(conv, pending_id, true));
+        advance(&now, Duration::from_millis(1));
+        assert!(hub.answer_permission(conv, pending_id, false));
+        let v = handle.join().unwrap();
+        assert_eq!(v["error"]["code"], "user_did_not_allow", "{v}");
+        assert!(state.evals.lock().unwrap().is_empty());
+        // The refusal line's guard restarts on re-show just like the
+        // card's: past the original guard, restart, then 499 ms is
+        // still ignored and 500 ms records the allow.
+        let notifications = hub.drain_gate_notifications(conv);
+        let line_id = notifications
+            .iter()
+            .find_map(|n| match n {
+                GateNotification::NoAnswerLine { line_id, .. } => Some(*line_id),
+                _ => None,
+            })
+            .expect("refusal line issued");
+        advance(&now, GATE_GUARD);
+        hub.restart_gate_guards(conv);
+        advance(&now, Duration::from_millis(499));
+        assert!(hub.allow_tab_by_line(conv, line_id).is_none());
+        assert_eq!(hub.recorded_answer(conv, TabId(77)), Some(false));
+        advance(&now, Duration::from_millis(1));
+        assert!(hub.allow_tab_by_line(conv, line_id).is_some());
+        assert_eq!(hub.recorded_answer(conv, TabId(77)), Some(true));
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn gate_guard_card_restart_499_500() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(77, TabOwner::User, false)]);
+        let now = gate_clock(&hub);
+        let handle = spawn_click(&fake, &hub, 1, 77);
+        let (pending_id, ..) = wait_visible(&hub, conv);
+        // Expire the first guard, restart it (re-show), boundary again.
+        advance(&now, GATE_GUARD);
+        hub.restart_gate_guards(conv);
+        advance(&now, Duration::from_millis(499));
+        assert!(!hub.answer_permission(conv, pending_id, true));
+        assert!(hub.gate_visible(conv).is_some());
+        advance(&now, Duration::from_millis(1));
+        assert!(hub.answer_permission(conv, pending_id, true));
+        let v = handle.join().unwrap();
+        assert!(v.get("result").is_some(), "{v}");
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
     fn gate_promotion_too_late_user_busy_records_nothing() {
         let (fake, state, hub, conv) = direct_fake(vec![
             bt(77, TabOwner::User, false),
@@ -4520,14 +4616,31 @@ mod tests {
             bt(78, TabOwner::User, false),
         ]);
         let now = gate_clock(&hub);
-        // Tab closed during the wait.
+        // Tab closed during the wait: the host resolves the question
+        // as no (card disappears, TabClosed line, nothing evaluates).
         let a = spawn_click(&fake, &hub, 1, 77);
         let _ = wait_visible(&hub, conv);
         state.tabs.lock().unwrap().retain(|t| t.id != TabId(77));
-        answer_visible(&hub, conv, &now, true);
+        hub.forget_gate_tab(TabId(77));
         let v = a.join().unwrap();
-        assert_eq!(v["error"]["code"], "tab_not_found", "{v}");
+        assert_eq!(v["error"]["code"], "user_did_not_allow", "{v}");
         assert!(state.evals.lock().unwrap().is_empty());
+        assert!(hub.gate_visible(conv).is_none(), "card gone");
+        assert_eq!(hub.recorded_answer(conv, TabId(77)), None);
+        let notifications = hub.drain_gate_notifications(conv);
+        assert!(
+            notifications
+                .iter()
+                .any(|n| matches!(n, GateNotification::TabClosed)),
+            "closed-tab line notification: {notifications:?}"
+        );
+        assert!(
+            notifications
+                .iter()
+                .any(|n| matches!(n, GateNotification::NoAnswerLine { .. }))
+                == false,
+            "closed-tab line carries no Allow button: {notifications:?}"
+        );
         // Tab taken over (owner changed) during the wait.
         let b = spawn_click(&fake, &hub, 1, 78);
         let _ = wait_visible(&hub, conv);

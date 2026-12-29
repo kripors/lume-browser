@@ -416,6 +416,17 @@ fn main() -> Result<()> {
                 modifiers = m;
             }
             Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                window_id,
+                ..
+            } => {
+                // Window became key: restart the 500 ms D-03 answer
+                // guard (the card/lines are visible again).
+                if let Some(i) = by_id(&windows, window_id) {
+                    windows[i].restart_gate_guards_on_key();
+                }
+            }
+            Event::WindowEvent {
                 event: WindowEvent::KeyboardInput { event: key, .. },
                 window_id,
                 ..

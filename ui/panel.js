@@ -659,27 +659,56 @@ function showCard(event) {
   afterAppend();
 }
 
+// Focus after an answer: only an answer given from inside the card
+// (keyboard activation while focus is in it) moves focus to the
+// composer; a mouse answer leaves focus where it was.
+let focusComposerAfterAnswer = false;
 function hideCard() {
-  const hadFocus = cardEl.contains(document.activeElement);
+  const move = focusComposerAfterAnswer;
+  focusComposerAfterAnswer = false;
   cardEl.hidden = true;
   pendingId = null;
-  if (hadFocus) inputEl.focus();
+  if (move) inputEl.focus();
 }
 
-$("permission-allow").addEventListener("click", () => {
+function answerCard(allow, ev) {
   if (pendingId == null) return;
-  send({ type: "answer_permission", pending_id: pendingId, allow: true });
-});
-$("permission-deny").addEventListener("click", () => {
-  if (pendingId == null) return;
-  send({ type: "answer_permission", pending_id: pendingId, allow: false });
-});
+  const keyboard = !ev || ev.detail === 0;
+  focusComposerAfterAnswer = keyboard && cardEl.contains(document.activeElement);
+  send({ type: "answer_permission", pending_id: pendingId, allow });
+}
+
+$("permission-allow").addEventListener("click", (e) => answerCard(true, e));
+$("permission-deny").addEventListener("click", (e) => answerCard(false, e));
 cardEl.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && pendingId != null) {
+  if (e.key === "Escape" && pendingId != null && !imeActiveNow(e)) {
     e.preventDefault();
+    focusComposerAfterAnswer = true;
     send({ type: "answer_permission", pending_id: pendingId, allow: false });
   }
 });
+
+function imeActiveNow(e) {
+  return composing || e.isComposing || e.keyCode === 229;
+}
+
+// Esc priority (UI-SPEC): IME composition first (Esc belongs to the
+// input method), then the agent-switch bar (04-06 — present bar means
+// Esc cancels the switch, never closes), then the card only when
+// focus is inside it (handled above), else close the panel. Esc
+// never stops a running reply.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || imeActiveNow(e)) return;
+  if (typeof dragState !== "undefined" && dragState) return;
+  const bar = document.getElementById("switch-bar");
+  if ((bar && !bar.hidden) || (window.__lume_switch_bar_present && window.__lume_switch_bar_present())) {
+    return;
+  }
+  if (cardEl.contains(document.activeElement)) return;
+  send({ type: "close_panel" });
+});
+document.addEventListener("compositionstart", () => { composing = true; });
+document.addEventListener("compositionend", () => { composing = false; });
 
 function sendMessage() {
   const text = inputEl.value;
@@ -832,9 +861,9 @@ inputEl.addEventListener("keydown", (e) => {
     if (imeActive) return;
     e.preventDefault();
     if (!running || stopping) sendMessage();
-  } else if (e.key === "Escape" && !imeActive) {
-    send({ type: "close_panel" });
   }
+  // Esc here is handled by the document-level priority handler
+  // (IME → switch bar → card → close), draft kept either way.
 });
 inputEl.addEventListener("input", () => {
   applyGateWaiting();

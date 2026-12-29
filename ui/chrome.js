@@ -391,6 +391,10 @@ window.__lume_receive = (event) => {
   }
 };
 
+window.__lume_focus_chat = () => {
+  if (chatBtn) chatBtn.focus();
+};
+
 window.__lume_focus_address = () => {
   addressEl.focus();
   // Focus shows full URL (or preserved draft) with all text selected (D-11).

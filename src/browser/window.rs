@@ -384,6 +384,7 @@ fn displayed_panel_width(size: PhysicalSize<u32>, panel_open: bool, panel_width:
 
 /// Z-order rule for the asserted stacking (test-only path): the panel
 /// sits above every page view and directly below chrome.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 fn panel_order_ok(panel_pos: usize, chrome_pos: usize, page_positions: &[usize]) -> bool {
     panel_pos + 1 == chrome_pos && page_positions.iter().all(|&p| p < panel_pos)
 }
@@ -455,10 +456,36 @@ struct PageRuntime {
     stacked: bool,
 }
 
+/// How the panel was opened (focus-return memory, per open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelOpener {
+    /// Balloon button click.
+    Balloon,
+    /// ⌘⇧A shortcut.
+    Shortcut,
+    /// Summarize button click.
+    SummarizeClick,
+    /// ⌘⇧S shortcut.
+    SummarizeKeyboard,
+    /// No opener recorded (close-only paths).
+    None,
+}
+
+/// Element holding the keyboard when the panel opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelPrevFocus {
+    Address,
+    Page,
+    Chrome,
+    None,
+}
+
 struct State {
     chrome: Option<WebView>,
     panel: Option<WebView>,
     panel_open: bool,
+    panel_opener: PanelOpener,
+    panel_prev_focus: PanelPrevFocus,
     panel_ready: bool,
     panel_early: Vec<String>,
     panel_width: f64,
@@ -783,6 +810,8 @@ impl Shared {
             chrome: None,
             panel: None,
             panel_open: false,
+            panel_opener: PanelOpener::None,
+            panel_prev_focus: PanelPrevFocus::None,
             panel_ready: false,
             panel_early: Vec::new(),
             panel_width: PANEL_DEFAULT_WIDTH,
@@ -1002,6 +1031,12 @@ impl Shared {
         self.emit_summarize_state();
     }
 
+    /// Window became key: the card/lines become visible again, so the
+    /// 500 ms answer guard restarts (60 s expiry clock does not).
+    pub fn restart_gate_guards_on_key(&self) {
+        self.restart_my_gate_guards();
+    }
+
     /// Restart the 500 ms gate guard for this window's conversation
     /// (panel reopen / cheat-sheet close / window key).
     fn restart_my_gate_guards(&self) {
@@ -1082,6 +1117,26 @@ impl Shared {
                 }
             });
         }
+        // A hidden panel must never hold the keyboard either: if it is
+        // still first responder while closed, hand the keyboard to the
+        // active page (typing/clicking in a closed panel is not input).
+        {
+            use wry::WebViewExtMacOS;
+            let (panel_wv, panel_open) = {
+                let state = self.0.lock().unwrap();
+                (state.panel.as_ref().map(|v| v.webview()), state.panel_open)
+            };
+            if let Some(panel_wv) = panel_wv
+                && !panel_open
+            {
+                suppress_page_focus(&panel_wv, true);
+                if let Some(responder) = panel_wv.window().and_then(|w| w.firstResponder())
+                    && std::ptr::addr_eq(&*responder, &*panel_wv)
+                {
+                    held_in_background = true;
+                }
+            }
+        }
         if held_in_background && let Some(active) = active {
             self.with_cloned_wkwebview(active, |wv| {
                 if let Some(window) = wv.window() {
@@ -1089,6 +1144,83 @@ impl Shared {
                 }
             });
         }
+    }
+
+    /// Which surface currently holds the keyboard (focus-return memory
+    /// captured when the panel opens).
+    #[cfg(target_os = "macos")]
+    fn current_keyboard_focus(&self) -> PanelPrevFocus {
+        use wry::WebViewExtMacOS;
+        let (address, chrome_wv, panel_wv) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.address_focused,
+                state.chrome.as_ref().map(|v| v.webview()),
+                state.panel.as_ref().map(|v| v.webview()),
+            )
+        };
+        if address {
+            return PanelPrevFocus::Address;
+        }
+        let responder = chrome_wv
+            .as_ref()
+            .and_then(|w| w.window())
+            .and_then(|w| w.firstResponder());
+        let Some(responder) = responder else {
+            return PanelPrevFocus::None;
+        };
+        if let Some(chrome) = &chrome_wv
+            && std::ptr::addr_eq(&*responder, &**chrome)
+        {
+            return PanelPrevFocus::Chrome;
+        }
+        if let Some(panel) = &panel_wv
+            && std::ptr::addr_eq(&*responder, &**panel)
+        {
+            return PanelPrevFocus::None;
+        }
+        PanelPrevFocus::Page
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn current_keyboard_focus(&self) -> PanelPrevFocus {
+        if self.0.lock().unwrap().address_focused {
+            PanelPrevFocus::Address
+        } else {
+            PanelPrevFocus::Page
+        }
+    }
+
+    /// Give the window's keyboard to the chrome webview, then run a
+    /// chrome-side focus script (balloon / address bar).
+    #[cfg(target_os = "macos")]
+    fn focus_chrome_js(&self, script: &str) {
+        use wry::WebViewExtMacOS;
+        let chrome_wv = {
+            let state = self.0.lock().unwrap();
+            state.chrome.as_ref().map(|v| v.webview())
+        };
+        if let Some(wv) = &chrome_wv
+            && let Some(window) = wv.window()
+        {
+            window.makeFirstResponder(Some(wv));
+        }
+        let state = self.0.lock().unwrap();
+        if let Some(chrome) = &state.chrome {
+            let _ = chrome.evaluate_script(script);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn focus_chrome_js(&self, script: &str) {
+        let state = self.0.lock().unwrap();
+        if let Some(chrome) = &state.chrome {
+            let _ = chrome.evaluate_script(script);
+        }
+    }
+
+    fn focus_chat_js(&self) {
+        self.focus_chrome_js("window.__lume_focus_chat && window.__lume_focus_chat()");
     }
 
     /// In-work agent webviews: same bounds as the active page, ordered
@@ -1188,7 +1320,13 @@ impl Shared {
                     views.iter().position(|v| std::ptr::addr_eq(&*v, wv))
                 };
                 if let (Some(panel), Some(chrome)) = (pos(&panel_wv), pos(&chrome_wv)) {
-                    debug_assert!(panel + 1 == chrome, "panel must sit directly below chrome");
+                    // Page views are bounds-disjoint from the panel
+                    // (exact tiling), so the asserted invariant here
+                    // is panel directly below chrome.
+                    debug_assert!(
+                        panel_order_ok(panel, chrome, &[]),
+                        "panel must sit directly below chrome"
+                    );
                 }
             }
         }
@@ -2563,13 +2701,28 @@ impl Shared {
     }
 
     fn toggle_panel(&self, force: Option<bool>) {
+        self.toggle_panel_from(force, PanelOpener::None);
+    }
+
+    /// Open/close with focus memory: on a closed→open transition the
+    /// opener and the previously focused surface are remembered; on
+    /// close, keyboard openers return focus to the balloon, others to
+    /// the remembered surface (address bar / page / chrome).
+    fn toggle_panel_from(&self, force: Option<bool>, opener: PanelOpener) {
+        let prev_focus_now = self.current_keyboard_focus();
         let open = {
             let mut state = self.0.lock().unwrap();
             if state.kind == WindowKind::Private {
                 return;
             }
+            let was_open = state.panel_open;
             state.panel_open = force.unwrap_or(!state.panel_open);
-            state.panel_open
+            let open = state.panel_open;
+            if open && !was_open {
+                state.panel_opener = opener;
+                state.panel_prev_focus = prev_focus_now;
+            }
+            open
         };
         if open {
             self.ensure_panel();
@@ -2601,12 +2754,51 @@ impl Shared {
             self.restart_my_gate_guards();
             self.emit_gate_state();
             self.emit_chip();
-        } else if had_keyboard && let Some(active) = self.active_id() {
-            self.with_cloned_wkwebview(active, |wv| {
-                if let Some(window) = wv.window() {
-                    window.makeFirstResponder(Some(wv));
+        } else {
+            // Focus return (UI-SPEC): keyboard openers → balloon;
+            // otherwise the surface focused when the panel opened.
+            // The legacy had-keyboard page hand-back covers the
+            // unrecorded case.
+            let (opener, prev) = {
+                let state = self.0.lock().unwrap();
+                (state.panel_opener, state.panel_prev_focus)
+            };
+            match opener {
+                PanelOpener::Shortcut | PanelOpener::SummarizeKeyboard => {
+                    self.focus_chat_js();
                 }
-            });
+                _ => match prev {
+                    PanelPrevFocus::Address => {
+                        self.focus_chrome_js(
+                            "window.__lume_focus_address && window.__lume_focus_address()",
+                        );
+                    }
+                    PanelPrevFocus::Chrome => self.focus_chat_js(),
+                    PanelPrevFocus::Page => {
+                        #[cfg(target_os = "macos")]
+                        if let Some(active) = self.active_id() {
+                            self.with_cloned_wkwebview(active, |wv| {
+                                if let Some(window) = wv.window() {
+                                    window.makeFirstResponder(Some(wv));
+                                }
+                            });
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = prev;
+                    }
+                    PanelPrevFocus::None =>
+                    {
+                        #[cfg(target_os = "macos")]
+                        if had_keyboard && let Some(active) = self.active_id() {
+                            self.with_cloned_wkwebview(active, |wv| {
+                                if let Some(window) = wv.window() {
+                                    window.makeFirstResponder(Some(wv));
+                                }
+                            });
+                        }
+                    }
+                },
+            }
         }
         self.emit(&ChromeEvent::PanelOpenChanged { open });
     }
@@ -2965,7 +3157,7 @@ impl Shared {
     /// Summarize the active tab into this conversation (D-07/D-08).
     /// Every guard is re-checked host-side; a disabled state is a
     /// no-op (the button already shows the reason).
-    fn request_summary(&self) {
+    fn request_summary(&self, from_keyboard: bool) {
         use crate::acp::client::{ActiveTabContext, build_summary_prompt};
         if self.summarize_reason().is_some() {
             self.emit_summarize_state();
@@ -2999,7 +3191,14 @@ impl Shared {
         let prompt_text = build_summary_prompt(&context, &system_language());
         let was_open = self.0.lock().unwrap().panel_open;
         if !was_open {
-            self.toggle_panel(Some(true));
+            self.toggle_panel_from(
+                Some(true),
+                if from_keyboard {
+                    PanelOpener::SummarizeKeyboard
+                } else {
+                    PanelOpener::SummarizeClick
+                },
+            );
         }
         self.emit_panel(&super::panel_ipc::PanelEvent::SummaryRequested { chip_label });
         let retry_text = prompt_text.clone();
@@ -3334,6 +3533,12 @@ impl Shared {
                         pending_id,
                     });
                 }
+                super::bridge::GateNotification::TabClosed => {
+                    self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
+                        text: "That tab was closed, so nothing changed.".into(),
+                        allow_line_id: None,
+                    });
+                }
                 super::bridge::GateNotification::NoAnswerLine {
                     line_id,
                     title,
@@ -3413,8 +3618,8 @@ impl Shared {
                     self.set_zoom(id, percent);
                 }
             }
-            ChromeCommand::TogglePanel => self.toggle_panel(None),
-            ChromeCommand::SummarizeClicked => self.request_summary(),
+            ChromeCommand::TogglePanel => self.toggle_panel_from(None, PanelOpener::Balloon),
+            ChromeCommand::SummarizeClicked => self.request_summary(false),
             ChromeCommand::ToggleShortcuts => self.toggle_cheat_sheet(),
             ChromeCommand::CloseShortcuts => self.close_cheat_sheet(),
             ChromeCommand::AddressFocusChanged { focused } => {
@@ -3470,8 +3675,8 @@ impl Shared {
             // whole new tao window); here it is a deliberate no-op.
             ShortcutAction::NewPrivateWindow => {}
             ShortcutAction::ToggleCheatSheet => self.toggle_cheat_sheet(),
-            ShortcutAction::SummarizeThisPage => self.request_summary(),
-            ShortcutAction::ToggleAgentChat => self.toggle_panel(None),
+            ShortcutAction::SummarizeThisPage => self.request_summary(true),
+            ShortcutAction::ToggleAgentChat => self.toggle_panel_from(None, PanelOpener::Shortcut),
         }
     }
 
@@ -4369,6 +4574,10 @@ impl BrowserWindow {
 
     pub fn execute_action(&self, action: ShortcutAction) {
         self.shared.execute_action(action);
+    }
+
+    pub fn restart_gate_guards_on_key(&self) {
+        self.shared.restart_gate_guards_on_key();
     }
 
     pub fn is_cheat_open(&self) -> bool {
