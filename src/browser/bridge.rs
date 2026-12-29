@@ -613,16 +613,20 @@ type RevokeHook = Arc<dyn Fn(Vec<u64>) + Send + Sync>;
 /// collapse whitespace, truncate to 40 chars + `…`: a hostile page
 /// title cannot change the card's meaning (T-04-14).
 pub fn sanitize_card_title(title: &str) -> String {
+    clean_title(title, 40)
+}
+
+pub fn clean_title(title: &str, max: usize) -> String {
     let cleaned: String = title
         .chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                && !matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
         })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = collapsed.chars().take(40).collect();
-    if collapsed.chars().count() > 40 {
+    let mut out: String = collapsed.chars().take(max).collect();
+    if collapsed.chars().count() > max {
         out.push('…');
     }
     out
@@ -681,9 +685,6 @@ pub enum GateNotification {
         title: String,
         expired: bool,
     },
-    WaitingChanged {
-        waiting: bool,
-    },
 }
 
 #[derive(Default)]
@@ -695,7 +696,14 @@ struct GateConv {
     lines: HashMap<u64, GateLine>,
     outcomes: HashMap<u64, (GateDecision, u64)>,
     notifications: VecDeque<GateNotification>,
-    next_id: u64,
+}
+
+/// Question and line ids are unique across conversations: old lines
+/// stay in the transcript after a crash, and their buttons must never
+/// match a line of the next conversation.
+fn next_gate_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl GateConv {
@@ -739,8 +747,7 @@ impl GateConv {
         self.queue = keep;
     }
     fn issue_line(&mut self, call: &GateCall, now: Instant) -> u64 {
-        self.next_id += 1;
-        let line_id = self.next_id;
+        let line_id = next_gate_id();
         self.lines.insert(
             line_id,
             GateLine {
@@ -1084,6 +1091,11 @@ impl ConversationHub {
     pub fn revoke_full(&self, conversation: ConversationId) -> Vec<u64> {
         // Process death / drop: parked questions cancel, never evaluate.
         self.cancel_gate(conversation);
+        if let Some(state) = self.gate.convs.lock().unwrap().get_mut(&conversation) {
+            state.answers.clear();
+            state.epochs.clear();
+            state.lines.clear();
+        }
         let sessions = self.revoke(conversation);
         if let Some(windows) = self.windows.lock().unwrap().clone() {
             for session in &sessions {
@@ -1250,6 +1262,7 @@ impl ConversationHub {
         conversation: ConversationId,
         tool: &str,
         info: &BridgeTabInfo,
+        turn: u64,
     ) -> Result<u64, BridgeError> {
         let arrived = self.gate.now();
         let id;
@@ -1268,13 +1281,19 @@ impl ConversationHub {
             if state.parked() >= MAX_PARKED_PER_CONVERSATION {
                 return Err(GateDecision::RefuseQueueFull.refusal().unwrap());
             }
-            state.next_id += 1;
-            id = state.next_id;
+            // Stop clears the turn, then cancels the parked calls under
+            // this lock: a call that slips in after it must not ask.
+            if self.active_turn(conversation).map(|t| t.n) != Some(turn) {
+                return Err(BridgeError::no_active_turn());
+            }
+            id = next_gate_id();
             let mut call = GateCall {
                 id,
                 tab: info.id,
                 tool: tool.to_string(),
-                title: sanitize_card_title(&info.title),
+                title: Some(sanitize_card_title(&info.title))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Untitled page".into()),
                 host: card_host(&info.url),
                 arrived,
                 visible_since: None,
@@ -1292,9 +1311,6 @@ impl ConversationHub {
             } else {
                 state.queue.push_back(call);
             }
-            state
-                .notifications
-                .push_back(GateNotification::WaitingChanged { waiting: true });
         }
         self.gate.cv.notify_all();
         self.gate.wake(conversation);
@@ -1304,15 +1320,10 @@ impl ConversationHub {
             if let Some(state) = convs.get_mut(&conversation) {
                 state.sweep(now);
                 if let Some((decision, epoch)) = state.outcomes.remove(&id) {
-                    let empty = state.visible.is_none()
-                        && state.queue.is_empty()
-                        && state.outcomes.is_empty()
-                        && state.lines.is_empty()
-                        && state.notifications.is_empty();
-                    if empty {
-                        convs.remove(&conversation);
-                    }
                     drop(convs);
+                    // Expiry and promotion happen on this thread: the
+                    // window has to redraw the card.
+                    self.gate.wake(conversation);
                     return match decision.refusal() {
                         None => Ok(epoch),
                         Some(e) => Err(e),
@@ -1322,7 +1333,7 @@ impl ConversationHub {
             let (lock_guard, _) = self
                 .gate
                 .cv
-                .wait_timeout(convs, Duration::from_millis(5))
+                .wait_timeout(convs, Duration::from_millis(100))
                 .unwrap();
             convs = lock_guard;
         }
@@ -1375,11 +1386,6 @@ impl ConversationHub {
             }
             state.release_same_tab(vis.tab);
             state.promote(now);
-            state
-                .notifications
-                .push_back(GateNotification::WaitingChanged {
-                    waiting: state.waiting(),
-                });
             true
         };
         if answered {
@@ -1404,9 +1410,6 @@ impl ConversationHub {
                 for call in std::mem::take(&mut state.queue) {
                     state.finish(call, GateDecision::RefuseCancelled);
                 }
-                state
-                    .notifications
-                    .push_back(GateNotification::WaitingChanged { waiting: false });
             }
         }
         self.gate.cv.notify_all();
@@ -2447,7 +2450,7 @@ fn dispatch_inner(
                         gate_epoch = hub.gate_epoch(conversation, tab);
                     }
                     GateDecision::Ask => {
-                        gate_epoch = hub.gate_wait(conversation, tool, &info)?;
+                        gate_epoch = hub.gate_wait(conversation, tool, &info, turn)?;
                         parked = true;
                         // Execution-time re-check: tab still exists,
                         // still user-owned, still awake.
@@ -2459,7 +2462,9 @@ fn dispatch_inner(
                     decision => return Err(decision.refusal().expect("refusal")),
                 }
             }
-            let _gate_admission = if parked {
+            let _gate_admission = if !changing {
+                None // slot already taken above
+            } else if parked {
                 // Gate sits before the in-flight increment; the slot
                 // is taken only now, with at most GATE_ADMISSION_WAIT.
                 Some(take_admission_after_gate(inflight, hub)?)
@@ -4004,6 +4009,107 @@ mod tests {
         answer_visible(&hub, conv, &now, true);
         assert!(handle.join().unwrap().get("result").is_some());
         assert_eq!(state.evals.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn gate_answer_survives_the_window_draining_first() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(77, TabOwner::User, false)]);
+        let now = gate_clock(&hub);
+        let handle = spawn_click(&fake, &hub, 1, 77);
+        let (pending_id, ..) = wait_visible(&hub, conv);
+        advance(&now, GATE_GUARD);
+        // The window empties the queue as fast as it can, so the waiter
+        // always finds the conversation otherwise idle.
+        let done = Arc::new(AtomicBool::new(false));
+        let drain = {
+            let (hub, done) = (hub.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    hub.drain_gate_notifications(conv);
+                }
+            })
+        };
+        assert!(hub.answer_permission(conv, pending_id, true));
+        assert!(handle.join().unwrap().get("result").is_some());
+        done.store(true, Ordering::Relaxed);
+        drain.join().unwrap();
+        assert_eq!(hub.recorded_answer(conv, TabId(77)), Some(true));
+    }
+
+    #[test]
+    fn gate_call_slipping_in_after_stop_never_asks() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(77, TabOwner::User, false)]);
+        // The call passed the turn check, then Stop ran, then it parks.
+        hub.clear_turn_on_stop(conv);
+        let err = hub
+            .gate_wait(conv, "click", &bt(77, TabOwner::User, false), 1)
+            .unwrap_err();
+        assert_eq!(err.code, "no_active_turn");
+        assert!(!hub.gate_waiting(conv));
+        // Same when the next turn already runs.
+        hub.begin_turn(conv, TurnKind::Message).unwrap();
+        assert!(
+            hub.gate_wait(conv, "click", &bt(77, TabOwner::User, false), 1)
+                .is_err()
+        );
+        assert!(!hub.gate_waiting(conv));
+    }
+
+    #[test]
+    fn gate_old_allow_button_never_matches_a_later_conversation() {
+        let (fake, _state, hub, conv) = direct_fake(vec![
+            bt(77, TabOwner::User, false),
+            bt(78, TabOwner::User, false),
+        ]);
+        let now = gate_clock(&hub);
+        let line_of = |conv| {
+            hub.drain_gate_notifications(conv)
+                .into_iter()
+                .find_map(|n| match n {
+                    GateNotification::NoAnswerLine { line_id, .. } => Some(line_id),
+                    _ => None,
+                })
+                .expect("refusal line")
+        };
+        let handle = spawn_click(&fake, &hub, 1, 77);
+        let first_question = answer_visible(&hub, conv, &now, false);
+        handle.join().unwrap();
+        let old_line = line_of(conv);
+        hub.revoke_full(conv);
+
+        let (next, _token) = hub.mint_launched();
+        assert!(hub.attach_session(2, next));
+        hub.begin_turn(next, TurnKind::Message).unwrap();
+        let handle = spawn_click(&fake, &hub, 2, 78);
+        let second_question = answer_visible(&hub, next, &now, false);
+        handle.join().unwrap();
+        let new_line = line_of(next);
+        advance(&now, GATE_GUARD);
+        assert_ne!(first_question, second_question);
+        assert_ne!(old_line, new_line);
+        assert!(hub.allow_tab_by_line(next, old_line).is_none());
+        assert_eq!(hub.recorded_answer(next, TabId(78)), Some(false));
+        assert_eq!(hub.recorded_answer(conv, TabId(77)), None);
+    }
+
+    #[test]
+    fn reads_take_one_inflight_slot() {
+        let (fake, _state, hub, _conv) = direct_fake(vec![bt(77, TabOwner::User, false)]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let inflight = Arc::new(AtomicUsize::new(MAX_INFLIGHT - 1));
+        let (v, _) = dispatch(
+            &windows,
+            &Arc::new(CreateLimiter::default()),
+            &LiveSessions::default(),
+            &hub,
+            SessionKind::Launched { session: 1 },
+            &json!({"id": 1, "tool": "extract", "args": {"tab": 77}}),
+            None,
+            1,
+            &inflight,
+        );
+        assert!(v.get("result").is_some(), "{v}");
+        assert_eq!(inflight.load(Ordering::Relaxed), MAX_INFLIGHT - 1);
     }
 
     #[test]

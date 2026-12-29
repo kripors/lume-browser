@@ -207,6 +207,7 @@ window.__lume_receive = (event) => {
       break;
     case "gate_waiting":
       gateWaiting = !!event.waiting;
+      if (!gateWaiting) hideCard();
       applyGateWaiting();
       break;
     case "chip_state":
@@ -221,7 +222,6 @@ window.__lume_receive = (event) => {
         btn.className = "allow-this-tab-btn";
         btn.textContent = "Allow this tab";
         btn.addEventListener("click", () => {
-          btn.remove();
           send({ type: "allow_tab_by_line", line_id: event.allow_line_id });
         });
         line.appendChild(btn);

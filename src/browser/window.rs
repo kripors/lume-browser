@@ -445,6 +445,8 @@ struct State {
     chrome: Option<WebView>,
     panel: Option<WebView>,
     panel_open: bool,
+    panel_ready: bool,
+    panel_early: Vec<String>,
     panel_width: f64,
     acp_client: Option<crate::acp::client::AcpClient>,
     acp_runs: AcpRunTracker,
@@ -587,21 +589,11 @@ fn chip_label_for(private: bool, tab: Option<(&str, &str, Option<&str>)>) -> Opt
             format!("For: {}", super::bridge::card_host(failed_url))
         }
         Some((title, url, _)) => {
-            let clean: String = title
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let clean = super::bridge::clean_title(title, 32);
             if clean.is_empty() {
                 format!("For: {}", super::bridge::card_host(url))
             } else {
-                let mut truncated: String = clean.chars().take(32).collect();
-                if clean.chars().count() > 32 {
-                    truncated.push('…');
-                }
-                format!("For: {truncated}")
+                format!("For: {clean}")
             }
         }
     })
@@ -666,6 +658,8 @@ impl Shared {
             chrome: None,
             panel: None,
             panel_open: false,
+            panel_ready: false,
+            panel_early: Vec::new(),
             panel_width: 360.0,
             acp_client: None,
             acp_runs: AcpRunTracker::default(),
@@ -1489,7 +1483,8 @@ impl Shared {
             state.model.close(id)
         };
         let _ = outcome;
-        if let Some(hub) = self.0.lock().unwrap().bridge_hub.clone() {
+        let hub = self.0.lock().unwrap().bridge_hub.clone();
+        if let Some(hub) = hub {
             hub.forget_gate_tab(id);
         }
         if self.0.lock().unwrap().model.should_close_window() {
@@ -2294,6 +2289,19 @@ impl Shared {
             return;
         };
         let script = format!("window.__lume_receive({json})");
+        {
+            // The first Summarize opens the panel and sends to it at
+            // once: keep events until its page has loaded.
+            let mut state = self.0.lock().unwrap();
+            if state.panel.is_some() && !state.panel_ready {
+                state.panel_early.push(script);
+                return;
+            }
+        }
+        self.eval_panel(&script);
+    }
+
+    fn eval_panel(&self, script: &str) {
         // Clone the Retained WKWebView out, release the lock, then
         // deliver (trap 4). Off macOS wry::WebView has no clone; the
         // chrome `emit` pattern (evaluate under lock) is the fallback
@@ -2308,7 +2316,7 @@ impl Shared {
             if let Some(wv) = wv {
                 use objc2_foundation::NSString;
                 unsafe {
-                    wv.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None);
+                    wv.evaluateJavaScript_completionHandler(&NSString::from_str(script), None);
                 }
             }
         }
@@ -2316,7 +2324,7 @@ impl Shared {
         {
             let state = self.0.lock().unwrap();
             if let Some(panel) = &state.panel {
-                let _ = panel.evaluate_script(&script);
+                let _ = panel.evaluate_script(script);
             }
         }
     }
@@ -2447,6 +2455,14 @@ impl Shared {
         use super::panel_ipc::PanelCommand;
         match cmd {
             PanelCommand::Ready => {
+                let early = {
+                    let mut state = self.0.lock().unwrap();
+                    state.panel_ready = true;
+                    std::mem::take(&mut state.panel_early)
+                };
+                for script in early {
+                    self.eval_panel(&script);
+                }
                 self.emit_chip();
                 self.emit_gate_state();
             }
@@ -2515,6 +2531,8 @@ impl Shared {
                     drop(client);
                 }
                 self.emit_panel(&super::panel_ipc::PanelEvent::ConversationReset);
+                self.emit_gate_waiting(false);
+                self.emit_summarize_state();
             }
             PanelCommand::ClosePanel => self.toggle_panel(Some(false)),
         }
@@ -2869,6 +2887,8 @@ impl Shared {
             if let Some(client) = client {
                 client.shutdown();
                 drop(client);
+                // Its open question died with it.
+                self.emit_gate_waiting(false);
             }
             // Prompts still outstanding when the process died (sent
             // during Stopping, then escalation kill/crash) are not
@@ -2915,8 +2935,7 @@ impl Shared {
             (Some(hub), Some(c)) => hub.gate_waiting(c),
             _ => false,
         };
-        self.emit(&super::chrome_ipc::ChromeEvent::PanelWaitingChanged { waiting });
-        self.emit_panel(&super::panel_ipc::PanelEvent::GateWaiting { waiting });
+        self.emit_gate_waiting(waiting);
         if let (Some(hub), Some(c)) = (hub, conversation)
             && let Some((pending_id, _, tool, title, host)) = hub.gate_visible(c)
         {
@@ -2988,12 +3007,14 @@ impl Shared {
                         allow_line_id: Some(line_id),
                     });
                 }
-                super::bridge::GateNotification::WaitingChanged { waiting } => {
-                    self.emit_panel(&super::panel_ipc::PanelEvent::GateWaiting { waiting });
-                    self.emit(&super::chrome_ipc::ChromeEvent::PanelWaitingChanged { waiting });
-                }
             }
         }
+        self.emit_gate_waiting(hub.gate_waiting(conversation));
+    }
+
+    fn emit_gate_waiting(&self, waiting: bool) {
+        self.emit_panel(&super::panel_ipc::PanelEvent::GateWaiting { waiting });
+        self.emit(&super::chrome_ipc::ChromeEvent::PanelWaitingChanged { waiting });
     }
 
     // ---- command dispatch ----
