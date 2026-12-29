@@ -38,6 +38,11 @@ pub enum PanelCommand {
     },
     /// Esc in the composer: close the panel (draft/turn kept).
     ClosePanel,
+    /// Drag-resize: host clamps stored width 280..480 (never persisted);
+    /// panel JS never decides bounds.
+    ResizePanel {
+        width: f64,
+    },
 }
 
 /// Host -> panel events, pushed via `evaluate_script`.

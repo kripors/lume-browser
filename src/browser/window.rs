@@ -358,6 +358,20 @@ pub fn full_bounds(size: PhysicalSize<u32>) -> Rect {
     }
 }
 
+pub const PANEL_MIN_WIDTH: f64 = 280.0;
+pub const PANEL_MAX_WIDTH: f64 = 480.0;
+pub const PANEL_DEFAULT_WIDTH: f64 = 360.0;
+
+/// Stored-width clamp applied only when the user drags; the narrow-
+/// window display clamp below never writes back to the stored width.
+fn clamp_panel_width(width: f64) -> f64 {
+    if width.is_finite() {
+        width.clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH)
+    } else {
+        PANEL_DEFAULT_WIDTH
+    }
+}
+
 /// Displayed panel width: stored clamped to keep ≥160px of page; the
 /// clamp never writes back to the stored width. 0 when closed.
 fn displayed_panel_width(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64) -> f64 {
@@ -365,7 +379,13 @@ fn displayed_panel_width(size: PhysicalSize<u32>, panel_open: bool, panel_width:
         return 0.0;
     }
     let max = (f64::from(size.width) - 160.0).max(0.0);
-    panel_width.clamp(0.0, 480.0).min(max)
+    panel_width.clamp(0.0, PANEL_MAX_WIDTH).min(max)
+}
+
+/// Z-order rule for the asserted stacking (test-only path): the panel
+/// sits above every page view and directly below chrome.
+fn panel_order_ok(panel_pos: usize, chrome_pos: usize, page_positions: &[usize]) -> bool {
+    panel_pos + 1 == chrome_pos && page_positions.iter().all(|&p| p < panel_pos)
 }
 
 /// The single page-bounds computation (plan Task 4): every tab —
@@ -398,12 +418,6 @@ pub fn panel_bounds(size: PhysicalSize<u32>, panel_open: bool, panel_width: f64)
         )
         .into(),
     }
-}
-
-/// D-01/D-03: the page area is the window minus the 80px chrome rect.
-#[allow(dead_code)] // retained wrapper; call sites use page_bounds_for
-pub fn page_bounds(size: PhysicalSize<u32>) -> Rect {
-    page_bounds_for(size, false, 0.0)
 }
 
 impl PageRuntime {
@@ -771,7 +785,7 @@ impl Shared {
             panel_open: false,
             panel_ready: false,
             panel_early: Vec::new(),
-            panel_width: 360.0,
+            panel_width: PANEL_DEFAULT_WIDTH,
             acp_client: None,
             acp_runs: AcpRunTracker::default(),
             last_failed_prompt: None,
@@ -1164,6 +1178,18 @@ impl Shared {
             );
             if had_keyboard && let Some(window) = panel_wv.window() {
                 window.makeFirstResponder(Some(&panel_wv));
+            }
+            // Asserted, not incidental (test-only path, no logging):
+            // after the move the panel sits directly below chrome.
+            #[cfg(debug_assertions)]
+            {
+                let views = parent.subviews();
+                let pos = |wv: &objc2_web_kit::WKWebView| {
+                    views.iter().position(|v| std::ptr::addr_eq(&*v, wv))
+                };
+                if let (Some(panel), Some(chrome)) = (pos(&panel_wv), pos(&chrome_wv)) {
+                    debug_assert!(panel + 1 == chrome, "panel must sit directly below chrome");
+                }
             }
         }
     }
@@ -2673,6 +2699,13 @@ impl Shared {
                 self.emit_summarize_state();
             }
             PanelCommand::ClosePanel => self.toggle_panel(Some(false)),
+            PanelCommand::ResizePanel { width } => {
+                {
+                    let mut state = self.0.lock().unwrap();
+                    state.panel_width = clamp_panel_width(width);
+                }
+                self.reapply_panel_bounds();
+            }
             PanelCommand::OpenUserTab { url } => self.open_user_tab_url(&url),
             PanelCommand::RestartAgent => self.restart_agent(),
             PanelCommand::RetryLast => self.retry_last_prompt(),
@@ -4496,35 +4529,69 @@ mod tests {
     #[test]
     fn bounds_math() {
         use tao::dpi::{Position, Size};
-        let size = PhysicalSize::new(1024, 768);
-        let page = page_bounds(size);
-        let (y, w, h) = match (page.position, page.size) {
-            (Position::Logical(p), Size::Logical(s)) => (p.y, s.width, s.height),
+        let wh = |r: &Rect| match (r.position, r.size) {
+            (Position::Logical(p), Size::Logical(s)) => (p.x, p.y, s.width, s.height),
             _ => panic!("logical bounds expected"),
         };
-        assert_eq!((y, w, h), (80.0, 1024.0, 688.0));
-        // Panel open: page narrows by displayed width for every tab.
-        let open_page = page_bounds_for(size, true, 360.0);
-        assert!(matches!(open_page.size, Size::Logical(s) if s.width == 664.0));
-        let panel = panel_bounds(size, true, 360.0);
-        assert!(matches!(panel.position, Position::Logical(p) if p.x == 664.0 && p.y == 80.0));
-        assert!(matches!(panel.size, Size::Logical(s) if s.width == 360.0));
-        // Narrow window clamps displayed width (page keeps >=160px).
+        let size = PhysicalSize::new(1024, 768);
+        // Closed: Phase 1 page area (window minus 80px chrome).
+        assert_eq!(
+            wh(&page_bounds_for(size, false, 360.0)),
+            (0.0, 80.0, 1024.0, 688.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(size, false, 360.0)),
+            (1024.0, 80.0, 0.0, 688.0)
+        );
+        // Table: open at 480 / 800 / 1024 window widths; page + panel tile
+        // the window exactly (no overlap, no gap) at every width.
+        for (w, page_w, panel_w) in [
+            (480.0, 160.0, 320.0),
+            (800.0, 440.0, 360.0),
+            (1024.0, 664.0, 360.0),
+        ] {
+            let s = PhysicalSize::new(w as u32, 768);
+            let page = page_bounds_for(s, true, 360.0);
+            let panel = panel_bounds(s, true, 360.0);
+            assert_eq!(wh(&page), (0.0, 80.0, page_w, 688.0), "page at {w}");
+            assert_eq!(wh(&panel), (page_w, 80.0, panel_w, 688.0), "panel at {w}");
+            assert_eq!(page_w + panel_w, w, "exact tiling at {w}");
+        }
+        // Stored 480 at a 480 window: displayed clamps to min(480, 480-160)
+        // = 320 while the stored value is untouched (pure inputs), so
+        // widening the window restores the full stored width.
         let narrow = PhysicalSize::new(480, 600);
-        assert!(
-            matches!(page_bounds_for(narrow, true, 360.0).size, Size::Logical(s) if s.width == 160.0)
+        assert_eq!(
+            wh(&page_bounds_for(narrow, true, 480.0)),
+            (0.0, 80.0, 160.0, 520.0)
         );
-        assert!(
-            matches!(panel_bounds(narrow, true, 360.0).size, Size::Logical(s) if s.width == 320.0)
+        assert_eq!(
+            wh(&panel_bounds(narrow, true, 480.0)),
+            (160.0, 80.0, 320.0, 520.0)
         );
-        // Closed panel subtracts nothing.
-        assert!(
-            matches!(page_bounds_for(size, false, 360.0).size, Size::Logical(s) if s.width == 1024.0)
+        assert_eq!(
+            wh(&panel_bounds(size, true, 480.0)),
+            (544.0, 80.0, 480.0, 688.0)
         );
-        let tiny = page_bounds(PhysicalSize::new(480, 40));
-        assert!(matches!(tiny.size, Size::Logical(s) if s.height == 0.0));
-        assert!(matches!(chrome_bounds(size).size, Size::Logical(s) if s.height == 80.0));
-        assert!(matches!(full_bounds(size).size, Size::Logical(s) if s.height == 768.0));
+        // Cheat open: chrome covers the full window; page/panel bounds
+        // underneath are the same panel-aware values (frozen by hiding).
+        assert_eq!(wh(&full_bounds(size)), (0.0, 0.0, 1024.0, 768.0));
+        assert_eq!(wh(&page_bounds_for(size, true, 360.0)).2, 664.0);
+        // Tiny heights never go negative.
+        assert_eq!(
+            wh(&page_bounds_for(PhysicalSize::new(480, 40), false, 0.0)).3,
+            0.0
+        );
+        assert_eq!(wh(&chrome_bounds(size)).3, 80.0);
+        // Drag-store clamp: 280..480, non-finite falls back to default.
+        assert_eq!(clamp_panel_width(100.0), 280.0);
+        assert_eq!(clamp_panel_width(999.0), 480.0);
+        assert_eq!(clamp_panel_width(f64::NAN), PANEL_DEFAULT_WIDTH);
+        assert_eq!(clamp_panel_width(f64::INFINITY), PANEL_DEFAULT_WIDTH);
+        // Z-order rule: panel directly below chrome, above every page.
+        assert!(panel_order_ok(3, 4, &[0, 1, 2]));
+        assert!(!panel_order_ok(3, 5, &[0, 1, 2]));
+        assert!(!panel_order_ok(3, 4, &[0, 1, 2, 4]));
     }
 
     #[test]

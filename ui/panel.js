@@ -840,6 +840,41 @@ inputEl.addEventListener("input", () => {
   applyGateWaiting();
 });
 
+// ---- drag-resize (host owns stored width + clamp; panel only reports) ----
+// Pointer capture keeps move/up coming to the handle; blur/pointercancel
+// also end the drag so it can never stick (mouse-up outside the window).
+const resizeHandle = $("resize-handle");
+let dragState = null;
+function dragWidth(e) {
+  return Math.round(dragState.startWidth + (dragState.startX - e.clientX));
+}
+function endDrag(restore) {
+  if (!dragState) return;
+  const startWidth = dragState.startWidth;
+  dragState = null;
+  if (restore) send({ type: "resize_panel", width: startWidth });
+}
+if (resizeHandle) {
+  resizeHandle.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    dragState = { startX: e.clientX, startWidth: window.innerWidth };
+    try { resizeHandle.setPointerCapture(e.pointerId); } catch (err) { /* synthetic events may lack capture */ }
+    e.preventDefault();
+  });
+  resizeHandle.addEventListener("pointermove", (e) => {
+    if (!dragState) return;
+    send({ type: "resize_panel", width: dragWidth(e) });
+  });
+  resizeHandle.addEventListener("pointerup", () => endDrag(false));
+  resizeHandle.addEventListener("pointercancel", () => endDrag(false));
+  resizeHandle.addEventListener("lostpointercapture", () => endDrag(false));
+}
+window.addEventListener("pointerup", () => endDrag(false));
+window.addEventListener("blur", () => endDrag(false));
+window.addEventListener("keydown", (e) => {
+  if (dragState && e.key === "Escape") endDrag(true);
+});
+
 setRunning(false);
 inputEl.focus();
 send({ type: "ready" });
