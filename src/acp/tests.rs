@@ -589,6 +589,212 @@ fn acp_cancel_clears_active_turn_immediately() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn permission_request(
+    name: Option<&str>,
+    meta: Option<Value>,
+    raw_input: Option<Value>,
+    kinds: &[(
+        &'static str,
+        agent_client_protocol::v1::schema::PermissionOptionKind,
+    )],
+) -> agent_client_protocol::v1::schema::RequestPermissionRequest {
+    use agent_client_protocol::v1::schema::{
+        PermissionOption, RequestPermissionRequest, ToolCallUpdate, ToolCallUpdateFields,
+    };
+    let mut fields = ToolCallUpdateFields::new();
+    if let Some(name) = name {
+        fields = fields.name(name.to_string());
+    }
+    if let Some(raw) = raw_input {
+        fields = fields.raw_input(raw);
+    }
+    let mut update = ToolCallUpdate::new("tc-1", fields);
+    if let Some(meta) = meta {
+        let map: agent_client_protocol::v1::schema::Meta = meta
+            .as_object()
+            .cloned()
+            .expect("meta object")
+            .into_iter()
+            .collect();
+        update = update.meta(map);
+    }
+    RequestPermissionRequest::new(
+        "sess-1",
+        update,
+        kinds
+            .iter()
+            .map(|(id, kind)| PermissionOption::new(*id, *id, *kind))
+            .collect(),
+    )
+}
+
+fn permission_selected_id(
+    def: &AgentDef,
+    req: &agent_client_protocol::v1::schema::RequestPermissionRequest,
+) -> Option<String> {
+    use super::client::decide_permission;
+    use agent_client_protocol::v1::schema::RequestPermissionOutcome;
+    match decide_permission(def, req).outcome {
+        RequestPermissionOutcome::Selected(s) => Some(s.option_id.0.to_string()),
+        _ => None,
+    }
+}
+
+#[test]
+fn permission_allow_once_chosen_by_kind_never_position_or_always() {
+    use agent_client_protocol::v1::schema::PermissionOptionKind as K;
+    let dir = short_dir("perm");
+    let log = dir.join("fake.log");
+    let def = fake_def("stream", &log, 0);
+    let meta = Some(serde_json::json!({
+        "claudeCode": {"mcpServer": {"name": "lume", "source": "dynamic"}}
+    }));
+    for kinds in [
+        vec![("once", K::AllowOnce), ("always", K::AllowAlways)],
+        vec![("always", K::AllowAlways), ("once", K::AllowOnce)],
+        vec![
+            ("always", K::AllowAlways),
+            ("reject", K::RejectOnce),
+            ("once", K::AllowOnce),
+        ],
+        vec![
+            ("reject", K::RejectOnce),
+            ("once", K::AllowOnce),
+            ("always", K::AllowAlways),
+        ],
+    ] {
+        let req = permission_request(Some("mcp__lume__snapshot"), meta.clone(), None, &kinds);
+        assert_eq!(permission_selected_id(&def, &req).as_deref(), Some("once"));
+    }
+    // No-name-prefixed lume tool without _meta still matches by name.
+    let req = permission_request(
+        Some("mcp__lume__click"),
+        None,
+        None,
+        &[("once", K::AllowOnce)],
+    );
+    assert_eq!(permission_selected_id(&def, &req).as_deref(), Some("once"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn permission_refuses_non_lume_missing_allow_once_and_wrong_rule() {
+    use agent_client_protocol::v1::schema::PermissionOptionKind as K;
+    let dir = short_dir("perm2");
+    let log = dir.join("fake.log");
+    let def = fake_def("stream", &log, 0);
+    let once = &[("once", K::AllowOnce)];
+    for name in ["mcp__other__snapshot", "Bash", "lume_snapshot", ""] {
+        let name = if name.is_empty() { None } else { Some(name) };
+        let req = permission_request(name, None, None, once);
+        assert_eq!(permission_selected_id(&def, &req), None, "name {name:?}");
+    }
+    // _meta says a different server.
+    let req = permission_request(
+        Some("mcp__lume__snapshot"),
+        Some(serde_json::json!({"claudeCode": {"mcpServer": {"name": "other"}}})),
+        None,
+        once,
+    );
+    assert_eq!(permission_selected_id(&def, &req), None);
+    // Malformed _meta (mcpServer not an object with a name).
+    let req = permission_request(
+        Some("mcp__lume__snapshot"),
+        Some(serde_json::json!({"claudeCode": {"mcpServer": "lume"}})),
+        None,
+        once,
+    );
+    assert_eq!(permission_selected_id(&def, &req), None);
+    // No allow_once (empty options, or only allow_always/reject).
+    let req = permission_request(Some("mcp__lume__snapshot"), None, None, &[]);
+    assert_eq!(permission_selected_id(&def, &req), None);
+    let req = permission_request(
+        Some("mcp__lume__snapshot"),
+        None,
+        None,
+        &[("always", K::AllowAlways), ("reject", K::RejectOnce)],
+    );
+    assert_eq!(permission_selected_id(&def, &req), None);
+    // Codex-shaped request against the Claude rule must refuse.
+    let req = permission_request(
+        Some("functions.shell"),
+        Some(serde_json::json!({"is_mcp_tool_approval": true})),
+        Some(serde_json::json!({"server": "lume", "tool": "snapshot"})),
+        once,
+    );
+    assert_eq!(
+        permission_selected_id(&def, &req),
+        None,
+        "wrong rule for this def"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn permission_codex_and_opencode_rules() {
+    use agent_client_protocol::v1::schema::PermissionOptionKind as K;
+    let dir = short_dir("perm3");
+    let log = dir.join("fake.log");
+    let once = &[("once", K::AllowOnce), ("always", K::AllowAlways)];
+    let mut codex = fake_def("stream", &log, 0);
+    codex.permission_rule = PermissionRule::CodexMetaServer;
+    let req = permission_request(
+        Some("whatever"),
+        Some(serde_json::json!({"is_mcp_tool_approval": true})),
+        Some(serde_json::json!({"server": "lume"})),
+        once,
+    );
+    assert_eq!(
+        permission_selected_id(&codex, &req).as_deref(),
+        Some("once")
+    );
+    let req = permission_request(
+        Some("whatever"),
+        Some(serde_json::json!({"is_mcp_tool_approval": true})),
+        Some(serde_json::json!({"server": "other"})),
+        once,
+    );
+    assert_eq!(permission_selected_id(&codex, &req), None);
+    let req = permission_request(
+        Some("whatever"),
+        None,
+        Some(serde_json::json!({"server": "lume"})),
+        once,
+    );
+    assert_eq!(permission_selected_id(&codex, &req), None);
+    let mut oc = fake_def("stream", &log, 0);
+    oc.permission_rule = PermissionRule::OpencodeNamePrefix;
+    let req = permission_request(Some("lume_snapshot"), None, None, once);
+    assert_eq!(permission_selected_id(&oc, &req).as_deref(), Some("once"));
+    let req = permission_request(Some("mcp__lume__snapshot"), None, None, once);
+    assert_eq!(permission_selected_id(&oc, &req), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn permission_hostile_fake_cancelled_and_selected() {
+    let dir = short_dir("permfake");
+    let log = dir.join("fake.log");
+    let rt = runtime();
+    let client = AcpClient::new(
+        rt.handle(),
+        fake_def("hostile-permission", &log, 0),
+        test_config(&dir),
+    );
+    assert!(client.prompt("hello"));
+    wait_for(&client, Duration::from_secs(15));
+    let outcomes = log_events(&log, "permission_outcome");
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    let non_lume = &outcomes[0]["result"];
+    assert_eq!(non_lume["outcome"]["outcome"], "cancelled", "{non_lume}");
+    let lume = &outcomes[1]["result"];
+    assert_eq!(lume["outcome"]["outcome"], "selected", "{lume}");
+    assert_eq!(lume["outcome"]["optionId"], "once-lume", "{lume}");
+    drop(client);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn acp_guard_never_signals_zero_one_or_own_group() {
     let own = unsafe { libc::getpgrp() };

@@ -14,9 +14,9 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionNotification, SessionUpdate,
-    StopReason, TextContent,
+    CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, is_connection_terminated, is_incoming_transport_closed,
@@ -322,10 +322,76 @@ fn stop_reason_wire(reason: &StopReason) -> String {
     .to_string()
 }
 
-fn decide_permission_rule(
-    _rule: PermissionRule,
-    _request: &RequestPermissionRequest,
+fn meta_at<'a>(
+    request: &'a RequestPermissionRequest,
+    path: &[&str],
+) -> Option<&'a serde_json::Value> {
+    let metas = [request.tool_call.meta.as_ref(), request.meta.as_ref()];
+    for meta in metas.into_iter().flatten() {
+        let mut cur: Option<&serde_json::Value> = None;
+        let mut found = true;
+        for (i, key) in path.iter().enumerate() {
+            cur = match i {
+                0 => meta.get(*key),
+                _ => cur.and_then(|v| v.get(*key)),
+            };
+            if cur.is_none() {
+                found = false;
+                break;
+            }
+        }
+        if found {
+            return cur;
+        }
+    }
+    None
+}
+
+fn is_lume_tool(rule: PermissionRule, request: &RequestPermissionRequest) -> bool {
+    let name = request.tool_call.fields.name.as_deref().unwrap_or("");
+    match rule {
+        PermissionRule::ClaudeNamePrefix => {
+            if !name.starts_with("mcp__lume__") {
+                return false;
+            }
+            match meta_at(request, &["claudeCode", "mcpServer"]) {
+                None => true,
+                Some(server) => server.get("name").and_then(|n| n.as_str()) == Some("lume"),
+            }
+        }
+        PermissionRule::CodexMetaServer => {
+            let approved =
+                meta_at(request, &["is_mcp_tool_approval"]).and_then(|v| v.as_bool()) == Some(true);
+            let server = request
+                .tool_call
+                .fields
+                .raw_input
+                .as_ref()
+                .and_then(|v| v.get("server"))
+                .and_then(|v| v.as_str());
+            approved && server == Some("lume")
+        }
+        PermissionRule::OpencodeNamePrefix => name.starts_with("lume_"),
+    }
+}
+
+/// Host permission policy (Task 3): allow_once by kind for Lume's own
+/// MCP tools only, everything else Cancelled. The user is never asked
+/// and allow_always is never selected.
+pub fn decide_permission(
+    def: &AgentDef,
+    request: &RequestPermissionRequest,
 ) -> RequestPermissionResponse {
+    if is_lume_tool(def.permission_rule, request)
+        && let Some(option) = request
+            .options
+            .iter()
+            .find(|o| o.kind == PermissionOptionKind::AllowOnce)
+    {
+        return RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+            SelectedPermissionOutcome::new(option.option_id.clone()),
+        ));
+    }
     RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
 }
 
@@ -422,7 +488,7 @@ async fn run_client(
     };
     let pid_probe = pid_shared.clone();
     let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
-    let rule = def.permission_rule;
+    let perm_def = def.clone();
     let tx_notif = events.clone();
     let tx_main = events.clone();
     let exited = Arc::new(AtomicBool::new(false));
@@ -445,7 +511,7 @@ async fn run_client(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _cx| {
-                responder.respond(decide_permission_rule(rule, &request))
+                responder.respond(decide_permission(&perm_def, &request))
             },
             agent_client_protocol::on_receive_request!(),
         )

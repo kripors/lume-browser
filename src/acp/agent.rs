@@ -51,6 +51,7 @@ pub struct SessionParams {
     pub bridge_token: String,
 }
 
+#[derive(Clone)]
 pub struct AgentDef {
     pub id: &'static str,
     pub display_name: &'static str,
