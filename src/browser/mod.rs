@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub mod adblock;
 pub mod address;
 pub mod bridge;
 pub mod chats;

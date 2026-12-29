@@ -45,6 +45,8 @@ pub enum ChromeCommand {
     TogglePanel,
     /// Summarize button click (host re-checks every guard).
     SummarizeClicked,
+    /// Shield click: ad blocker on or off for the active tab's site.
+    ToggleBlocker,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,6 +136,11 @@ pub enum ChromeEvent {
     SummarizeState {
         enabled: bool,
         reason: Option<String>,
+    },
+    /// Ad blocker on the active tab's site. `on: None` = nothing to block
+    /// here, or the lists are not loaded yet.
+    BlockerState {
+        on: Option<bool>,
     },
 }
 

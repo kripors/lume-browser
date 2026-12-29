@@ -16,6 +16,7 @@ const zoomBtn = $("zoom-indicator");
 const privatePill = $("private-pill");
 const externalPill = $("external-pill");
 const chatBtn = $("chat-btn");
+const blockerBtn = $("blocker-btn");
 const summarizeBtn = $("summarize-btn");
 const summarizeReason = $("summarize-reason");
 const chatReason = $("chat-reason");
@@ -390,6 +391,15 @@ window.__lume_receive = (event) => {
       panelWaiting = !!event.waiting;
       applyPanelWaiting();
       break;
+    case "blocker_state": {
+      const text = tr(event.on == null ? "Ad blocker: nothing to block here"
+        : event.on ? "Ad blocker on. Click to turn it off for this site."
+        : "Ad blocker off for this site. Click to turn it on.");
+      blockerBtn.setAttribute("aria-pressed", event.on ? "true" : "false");
+      blockerBtn.setAttribute("aria-disabled", event.on == null ? "true" : "false");
+      blockerBtn.title = text;
+      break;
+    }
     case "summarize_state":
       applySummarizeState(!!event.enabled, event.reason || null);
       break;
@@ -446,9 +456,12 @@ if (summarizeBtn) {
   });
 }
 // The address bar keeps its focus, so closing the panel can return there.
-for (const btn of [chatBtn, summarizeBtn]) {
+for (const btn of [chatBtn, summarizeBtn, blockerBtn]) {
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
+blockerBtn.addEventListener("click", () => {
+  if (blockerBtn.getAttribute("aria-disabled") !== "true") send({ type: "toggle_blocker" });
+});
 $("chat-btn").addEventListener("click", () => {
   if (chatBtn && chatBtn.getAttribute("aria-disabled") === "true") return;
   send({ type: "toggle_panel" });

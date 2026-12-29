@@ -121,7 +121,9 @@ body.cheat-open { height: 100vh; }
 .chat-btn[aria-disabled="true"] { opacity: 0.35; }
 .chat-btn[aria-pressed="true"] { background: var(--secondary); }
 .chat-btn { position: relative; }
-#summarize-btn[aria-disabled="true"] { opacity: 0.35; }
+#summarize-btn[aria-disabled="true"], #blocker-btn[aria-disabled="true"] { opacity: 0.35; }
+#blocker-btn[aria-pressed="true"] .when-off, #blocker-btn[aria-pressed="false"] .when-on,
+#blocker-btn[aria-disabled="true"] .when-off { display: none; }
 #summarize-btn { margin-right: 4px; }
 #waiting-dot {
   position: absolute; top: 2px; right: 2px; width: 8px; height: 8px;

@@ -595,6 +595,9 @@ struct State {
     kind: WindowKind,
     #[cfg(target_os = "macos")]
     private_store: Option<PrivateStore>,
+    /// Last blocker state sent to the toolbar; `None` sends it again.
+    #[cfg(target_os = "macos")]
+    blocker_sent: Option<Option<bool>>,
     window_id: String,
     writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
     debouncer: Debouncer,
@@ -1074,6 +1077,8 @@ impl Shared {
             kind,
             #[cfg(target_os = "macos")]
             private_store: make_private_store(kind),
+            #[cfg(target_os = "macos")]
+            blocker_sent: None,
             window_id: uuid::Uuid::new_v4().to_string(),
             writer_tx,
             debouncer: Debouncer::new(Duration::from_secs(1)),
@@ -2168,6 +2173,7 @@ impl Shared {
             use wry::WebViewExtMacOS;
             install_driver_world(&view);
             super::context_menu::install(&view.webview());
+            super::adblock::install(&view.webview());
             suppress_page_focus(&view.webview(), self.active_id() != Some(id));
             // Popup blocker: window.open needs a click or key press.
             unsafe {
@@ -3856,6 +3862,25 @@ impl Shared {
         summarize_reason_for(private, url.as_deref(), loading, failed, running)
     }
 
+    /// Tell the toolbar when the blocker state of the active tab changed.
+    #[cfg(target_os = "macos")]
+    fn emit_blocker_state(&self) {
+        let on = {
+            let mut state = self.0.lock().unwrap();
+            let private = state.kind == WindowKind::Private;
+            let on = state
+                .model
+                .active_tab()
+                .and_then(|t| super::adblock::status(&t.url, private));
+            if state.blocker_sent == Some(on) {
+                return;
+            }
+            state.blocker_sent = Some(on);
+            on
+        };
+        self.emit(&ChromeEvent::BlockerState { on });
+    }
+
     fn emit_summarize_state(&self) {
         let reason = self.summarize_reason();
         self.emit(&super::chrome_ipc::ChromeEvent::SummarizeState {
@@ -4364,6 +4389,11 @@ impl Shared {
                 self.emit_external_access();
                 let open = self.0.lock().unwrap().panel_shown();
                 self.emit(&ChromeEvent::PanelOpenChanged { open });
+                #[cfg(target_os = "macos")]
+                {
+                    self.0.lock().unwrap().blocker_sent = None;
+                    self.emit_blocker_state();
+                }
             }
             ChromeCommand::Navigate { input } => self.navigate(&input),
             ChromeCommand::Reload | ChromeCommand::Retry => {
@@ -4408,6 +4438,15 @@ impl Shared {
             }
             ChromeCommand::TogglePanel => self.toggle_panel_from(None, PanelOpener::Balloon),
             ChromeCommand::SummarizeClicked => self.request_summary(false),
+            ChromeCommand::ToggleBlocker =>
+            {
+                #[cfg(target_os = "macos")]
+                if let Some(id) = self.active_id() {
+                    let private = self.0.lock().unwrap().kind == WindowKind::Private;
+                    super::adblock::toggle(&self.tab_url(id), private);
+                    self.reload_tab(id);
+                }
+            }
             ChromeCommand::ToggleShortcuts => self.toggle_cheat_sheet(),
             ChromeCommand::CloseShortcuts => self.close_cheat_sheet(),
             ChromeCommand::AddressFocusChanged { focused } => {
@@ -4987,6 +5026,8 @@ impl Shared {
                 self.mark_dirty();
             }
         }
+        #[cfg(target_os = "macos")]
+        self.emit_blocker_state();
         // Progress only while loading: estimatedProgress keeps changing after didFinish and would re-arm stop.
         #[cfg(target_os = "macos")]
         if let Some(id) = self.active_id().filter(|id| {
@@ -5387,6 +5428,9 @@ impl BrowserWindow {
     pub fn request_close(&self) {
         #[cfg(target_os = "macos")]
         {
+            if self.is_private() {
+                super::adblock::forget_private();
+            }
             use tao::platform::macos::WindowExtMacOS;
             let ns_ptr = self.window.ns_window() as *const objc2_app_kit::NSWindow;
             if !ns_ptr.is_null() {

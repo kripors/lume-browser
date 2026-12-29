@@ -283,6 +283,8 @@ fn main() -> Result<()> {
         if !booted {
             booted = true;
             set_dock_icon();
+            #[cfg(target_os = "macos")]
+            browser::adblock::start();
             acp_runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()

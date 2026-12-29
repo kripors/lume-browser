@@ -126,6 +126,19 @@ const PT: &[(&str, &str)] = &[
     ("Reset zoom to actual size", "Voltar ao tamanho real"),
     ("Summarize this page", "Resumir esta página"),
     ("Summarize this page (⌘⇧S)", "Resumir esta página (⌘⇧S)"),
+    ("Ad blocker", "Bloqueador de anúncios"),
+    (
+        "Ad blocker: nothing to block here",
+        "Bloqueador de anúncios: nada para bloquear aqui",
+    ),
+    (
+        "Ad blocker on. Click to turn it off for this site.",
+        "Bloqueador de anúncios ligado. Clique para desligar neste site.",
+    ),
+    (
+        "Ad blocker off for this site. Click to turn it on.",
+        "Bloqueador de anúncios desligado neste site. Clique para ligar.",
+    ),
     ("Agent chat", "Chat com o agente"),
     ("Agent chat (⌘⇧A)", "Chat com o agente (⌘⇧A)"),
     (
