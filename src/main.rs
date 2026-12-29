@@ -1,3 +1,6 @@
+// The ACP client's callers are wired in by Task 4 (panel) and 04-02.
+#[allow(dead_code)]
+mod acp;
 mod browser;
 
 use anyhow::Result;

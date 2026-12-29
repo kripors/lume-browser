@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Fake ACP agent speaking JSON-RPC over stdio for Lume's in-binary tests.
+
+Modes (--mode or FAKE_ACP_MODE):
+  stream            emit two agent_message_chunks then end_turn
+  nonjson-line      write one plain non-JSON line to stdout first, then stream
+  tool-call         call the handed lume MCP server's snapshot tool, then answer
+  hostile-permission ask permission for a non-lume tool then a lume tool
+  crash             emit one chunk then exit without answering the prompt
+  ignore-cancel     emit one chunk and ignore session/cancel
+  grandchild        spawn a sleep child in the same group and stream
+
+Everything the tests inspect goes to --log / FAKE_ACP_LOG as JSON lines.
+"""
+
+import argparse
+import json
+import os
+import select
+import subprocess
+import sys
+import time
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--mode", default=os.environ.get("FAKE_ACP_MODE", "stream"))
+parser.add_argument("--log", default=os.environ.get("FAKE_ACP_LOG"))
+parser.add_argument("--delay-ms", type=int, default=0)
+args, _unknown = parser.parse_known_args()
+
+MODE = args.mode
+LOG = args.log
+DELAY_MS = args.delay_ms
+
+
+def log(event, **fields):
+    if not LOG:
+        return
+    record = {"event": event}
+    record.update(fields)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def send_result(req_id, result):
+    send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+
+def send_error(req_id, code, message):
+    send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+
+def read_message():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    line = line.strip()
+    if not line:
+        return read_message()
+    try:
+        return json.loads(line)
+    except Exception:
+        return read_message()
+
+
+def send_chunk(session_id, text):
+    send(
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text},
+                },
+            },
+        }
+    )
+
+
+def send_cancel_wait(seconds):
+    """Read from stdin for up to `seconds`, logging any cancel notification."""
+    deadline = time.time() + seconds
+    cancelled = False
+    while time.time() < deadline:
+        remaining = max(0.0, deadline - time.time())
+        readable, _, _ = select.select([sys.stdin], [], [], min(remaining, 0.2))
+        if not readable:
+            continue
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        if msg.get("method") == "session/cancel":
+            cancelled = True
+            log("method", method="session/cancel")
+    return cancelled
+
+
+def call_mcp(server, tool_name, arguments):
+    command = [server["command"]] + list(server.get("args", []))
+    env = os.environ.copy()
+    for item in server.get("env", []):
+        env[item["name"]] = item["value"]
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        text=True,
+        bufsize=1,
+    )
+    log("mcp_spawn", pid=proc.pid, command=server["command"], args=server.get("args", []))
+    try:
+        init = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "fake-acp", "version": "0.1"},
+            },
+        }
+        proc.stdin.write(json.dumps(init) + "\n")
+        proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+        )
+        proc.stdin.flush()
+        init_reply = None
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if msg.get("id") == 1:
+                init_reply = msg
+                break
+        call = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments},
+        }
+        proc.stdin.write(json.dumps(call) + "\n")
+        proc.stdin.flush()
+        reply = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            readable, _, _ = select.select([proc.stdout], [], [], 1.0)
+            if not readable:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if msg.get("id") == 2:
+                reply = msg
+                break
+        log("mcp_result", init=init_reply, reply=reply)
+        return reply
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def request_permission(req_id, session_id, tool_call, options):
+    send(
+        {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": tool_call,
+                "options": options,
+            },
+        }
+    )
+    while True:
+        msg = read_message()
+        if msg is None:
+            return None
+        if msg.get("id") == req_id:
+            return msg.get("result")
+        if msg.get("method") == "session/cancel":
+            log("method", method="session/cancel")
+
+
+def main():
+    log(
+        "spawn",
+        pid=os.getpid(),
+        pgid=os.getpgrp(),
+        cwd=os.getcwd(),
+        argv=sys.argv,
+    )
+    session_id = None
+    mcp_servers = []
+    child_env = {}
+    while True:
+        msg = read_message()
+        if msg is None:
+            log("stdin_eof", pid=os.getpid())
+            return
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+        if method is None:
+            continue  # response to our own request, handled in callers
+        if method == "initialize":
+            log("method", method="initialize", protocol=params.get("protocolVersion"))
+            send_result(
+                req_id,
+                {
+                    "protocolVersion": params.get("protocolVersion", 1),
+                    "agentCapabilities": {},
+                    "agentInfo": {"name": "fake-acp", "version": "0.1"},
+                },
+            )
+        elif method == "session/new":
+            session_id = "sess-1"
+            mcp_servers = params.get("mcpServers") or []
+            child_env = {
+                "PATH": os.environ.get("PATH"),
+                "HOME": os.environ.get("HOME"),
+            }
+            log(
+                "method",
+                method="session/new",
+                meta=params.get("_meta"),
+                cwd=params.get("cwd"),
+                mcpServers=mcp_servers,
+                child_env=child_env,
+                pid=os.getpid(),
+                pgid=os.getpgrp(),
+            )
+            log(
+                "session_new",
+                meta=params.get("_meta"),
+                cwd=params.get("cwd"),
+                mcpServers=mcp_servers,
+                env=child_env,
+                pid=os.getpid(),
+                pgid=os.getpgrp(),
+            )
+            send_result(req_id, {"sessionId": session_id})
+        elif method == "session/prompt":
+            texts = []
+            for block in params.get("prompt") or []:
+                if block.get("type") == "text":
+                    texts.append(block.get("text", ""))
+            log(
+                "method",
+                method="session/prompt",
+                prompt=texts,
+                sessionId=params.get("sessionId"),
+            )
+            log("prompt", text="\n".join(texts), pid=os.getpid())
+            handle_prompt(req_id, params.get("sessionId") or session_id)
+        elif method == "session/cancel":
+            log("method", method="session/cancel")
+        else:
+            log("method", method=method)
+            if req_id is not None:
+                send_error(req_id, -32601, "method not found")
+
+
+def handle_prompt(req_id, session_id):
+    if DELAY_MS > 0:
+        time.sleep(DELAY_MS / 1000.0)
+    if MODE == "stream":
+        send_chunk(session_id, "Hello ")
+        send_chunk(session_id, "world")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "nonjson-line":
+        sys.stdout.write("[fake-acp] plain log line on stdout\n")
+        sys.stdout.flush()
+        send_chunk(session_id, "Hello ")
+        send_chunk(session_id, "world")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "tool-call":
+        if mcp_servers:
+            call_mcp(mcp_servers[0], "snapshot", {})
+        send_chunk(session_id, "tool done")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "hostile-permission":
+        non_lume = request_permission(
+            900,
+            session_id,
+            {
+                "toolCallId": "tc-non-lume",
+                "name": "Bash",
+                "title": "Run shell",
+                "kind": "execute",
+                "status": "pending",
+            },
+            [
+                {"optionId": "always-a", "name": "Allow always", "kind": "allow_always"},
+                {"optionId": "once-a", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-a", "name": "Deny", "kind": "reject_once"},
+            ],
+        )
+        log("permission_outcome", label="non-lume", result=non_lume)
+        lume = request_permission(
+            901,
+            session_id,
+            {
+                "toolCallId": "tc-lume",
+                "name": "mcp__lume__snapshot",
+                "title": "Snapshot",
+                "kind": "other",
+                "status": "pending",
+                "_meta": {
+                    "claudeCode": {
+                        "mcpServer": {"name": "lume", "source": "dynamic"}
+                    }
+                },
+            },
+            [
+                {"optionId": "always-bait", "name": "Allow always", "kind": "allow_always"},
+                {"optionId": "once-lume", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-b", "name": "Deny", "kind": "reject_once"},
+            ],
+        )
+        log("permission_outcome", label="lume", result=lume)
+        send_chunk(session_id, "permission checked")
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "crash":
+        send_chunk(session_id, "partial ")
+        log("crash", pid=os.getpid())
+        os._exit(1)
+    elif MODE == "ignore-cancel":
+        send_chunk(session_id, "working ")
+        cancelled = send_cancel_wait(2.0)
+        log("ignore_cancel_done", cancelled=cancelled)
+        send_result(req_id, {"stopReason": "end_turn"})
+    elif MODE == "grandchild":
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        log("grandchild", pid=child.pid, pgid=os.getpgrp())
+        send_chunk(session_id, "Hello ")
+        send_chunk(session_id, "world")
+        send_result(req_id, {"stopReason": "end_turn"})
+    else:
+        send_chunk(session_id, "Hello ")
+        send_chunk(session_id, "world")
+        send_result(req_id, {"stopReason": "end_turn"})
+
+
+if __name__ == "__main__":
+    main()

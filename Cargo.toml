@@ -19,7 +19,11 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 uuid = { version = "1.30", features = ["v4"] }
 # Phase 3: only the lume-mcp forwarder binary links these (see linkage assertion in 03-01).
 rmcp = { version = "3.17.1", features = ["server", "macros", "transport-io", "schemars"] }
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "io-util", "sync", "time"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "process"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+# Default features are empty: `process` and `stdio` stay off — Lume spawns the
+# child itself and connects over ByteStreams.
+agent-client-protocol = "5.10.0"
 schemars = "1"
 
 [[bin]]
