@@ -100,6 +100,10 @@ pub enum ChromeCommand {
     DownloadsMenu {
         rect: [f64; 4],
     },
+    /// Windows-only toolbar Menu button: open the application menu as a popup.
+    AppMenu {
+        rect: [f64; 4],
+    },
     /// Drag the window from empty space in the tab strip or toolbar.
     DragWindow,
     /// Double-click on empty space in the tab strip or toolbar.
@@ -625,5 +629,16 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn app_menu_command_parses() {
+        let cmd = parse_command(r#"{"type":"app_menu","rect":[10,20,30,40]}"#).unwrap();
+        assert_eq!(
+            cmd,
+            ChromeCommand::AppMenu {
+                rect: [10.0, 20.0, 30.0, 40.0],
+            }
+        );
     }
 }

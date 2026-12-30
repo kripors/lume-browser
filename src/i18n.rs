@@ -92,8 +92,19 @@ pub fn page_script() -> String {
     let strings = STRINGS.get().cloned().unwrap_or_default();
     let lang = if strings.is_empty() { "en" } else { "pt-BR" };
     let json = serde_json::to_string(&strings).unwrap_or_else(|_| "{}".into());
+    let shortcut_pairs = if cfg!(windows) {
+        crate::browser::shortcuts::windows_glyph_pairs()
+    } else {
+        Vec::new()
+    };
+    let shortcuts_json = serde_json::to_string(&shortcut_pairs).unwrap_or_else(|_| "[]".into());
     include_str!("../ui/i18n.js")
         .replace("__LUME_LANG__", lang)
+        .replace(
+            "__LUME_WINDOWS__",
+            if cfg!(windows) { "true" } else { "false" },
+        )
+        .replace("__LUME_SHORTCUTS__", &shortcuts_json)
         .replace("__LUME_STRINGS__", &json)
 }
 
@@ -746,6 +757,20 @@ const PT: &[(&str, &str)] = &[
     ("Delete", "Excluir"),
     ("Open", "Abrir"),
     ("Show in Finder", "Mostrar no Finder"),
+    ("Show in File Explorer", "Mostrar no Explorador de Arquivos"),
+    ("Pause Download", "Pausar Download"),
+    ("Resume Download", "Retomar Download"),
+    ("paused", "pausado"),
+    ("Paused", "Pausado"),
+    ("Menu", "Menu"),
+    (
+        "No bookmarks yet. Use the star in the address bar.",
+        "Ainda não há favoritos. Use a estrela na barra de endereço.",
+    ),
+    (
+        "Comet import is not available on Windows.",
+        "A importação do Comet não está disponível no Windows.",
+    ),
     ("Download progress", "Progresso do download"),
     ("Downloading", "Baixando"),
     ("Done", "Concluído"),
@@ -852,6 +877,10 @@ const PT: &[(&str, &str)] = &[
     ("Model (optional)", "Modelo (opcional)"),
     ("No key needed.", "Não precisa de chave."),
     ("Stored in macOS Keychain.", "Guardada nas Chaves do macOS."),
+    (
+        "Stored in Windows Credential Manager.",
+        "Guardada no Gerenciador de Credenciais do Windows.",
+    ),
     ("Key saved", "Chave salva"),
     ("No key", "Sem chave"),
     ("No key saved.", "Nenhuma chave salva."),
@@ -911,12 +940,24 @@ const PT: &[(&str, &str)] = &[
         "Não foi possível salvar a chave nas Chaves do macOS.",
     ),
     (
+        "Couldn't save the key in Windows Credential Manager.",
+        "Não foi possível salvar a chave no Gerenciador de Credenciais do Windows.",
+    ),
+    (
         "Couldn't read the key from Keychain.",
         "Não foi possível ler a chave nas Chaves do macOS.",
     ),
     (
+        "Couldn't read the key from Windows Credential Manager.",
+        "Não foi possível ler a chave no Gerenciador de Credenciais do Windows.",
+    ),
+    (
         "Allow Keychain access for Lume, then try again.",
         "Permita que o Lume acesse as Chaves e tente de novo.",
+    ),
+    (
+        "Check Windows Credential Manager for Lume, then try again.",
+        "Confira o Gerenciador de Credenciais do Windows para o Lume e tente de novo.",
     ),
     ("{agent} couldn't start.", "{agent} não conseguiu iniciar."),
     (

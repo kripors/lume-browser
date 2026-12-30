@@ -218,8 +218,8 @@
 
       <section class="settings-group" aria-labelledby="sg-privacy">
         <h2 id="sg-privacy">Privacy</h2>
-        <label class="check-row"><input type="checkbox" id="set-block-ads" data-setting="block_ads"> <span>Block ads</span></label>
-        <div class="site-list-block">
+        <label class="check-row" id="set-block-ads-row"><input type="checkbox" id="set-block-ads" data-setting="block_ads"> <span>Block ads</span></label>
+        <div class="site-list-block" id="ads-allowed-block">
           <h3 id="ads-allowed-label">Sites where ads are allowed</h3>
           <div class="site-add">
             <label class="visually-hidden" for="ads-allowed-input">Add a site where ads are allowed</label>
@@ -255,7 +255,7 @@
         </div>
       </section>
 
-      <section class="settings-group" aria-labelledby="sg-cookies">
+      <section class="settings-group" id="settings-cookies" aria-labelledby="sg-cookies">
         <h2 id="sg-cookies">Cookies</h2>
         <div class="site-list-block">
           <h3 id="cookies-blocked-label">Sites that may not use cookies</h3>
@@ -285,7 +285,7 @@
         <label class="check-row"><input type="checkbox" id="set-ask-where" data-setting="ask_where_to_save"> <span>Ask where to save each file</span></label>
       </section>
 
-      <section class="settings-group" aria-labelledby="sg-extensions">
+      <section class="settings-group" id="settings-extensions" aria-labelledby="sg-extensions">
         <h2 id="sg-extensions">Extensions</h2>
         <div id="extension-options" class="check-group" tabindex="-1"></div>
         <p id="extension-empty" class="hint" hidden>No extensions available.</p>

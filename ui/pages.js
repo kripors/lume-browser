@@ -11,6 +11,21 @@ const SETTINGS_ANCHORS = {
   "new-tab": "settings-new-tab",
   "clear-data": "clear-data",
 };
+const IS_WINDOWS = typeof LUME_WINDOWS !== "undefined" && !!LUME_WINDOWS;
+if (IS_WINDOWS) {
+  for (const id of [
+    "set-block-ads-row",
+    "ads-allowed-block",
+    "settings-cookies",
+    "settings-extensions",
+    "import-bookmarks-btn",
+  ]) {
+    const el = $(id);
+    if (el) el.hidden = true;
+  }
+  const bmEmpty = $("bookmark-empty");
+  if (bmEmpty) bmEmpty.textContent = tr("No bookmarks yet. Use the star in the address bar.");
+}
 const PAGE_LANG = document.documentElement.lang || undefined;
 
 function normalizeColorTheme(value) {
@@ -173,7 +188,7 @@ function setSection(name, syncHash = true, anchor = null) {
     try { history.replaceState(null, "", "#" + name); } catch (e) { location.hash = name; }
   }
   if (name === "history") ensureHistory();
-  if (name === "settings" && (changed || !sitesRequested)) {
+  if (name === "settings" && !IS_WINDOWS && (changed || !sitesRequested)) {
     sitesRequested = true;
     send({ type: "sites_get" });
   }
@@ -232,7 +247,7 @@ function buildHistoryRow(item) {
   open.dataset.focus = "open";
   open.addEventListener("click", (e) => {
     if (!item.url) return;
-    send({ type: "open", url: item.url, new_tab: !!e.metaKey });
+    send({ type: "open", url: item.url, new_tab: !!(IS_WINDOWS ? e.ctrlKey : e.metaKey) });
   });
   const url = elem("div", "history-url", item.url || "");
   main.append(open, url);
@@ -760,7 +775,7 @@ function createDownloadRow(id) {
   };
   const cancel = mk("cancel", "Cancel");
   const open = mk("open", "Open");
-  const reveal = mk("reveal", "Show in Finder");
+  const reveal = mk("reveal", IS_WINDOWS ? "Show in File Explorer" : "Show in Finder");
   const remove = mk("remove", "Remove");
   const actions = elem("div", "dl-actions");
   actions.append(cancel, open, reveal, remove);
@@ -786,13 +801,14 @@ function updateDownloadRow(entry, item) {
   entry.site.textContent = siteFromUrl(item.url);
   const state = typeof item.state === "string" ? item.state : "";
   entry.el.dataset.state = state;
-  const running = state === "running";
+  const running = state === "running" || state === "paused";
   const done = state === "done";
   const received = typeof item.received === "number" ? item.received : 0;
   const total = typeof item.total === "number" ? item.total : null;
 
   let statusText = "";
   if (state === "running") statusText = tr("Downloading");
+  else if (state === "paused") statusText = tr("Paused");
   else if (state === "done") statusText = tr("Done");
   else if (state === "failed") statusText = tr("Download failed.");
   else if (state === "cancelled") statusText = tr("Cancelled");
@@ -882,7 +898,7 @@ let lastSettings = {};
 let sitesRequested = false;
 // Other tabs store data while this one is in the back.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && currentSection === "settings") send({ type: "sites_get" });
+  if (!document.hidden && !IS_WINDOWS && currentSection === "settings") send({ type: "sites_get" });
 });
 let sitesItems = [];
 let agentSig = null;
@@ -1145,15 +1161,18 @@ function applyApiPreset(presetKey) {
   $("api-conn-key-wrap").hidden = noKey;
   $("api-conn-no-key-hint").hidden = !noKey;
   const keyHint = $("api-conn-key-hint");
+  const keyStoreHint = tr(
+    IS_WINDOWS ? "Stored in Windows Credential Manager." : "Stored in macOS Keychain."
+  );
   if (preset.keyMode === "required") {
     $("api-conn-key-label").textContent = tr("API key");
     $("api-conn-key").placeholder = tr("Paste API key");
-    keyHint.textContent = tr("Stored in macOS Keychain.");
+    keyHint.textContent = keyStoreHint;
     keyHint.hidden = false;
   } else if (preset.keyMode === "optional") {
     $("api-conn-key-label").textContent = tr("API key (optional)");
     $("api-conn-key").placeholder = tr("Optional");
-    keyHint.textContent = tr("Stored in macOS Keychain.");
+    keyHint.textContent = keyStoreHint;
     keyHint.hidden = false;
   } else {
     keyHint.hidden = true;
@@ -1402,7 +1421,7 @@ function onDataCleared(event) {
   status.textContent = event.ok ? tr("Cleared.") : tr("Couldn't clear. Try again.");
   if (event.ok) {
     historyStale = true;
-    send({ type: "sites_get" });
+    if (!IS_WINDOWS) send({ type: "sites_get" });
   }
 }
 

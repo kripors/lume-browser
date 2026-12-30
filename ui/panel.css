@@ -136,13 +136,13 @@ body {
 }
 .agent-content a { color: var(--link); text-decoration: underline; }
 .agent-content code {
-  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px;
+  font-family: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, Menlo, monospace; font-size: 13px;
 }
 .code-block { position: relative; margin: 8px 0; }
 .code-block pre {
   background: var(--secondary); border-radius: 8px; padding: 8px;
   overflow-x: auto; overflow-y: hidden; white-space: pre;
-  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px;
+  font-family: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, Menlo, monospace; font-size: 13px;
 }
 .table-scroll { overflow-x: auto; overflow-y: hidden; margin: 8px 0; max-width: 100%; }
 .agent-content table { border-collapse: collapse; font-size: 11px; line-height: 1.4; }

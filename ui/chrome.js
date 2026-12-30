@@ -30,6 +30,10 @@ const chatBtn = $("chat-btn");
 const blockerBtn = $("blocker-btn");
 const extensionsBtn = $("extensions-btn");
 const downloadsBtn = $("downloads-btn");
+const menuBtn = $("menu-btn");
+if (typeof LUME_WINDOWS !== "undefined" && LUME_WINDOWS && menuBtn) {
+  menuBtn.hidden = false;
+}
 const summarizeBtn = $("summarize-btn");
 const summarizeReason = $("summarize-reason");
 const chatReason = $("chat-reason");
@@ -1521,7 +1525,7 @@ if (summarizeBtn) {
   });
 }
 // The address bar keeps its focus, so closing the panel or switching layout can stay there.
-for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, downloadsBtn, bookmarkBtn]) {
+for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, downloadsBtn, bookmarkBtn, menuBtn]) {
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
 if (bookmarkBtn) bookmarkBtn.addEventListener("click", () => send({ type: "toggle_bookmark" }));
@@ -1608,6 +1612,12 @@ $("chat-btn").addEventListener("click", () => {
   send({ type: "toggle_panel" });
 });
 $("settings-btn").addEventListener("click", () => send({ type: "open_settings" }));
+if (menuBtn) {
+  menuBtn.addEventListener("click", () => {
+    const r = menuBtn.getBoundingClientRect();
+    send({ type: "app_menu", rect: [r.x, r.y, r.width, r.height] });
+  });
+}
 $("new-tab-btn").addEventListener("click", () => send({ type: "new_tab" }));
 zoomBtn.addEventListener("click", () => send({ type: "set_zoom", percent: 100 }));
 $("cheat-scrim").addEventListener("click", () => send({ type: "close_shortcuts" }));
@@ -1707,6 +1717,7 @@ document.addEventListener("keydown", (e) => {
       return;
     }
   }
+  if (typeof e.getModifierState === "function" && e.getModifierState("AltGraph")) return;
   const mod = e.metaKey || e.ctrlKey;
   if (!mod) return;
   const k = e.key.toLowerCase();
