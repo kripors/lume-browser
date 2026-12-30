@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Lume</title>
+<link rel="stylesheet" href="lume://chrome/pages.css">
+</head>
+<body>
+<div id="app">
+  <nav id="menu" aria-label="Lume page">
+    <div id="menu-title" aria-hidden="true">Lume</div>
+    <a class="menu-item" href="#history" data-section="history">History</a>
+    <a class="menu-item" href="#bookmarks" data-section="bookmarks">Bookmarks</a>
+    <a class="menu-item" href="#downloads" data-section="downloads">Downloads</a>
+    <a class="menu-item" href="#settings" data-section="settings">Settings</a>
+  </nav>
+  <main id="main">
+    <section id="section-history" class="page-section" data-section="history" aria-labelledby="history-heading">
+      <div class="section-head">
+        <h1 id="history-heading" tabindex="-1">History</h1>
+        <button id="clear-history-link" type="button" class="btn plain">Clear history…</button>
+      </div>
+      <div class="toolbar">
+        <label class="visually-hidden" for="history-search">Search history</label>
+        <input id="history-search" type="search" placeholder="Search history" autocomplete="off" spellcheck="false">
+      </div>
+      <div id="history-list"></div>
+      <div id="history-empty" class="empty" hidden>No history yet.</div>
+      <div id="history-sentinel" aria-hidden="true"></div>
+    </section>
+
+    <section id="section-bookmarks" class="page-section" data-section="bookmarks" aria-labelledby="bookmarks-heading" hidden>
+      <div class="section-head">
+        <h1 id="bookmarks-heading" tabindex="-1">Bookmarks</h1>
+        <div class="head-actions">
+          <button id="new-folder-btn" type="button" class="btn">New folder</button>
+          <button id="import-bookmarks-btn" type="button" class="btn">Import from Comet</button>
+        </div>
+      </div>
+      <p id="import-status" class="hint" role="status"></p>
+      <div id="bookmark-tree"></div>
+      <div id="bookmark-empty" class="empty" hidden>No bookmarks yet. Use the star in the address bar or import from Comet.</div>
+    </section>
+
+    <section id="section-downloads" class="page-section" data-section="downloads" aria-labelledby="downloads-heading" hidden>
+      <div class="section-head">
+        <h1 id="downloads-heading" tabindex="-1">Downloads</h1>
+        <button id="clear-downloads" type="button" class="btn plain">Clear list</button>
+      </div>
+      <div id="download-list"></div>
+      <div id="downloads-empty" class="empty">No downloads yet. Files you download will show here.</div>
+    </section>
+
+    <section id="section-settings" class="page-section" data-section="settings" aria-labelledby="settings-heading" hidden>
+      <div class="section-head">
+        <h1 id="settings-heading" tabindex="-1">Settings</h1>
+      </div>
+
+      <section class="settings-group" aria-labelledby="sg-general">
+        <h2 id="sg-general">General</h2>
+        <div class="field-row">
+          <label for="set-search-engine">Search engine</label>
+          <select id="set-search-engine" data-setting="search_engine">
+            <option value="google">Google</option>
+            <option value="duckduckgo">DuckDuckGo</option>
+            <option value="bing">Bing</option>
+            <option value="brave">Brave</option>
+          </select>
+        </div>
+        <div class="field-row">
+          <label for="set-theme">Theme</label>
+          <select id="set-theme" data-setting="theme">
+            <option value="system">Match the system</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </div>
+        <label class="check-row"><input type="checkbox" id="set-tabs-side" data-setting="tabs_side"> <span>Tabs on the side</span></label>
+        <label class="check-row"><input type="checkbox" id="set-reopen-tabs" data-setting="reopen_tabs"> <span>Reopen last tabs when Lume starts</span></label>
+      </section>
+
+      <section class="settings-group" id="settings-new-tab" hidden aria-labelledby="sg-new-tab">
+        <h2 id="sg-new-tab">New tab</h2>
+      </section>
+
+      <section class="settings-group" aria-labelledby="sg-tabs">
+        <h2 id="sg-tabs">Tabs</h2>
+        <div class="field-row">
+          <label for="set-sleep">Put idle tabs to sleep after (minutes)</label>
+          <input id="set-sleep" type="number" min="0" max="1440" step="1" inputmode="numeric" data-setting="sleep_minutes">
+        </div>
+        <p class="hint">0 means never.</p>
+        <div class="site-list-block">
+          <h3 id="never-sleep-label">Sites that never sleep</h3>
+          <div class="site-add">
+            <label class="visually-hidden" for="never-sleep-input">Add a site that never sleeps</label>
+            <input id="never-sleep-input" type="text" placeholder="example.com" autocomplete="off" spellcheck="false" data-site-input="never_sleep">
+            <button type="button" class="btn" data-site-add="never_sleep">Add</button>
+          </div>
+          <div id="never-sleep-list" class="site-list" aria-labelledby="never-sleep-label"></div>
+        </div>
+      </section>
+
+      <section class="settings-group" aria-labelledby="sg-agent">
+        <h2 id="sg-agent">Agent</h2>
+        <p class="hint">The connection Agent chat uses.</p>
+        <div id="agent-options" class="radio-list" role="radiogroup" aria-labelledby="sg-agent" tabindex="-1"></div>
+        <p id="agent-empty" class="hint" hidden>No agent found. Install one to use Agent chat.</p>
+      </section>
+
+      <section class="settings-group" aria-labelledby="sg-privacy">
+        <h2 id="sg-privacy">Privacy</h2>
+        <label class="check-row"><input type="checkbox" id="set-block-ads" data-setting="block_ads"> <span>Block ads</span></label>
+        <div class="site-list-block">
+          <h3 id="ads-allowed-label">Sites where ads are allowed</h3>
+          <div class="site-add">
+            <label class="visually-hidden" for="ads-allowed-input">Add a site where ads are allowed</label>
+            <input id="ads-allowed-input" type="text" placeholder="example.com" autocomplete="off" spellcheck="false" data-site-input="ads_allowed_sites">
+            <button type="button" class="btn" data-site-add="ads_allowed_sites">Add</button>
+          </div>
+          <div id="ads-allowed-list" class="site-list" aria-labelledby="ads-allowed-label"></div>
+        </div>
+        <label class="check-row"><input type="checkbox" id="set-block-autoplay" data-setting="block_autoplay"> <span>Stop video and sound from starting by themselves</span></label>
+        <div class="site-list-block" id="clear-data">
+          <h3 id="clear-data-label">Clear data</h3>
+          <p class="hint">Choose what to clear, then pick a period.</p>
+          <div class="check-group" role="group" aria-labelledby="clear-data-label">
+            <label class="check-row"><input type="checkbox" id="clear-history" value="history" data-clear="history"> <span>Browsing history</span></label>
+            <label class="check-row"><input type="checkbox" id="clear-cookies" value="cookies" data-clear="cookies"> <span>Cookies and site data</span></label>
+            <label class="check-row"><input type="checkbox" id="clear-cache" value="cache" data-clear="cache"> <span>Cache</span></label>
+          </div>
+          <div class="field-row">
+            <label for="clear-period">Period</label>
+            <select id="clear-period">
+              <option value="hour">Last hour</option>
+              <option value="day">Last day</option>
+              <option value="week">Last week</option>
+              <option value="month">Last month</option>
+              <option value="all" selected>All time</option>
+            </select>
+          </div>
+          <div class="clear-actions">
+            <button id="clear-data-btn" type="button" class="btn danger">Clear data…</button>
+            <span id="clear-status" class="hint" role="status"></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-group" aria-labelledby="sg-cookies">
+        <h2 id="sg-cookies">Cookies</h2>
+        <div class="site-list-block">
+          <h3 id="cookies-blocked-label">Sites that may not use cookies</h3>
+          <div class="site-add">
+            <label class="visually-hidden" for="cookies-blocked-input">Add a site that may not use cookies</label>
+            <input id="cookies-blocked-input" type="text" placeholder="example.com" autocomplete="off" spellcheck="false" data-site-input="cookies_blocked_sites">
+            <button type="button" class="btn" data-site-add="cookies_blocked_sites">Add</button>
+          </div>
+          <div id="cookies-blocked-list" class="site-list" aria-labelledby="cookies-blocked-label"></div>
+          <p class="hint">This list only blocks cookies. Other data a site keeps in the browser is not covered; use Sites with data below to delete it.</p>
+        </div>
+        <div class="site-list-block">
+          <h3 id="sites-data-label">Sites with data</h3>
+          <label class="visually-hidden" for="sites-filter">Filter sites</label>
+          <input id="sites-filter" type="search" placeholder="Filter sites" autocomplete="off" spellcheck="false">
+          <div id="sites-data-list" class="site-list" aria-labelledby="sites-data-label"></div>
+        </div>
+      </section>
+
+      <section class="settings-group" aria-labelledby="sg-downloads">
+        <h2 id="sg-downloads">Downloads</h2>
+        <div class="field-row">
+          <span id="download-dir-label">Downloads folder</span>
+          <span id="download-dir-shown" class="path"></span>
+          <button id="choose-download-dir" type="button" class="btn" aria-label="Change downloads folder">Change folder…</button>
+        </div>
+        <label class="check-row"><input type="checkbox" id="set-ask-where" data-setting="ask_where_to_save"> <span>Ask where to save each file</span></label>
+      </section>
+
+      <section class="settings-group" aria-labelledby="sg-extensions">
+        <h2 id="sg-extensions">Extensions</h2>
+        <div id="extension-options" class="check-group" tabindex="-1"></div>
+        <p id="extension-empty" class="hint" hidden>No extensions available.</p>
+      </section>
+    </section>
+  </main>
+</div>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-message"></p>
+  <div class="dialog-buttons">
+    <button id="confirm-cancel" type="button" class="btn">Cancel</button>
+    <button id="confirm-ok" type="button" class="btn danger">Delete</button>
+  </div>
+</dialog>
+<script src="lume://chrome/i18n.js"></script>
+<script src="lume://chrome/pages.js"></script>
+</body>
+</html>
