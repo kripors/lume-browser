@@ -380,6 +380,14 @@ mod platform {
                     match decision {
                         WindowsKeyDecision::Action(action) => {
                             args.SetHandled(true)?;
+                            // Holding the keys down opens one window, not many.
+                            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                            if action == ShortcutAction::NewPrivateWindow
+                                && args.PhysicalKeyStatus(&mut status).is_ok()
+                                && status.WasKeyDown.as_bool()
+                            {
+                                return Ok(());
+                            }
                             SHORTCUT_QUEUE.with_borrow_mut(|q| q.push((window_id, action)));
                             wake_loop();
                         }
