@@ -1961,6 +1961,7 @@ mod platform {
         reply: mpsc::Sender<Result<String, DriverError>>,
     ) {
         if Instant::now() >= deadline {
+            tracing::warn!("cdp input steps expired before step {index}");
             let _ = reply.send(Err(DriverError::Timeout));
             return;
         }
@@ -1973,6 +1974,7 @@ mod platform {
         let wv_next = wv.clone();
         call_cdp(&wv, method, &params, move |ok, json| {
             if Instant::now() >= deadline {
+                tracing::warn!("cdp {method} step {index} finished after deadline (ok={ok})");
                 let _ = reply.send(Err(DriverError::Timeout));
                 return;
             }
