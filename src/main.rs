@@ -270,7 +270,9 @@ fn main() -> Result<()> {
     // Multi-window registry (01-04): every tao event routes by window id;
     // the app quits when the last window of any kind closes.
     let mut windows: Vec<BrowserWindow> = Vec::new();
-    let mut booted = false;
+    let mut startup_inited = false;
+    let mut window_created = false;
+    let mut pending_open_urls: Vec<url::Url> = Vec::new();
     let mut modifiers = ModifiersState::default();
     // Host bridge (03-01): owned beside `windows`; no EventLoop type
     // change — driver enqueue wakes the loop via request_redraw.
@@ -327,8 +329,11 @@ fn main() -> Result<()> {
             }
             return;
         }
-        if !booted {
-            booted = true;
+        if let Event::Opened { urls } = &event {
+            pending_open_urls.extend(urls.iter().cloned());
+        }
+        if !startup_inited {
+            startup_inited = true;
             set_dock_icon();
             #[cfg(target_os = "macos")]
             browser::adblock::start();
@@ -344,6 +349,13 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()
                 .ok();
+        }
+        if !window_created {
+            #[cfg(target_os = "macos")]
+            if browser::adblock::cookie_rules_pending() {
+                return;
+            }
+            window_created = true;
             match BrowserWindow::new_with_kind(
                 event_loop,
                 browser::window::WindowKind::Normal,
@@ -422,6 +434,17 @@ fn main() -> Result<()> {
             *control_flow = ControlFlow::Exit;
             return;
         }
+        if !pending_open_urls.is_empty()
+            && let Some(win) = windows
+                .iter()
+                .find(|w| !w.is_private() && w.is_focused())
+                .or_else(|| windows.iter().find(|w| !w.is_private()))
+                .or_else(|| windows.last())
+        {
+            for url in pending_open_urls.drain(..) {
+                win.open_system_url(url.as_str());
+            }
+        }
         // Apply a sheet answer (D-10) on the main loop, whatever
         // event woke us.
         while let Ok(approved) = confirm_rx.try_recv() {
@@ -476,6 +499,10 @@ fn main() -> Result<()> {
                         server.unregister_window(entry);
                         bridge_entry = None;
                         bridge_window_id = None;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if removed.is_private() && !windows.iter().any(|w| w.is_private()) {
+                        browser::adblock::forget_private();
                     }
                 }
                 if windows.is_empty() {
@@ -683,6 +710,7 @@ fn main() -> Result<()> {
                 #[cfg(target_os = "macos")]
                 if !windows.iter().any(|w| w.is_private()) {
                     browser::downloads::forget_private();
+                    browser::adblock::forget_private();
                 }
                 if windows.is_empty() {
                     *control_flow = ControlFlow::Exit;

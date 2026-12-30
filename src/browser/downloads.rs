@@ -304,11 +304,14 @@ pub fn unclaimed() -> Vec<Retained<WKWebView>> {
     })
 }
 
-pub fn claim(webview: &WKWebView, origin: Origin) {
-    claim_with_agent(webview, origin, None);
-}
-
-pub fn claim_with_agent(webview: &WKWebView, origin: Origin, agent: Option<AgentDownload>) {
+/// `opener` is the page with the link when `webview` is a blank tab about to
+/// close: questions show there.
+pub fn claim(
+    webview: &WKWebView,
+    origin: Origin,
+    agent: Option<AgentDownload>,
+    opener: Option<Retained<WKWebView>>,
+) {
     LIST.with_borrow_mut(|list| {
         for e in list.iter_mut() {
             if e.origin.is_none()
@@ -318,6 +321,9 @@ pub fn claim_with_agent(webview: &WKWebView, origin: Origin, agent: Option<Agent
             {
                 e.origin = Some(origin);
                 e.agent = agent.clone();
+                if opener.is_some() {
+                    e.webview = opener.clone();
+                }
             }
         }
     });

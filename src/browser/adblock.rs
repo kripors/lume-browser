@@ -48,6 +48,7 @@ struct Blocker {
     cookie_list: Option<Retained<WKContentRuleList>>,
     cookie_json: String,
     cookie_gen: u64,
+    cookie_pending: bool,
     pages: Vec<Weak<WKWebView>>,
 }
 
@@ -62,7 +63,55 @@ impl Default for Blocker {
             cookie_list: None,
             cookie_json: "[]".into(),
             cookie_gen: 0,
+            cookie_pending: false,
             pages: Vec::new(),
+        }
+    }
+}
+
+struct PolicySnapshot {
+    lists: [Option<Retained<WKContentRuleList>>; LISTS.len()],
+    cookie_list: Option<Retained<WKContentRuleList>>,
+    block_ads: bool,
+    allowed: HashSet<String>,
+    private: HashMap<String, bool>,
+}
+
+impl PolicySnapshot {
+    fn is_off(&self, site: &str, private: bool) -> bool {
+        if let Some(off) = private.then(|| self.private.get(site)).flatten() {
+            return *off;
+        }
+        !self.block_ads
+            || self
+                .allowed
+                .iter()
+                .any(|s| super::sleep::site_matches(site, s))
+    }
+
+    fn apply(&self, webview: &WKWebView) {
+        let (url, config) = unsafe { (webview.URL(), webview.configuration()) };
+        let private = !unsafe { config.websiteDataStore().isPersistent() };
+        let off = !self.block_ads
+            || url
+                .and_then(|u| u.absoluteString())
+                .and_then(|u| site_of(&u.to_string()))
+                .is_some_and(|site| self.is_off(&site, private));
+        let controller = unsafe { config.userContentController() };
+        // Not all lists: extensions may have added theirs.
+        for list in self.lists.iter().flatten() {
+            unsafe {
+                controller.removeContentRuleList(list);
+                if !off {
+                    controller.addContentRuleList(list);
+                }
+            }
+        }
+        if let Some(list) = &self.cookie_list {
+            unsafe {
+                controller.removeContentRuleList(list);
+                controller.addContentRuleList(list);
+            }
         }
     }
 }
@@ -111,11 +160,12 @@ pub fn start() {
 /// Apply the blocker to a new page, now and on each of its navigations.
 pub fn install(webview: &WKWebView) {
     hook_navigation(webview);
-    BLOCKER.with_borrow_mut(|b| {
+    let policy = BLOCKER.with_borrow_mut(|b| {
         b.pages.retain(|p| p.load().is_some());
         b.pages.push(Weak::new(webview));
-        b.apply(webview);
+        b.snapshot_policy()
     });
+    policy.apply(webview);
 }
 
 /// Whether the blocker acts on `url`; `None` while no list is loaded or
@@ -146,16 +196,16 @@ pub fn configure(block_ads: bool, allowed_sites: &[String]) {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect::<HashSet<_>>();
-    let changed = BLOCKER.with_borrow_mut(|b| {
+    let work = BLOCKER.with_borrow_mut(|b| {
         let changed = b.block_ads != block_ads || b.allowed != allowed;
         b.block_ads = block_ads;
         b.allowed = allowed;
-        if changed {
-            b.apply_all();
-        }
-        changed
+        changed.then(|| (b.live_pages(), b.snapshot_policy()))
     });
-    if changed {
+    if let Some((pages, policy)) = work {
+        for page in &pages {
+            policy.apply(page);
+        }
         wake();
     }
 }
@@ -164,19 +214,35 @@ pub fn configure(block_ads: bool, allowed_sites: &[String]) {
 /// That choice stays in memory only.
 pub fn toggle_private(url: &str) {
     let Some(site) = site_of(url) else { return };
-    BLOCKER.with_borrow_mut(|b| {
+    let (pages, policy) = BLOCKER.with_borrow_mut(|b| {
         let off = !b.is_off(&site, true);
         b.private.insert(site, off);
-        b.apply_all();
+        (b.live_pages(), b.snapshot_policy())
     });
+    for page in &pages {
+        policy.apply(page);
+    }
 }
 
 /// Forget the choices of private windows.
 pub fn forget_private() {
-    BLOCKER.with_borrow_mut(|b| {
+    let work = BLOCKER.with_borrow_mut(|b| {
+        if b.private.is_empty() {
+            return None;
+        }
         b.private.clear();
-        b.apply_all();
+        Some((b.live_pages(), b.snapshot_policy()))
     });
+    if let Some((pages, policy)) = work {
+        for page in &pages {
+            policy.apply(page);
+        }
+    }
+}
+
+/// True while a startup or settings cookie-rule compile callback is still in flight.
+pub fn cookie_rules_pending() -> bool {
+    BLOCKER.with_borrow(|b| b.cookie_pending)
 }
 
 /// JSON content rule blocking cookies for each valid site. Bad entries are
@@ -212,6 +278,18 @@ pub fn cookie_rule_json(sites: &[String]) -> String {
 
 /// Compile and apply the cookie rule for `cookies_blocked_sites`.
 pub fn set_cookie_sites(sites: &[String]) {
+    enum CookieAction {
+        Clear {
+            pages: Vec<Retained<WKWebView>>,
+            old: Option<Retained<WKContentRuleList>>,
+        },
+        Compile {
+            generation: u64,
+            json: String,
+            store: Retained<WKContentRuleListStore>,
+        },
+    }
+
     let json = cookie_rule_json(sites);
     let action = BLOCKER.with_borrow_mut(|b| {
         if b.cookie_json == json {
@@ -220,9 +298,28 @@ pub fn set_cookie_sites(sites: &[String]) {
         b.cookie_json = json.clone();
         b.cookie_gen += 1;
         if json == "[]" {
+            b.cookie_pending = false;
             let old = b.cookie_list.take();
+            let pages = b.live_pages();
+            return Some(CookieAction::Clear { pages, old });
+        }
+        let Some(store) = b.store.clone() else {
+            b.cookie_pending = false;
+            tracing::warn!("cookie rule not compiled: no content rule store");
+            return None;
+        };
+        b.cookie_pending = true;
+        Some(CookieAction::Compile {
+            generation: b.cookie_gen,
+            json,
+            store,
+        })
+    });
+    match action {
+        None => {}
+        Some(CookieAction::Clear { pages, old }) => {
             if let Some(old) = old {
-                for page in b.pages.iter().filter_map(Weak::load) {
+                for page in &pages {
                     unsafe {
                         page.configuration()
                             .userContentController()
@@ -230,46 +327,41 @@ pub fn set_cookie_sites(sites: &[String]) {
                     }
                 }
             }
-            return None;
+            wake();
         }
-        Some((b.cookie_gen, json))
-    });
-    let Some((generation, json)) = action else {
-        return;
-    };
-    let task = RcBlock::new(move || {
-        let json = json.clone();
-        let done = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
-            let new = unsafe { Retained::retain(list) };
-            BLOCKER.with_borrow_mut(|b| {
-                if b.cookie_gen != generation {
-                    return;
-                }
-                if let Some(old) = b.cookie_list.take() {
-                    for page in b.pages.iter().filter_map(Weak::load) {
-                        unsafe {
-                            page.configuration()
-                                .userContentController()
-                                .removeContentRuleList(&old);
+        Some(CookieAction::Compile {
+            generation,
+            json,
+            store,
+        }) => {
+            let done = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
+                let new = unsafe { Retained::retain(list) };
+                let work = BLOCKER.with_borrow_mut(|b| {
+                    if b.cookie_gen != generation {
+                        return None;
+                    }
+                    b.cookie_pending = false;
+                    let old = b.cookie_list.take();
+                    if let Some(ref list) = new {
+                        b.cookie_list = Some(list.clone());
+                    } else {
+                        tracing::warn!("cookie rule not compiled: {:?}", unsafe { error.as_ref() });
+                    }
+                    Some((b.live_pages(), old, new))
+                });
+                if let Some((pages, old, new)) = work {
+                    for page in &pages {
+                        let controller = unsafe { page.configuration().userContentController() };
+                        if let Some(ref old) = old {
+                            unsafe { controller.removeContentRuleList(old) };
+                        }
+                        if let Some(ref list) = new {
+                            unsafe { controller.addContentRuleList(list) };
                         }
                     }
                 }
-                if let Some(list) = new {
-                    for page in b.pages.iter().filter_map(Weak::load) {
-                        unsafe {
-                            page.configuration()
-                                .userContentController()
-                                .addContentRuleList(&list);
-                        }
-                    }
-                    b.cookie_list = Some(list);
-                } else {
-                    tracing::warn!("cookie rule not compiled: {:?}", unsafe { error.as_ref() });
-                }
+                wake();
             });
-        });
-        let store = BLOCKER.with_borrow(|b| b.store.clone());
-        if let Some(store) = store {
             unsafe {
                 store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
                     Some(&NSString::from_str(&format!("lume-cookies-{generation}"))),
@@ -278,8 +370,7 @@ pub fn set_cookie_sites(sites: &[String]) {
                 )
             };
         }
-    });
-    unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&task) };
+    }
 }
 
 fn wake() {
@@ -300,55 +391,46 @@ impl Blocker {
                 .any(|s| super::sleep::site_matches(site, s))
     }
 
-    fn apply(&self, webview: &WKWebView) {
-        let (url, config) = unsafe { (webview.URL(), webview.configuration()) };
-        let private = !unsafe { config.websiteDataStore().isPersistent() };
-        let off = !self.block_ads
-            || url
-                .and_then(|u| u.absoluteString())
-                .and_then(|u| site_of(&u.to_string()))
-                .is_some_and(|site| self.is_off(&site, private));
-        let controller = unsafe { config.userContentController() };
-        // Not all lists: extensions may have added theirs.
-        for list in self.lists.iter().flatten() {
-            unsafe {
-                controller.removeContentRuleList(list);
-                if !off {
-                    controller.addContentRuleList(list);
-                }
-            }
-        }
-        if let Some(list) = &self.cookie_list {
-            unsafe {
-                controller.removeContentRuleList(list);
-                controller.addContentRuleList(list);
-            }
+    fn snapshot_policy(&self) -> PolicySnapshot {
+        PolicySnapshot {
+            lists: self.lists.clone(),
+            cookie_list: self.cookie_list.clone(),
+            block_ads: self.block_ads,
+            allowed: self.allowed.clone(),
+            private: self.private.clone(),
         }
     }
 
-    fn apply_all(&self) {
-        for page in self.pages.iter().filter_map(Weak::load) {
-            self.apply(&page);
-        }
+    fn live_pages(&mut self) -> Vec<Retained<WKWebView>> {
+        let mut live = Vec::new();
+        self.pages.retain(|p| match p.load() {
+            Some(wv) => {
+                live.push(wv);
+                true
+            }
+            None => false,
+        });
+        live
     }
 }
 
 fn use_list(index: usize, list: Retained<WKContentRuleList>) {
-    BLOCKER.with_borrow_mut(|b| {
-        if let Some(old) = b.lists[index].replace(list) {
-            for page in b.pages.iter().filter_map(Weak::load) {
-                unsafe {
-                    let controller = page.configuration().userContentController();
-                    controller.removeContentRuleList(&old);
-                }
+    let (pages, old, policy) = BLOCKER.with_borrow_mut(|b| {
+        let old = b.lists[index].replace(list);
+        (b.live_pages(), old, b.snapshot_policy())
+    });
+    for page in &pages {
+        if let Some(ref old) = old {
+            unsafe {
+                page.configuration()
+                    .userContentController()
+                    .removeContentRuleList(old);
             }
         }
-        b.apply_all();
-    });
-    // The toolbar button follows on the next pass of the main loop.
-    if let Some(proxy) = super::window::LOOP_PROXY.get() {
-        let _ = proxy.send_event(());
+        policy.apply(page);
     }
+    // The toolbar button follows on the next pass of the main loop.
+    wake();
 }
 
 /// The site a choice applies to: the host, with "www." left out.
@@ -358,7 +440,7 @@ pub fn site_of(url: &str) -> Option<String> {
         return None;
     }
     let host = url.host_str()?;
-    Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
+    Some(super::settings::strip_www(host).to_owned())
 }
 
 /// wry's navigation delegate says nothing when a page starts to load, and
@@ -371,7 +453,8 @@ fn hook_navigation(webview: &WKWebView) {
         webview: &WKWebView,
         _navigation: *mut WKNavigation,
     ) {
-        BLOCKER.with_borrow(|b| b.apply(webview));
+        let policy = BLOCKER.with_borrow(Blocker::snapshot_policy);
+        policy.apply(webview);
     }
     let Some(delegate) = (unsafe { webview.navigationDelegate() }) else {
         return;
@@ -590,6 +673,11 @@ mod tests {
         assert_eq!(rules[0]["trigger"]["if-domain"][0], "*example.com");
         assert_eq!(rules[1]["trigger"]["if-domain"][0], "*other.example");
         assert_eq!(cookie_rule_json(&["bad site".into()]), "[]");
+        assert_eq!(site_of("https://www.com/").as_deref(), Some("www.com"));
+        assert_eq!(
+            site_of("https://www.example.com/").as_deref(),
+            Some("example.com")
+        );
     }
 
     #[test]
