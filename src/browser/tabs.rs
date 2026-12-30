@@ -45,6 +45,17 @@ pub enum GroupColor {
 }
 
 impl GroupColor {
+    pub const ALL: [Self; 8] = [
+        Self::Blue,
+        Self::Green,
+        Self::Yellow,
+        Self::Orange,
+        Self::Red,
+        Self::Pink,
+        Self::Purple,
+        Self::Gray,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Blue => "blue",
@@ -58,17 +69,35 @@ impl GroupColor {
         }
     }
 
-    pub fn from_db(value: &str) -> Self {
-        match value {
-            "blue" => Self::Blue,
-            "green" => Self::Green,
-            "yellow" => Self::Yellow,
-            "orange" => Self::Orange,
-            "red" => Self::Red,
-            "pink" => Self::Pink,
-            "purple" => Self::Purple,
-            _ => Self::Gray,
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "Blue",
+            Self::Green => "Green",
+            Self::Yellow => "Yellow",
+            Self::Orange => "Orange",
+            Self::Red => "Red",
+            Self::Pink => "Pink",
+            Self::Purple => "Purple",
+            Self::Gray => "Gray",
         }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "blue" => Some(Self::Blue),
+            "green" => Some(Self::Green),
+            "yellow" => Some(Self::Yellow),
+            "orange" => Some(Self::Orange),
+            "red" => Some(Self::Red),
+            "pink" => Some(Self::Pink),
+            "purple" => Some(Self::Purple),
+            "gray" => Some(Self::Gray),
+            _ => None,
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        Self::from_wire(value).unwrap_or(Self::Gray)
     }
 }
 
@@ -278,7 +307,6 @@ impl TabModel {
             .unwrap_or(self.tabs.len())
     }
 
-    #[allow(dead_code)] // used by 06.2-03
     fn alloc_group_id(&mut self) -> GroupId {
         if self.next_group_id == 0 {
             self.next_group_id = 1;
@@ -388,7 +416,6 @@ impl TabModel {
     /// Pin a user http/https non-Lume tab: leave its group and go to the
     /// end of the pins. Returns false when the tab cannot be pinned or is
     /// already pinned.
-    #[allow(dead_code)] // used by 06.2-03
     pub fn pin(&mut self, id: TabId) -> bool {
         let Some(idx) = self.index_of(id) else {
             return false;
@@ -412,7 +439,6 @@ impl TabModel {
     }
 
     /// Unpin a pinned tab: it becomes the first normal user tab.
-    #[allow(dead_code)] // used by 06.2-03
     pub fn unpin(&mut self, id: TabId) -> bool {
         let Some(idx) = self.index_of(id) else {
             return false;
@@ -430,7 +456,6 @@ impl TabModel {
 
     /// New group with this tab, in place. Pinned/non-user tabs cannot be
     /// grouped; an empty name returns None and changes nothing.
-    #[allow(dead_code)] // used by 06.2-03
     pub fn group_tab(&mut self, id: TabId, name: &str, color: GroupColor) -> Option<GroupId> {
         let clean = clean_group_name(name)?;
         let idx = self.index_of(id)?;
@@ -467,7 +492,6 @@ impl TabModel {
     }
 
     /// Move a user unpinned tab to the end of an existing group.
-    #[allow(dead_code)] // used by 06.2-03
     pub fn move_to_group(&mut self, id: TabId, group: GroupId) -> bool {
         let Some(idx) = self.index_of(id) else {
             return false;
@@ -501,7 +525,6 @@ impl TabModel {
     }
 
     /// Take a tab out of its group: right after that group.
-    #[allow(dead_code)] // used by 06.2-03
     pub fn ungroup_tab(&mut self, id: TabId) -> bool {
         let Some(idx) = self.index_of(id) else {
             return false;
@@ -525,7 +548,6 @@ impl TabModel {
     }
 
     /// Remove a group; its tabs stay as ungrouped tabs.
-    #[allow(dead_code)] // used by 06.2-03
     pub fn dissolve_group(&mut self, group: GroupId) -> bool {
         if self.group_at(group).is_none() {
             return false;
@@ -541,7 +563,6 @@ impl TabModel {
 
     /// Edit an existing group. An empty cleaned name fails and changes
     /// nothing, including the other fields in the same call.
-    #[allow(dead_code)] // used by 06.2-03
     pub fn edit_group(
         &mut self,
         group: GroupId,
@@ -574,13 +595,93 @@ impl TabModel {
         true
     }
 
-    #[allow(dead_code)] // used by 06.2-03
     pub fn group_tabs(&self, group: GroupId) -> Vec<TabId> {
         self.tabs
             .iter()
             .filter(|t| t.group == Some(group))
             .map(|t| t.id)
             .collect()
+    }
+
+    /// Pick a colour not yet used by any group; cycles once all eight are used.
+    pub fn next_group_color(&self) -> GroupColor {
+        let used: HashSet<GroupColor> = self.groups.iter().map(|g| g.color).collect();
+        GroupColor::ALL
+            .iter()
+            .copied()
+            .find(|c| !used.contains(c))
+            .unwrap_or_else(|| GroupColor::ALL[self.groups.len() % GroupColor::ALL.len()])
+    }
+
+    /// Open a new user tab at the end of `group`, expanding and activating it.
+    pub fn open_in_group(&mut self, group: GroupId) -> Option<TabId> {
+        self.group_at(group)?;
+        let at = self
+            .group_range(group)
+            .map(|(_, end)| end)
+            .unwrap_or_else(|| self.end_of_user_group());
+        let id = alloc_tab_id();
+        let mut state = TabState::new(id);
+        state.group = Some(group);
+        self.tabs.insert(at, state);
+        if let Some(target) = self.groups.iter_mut().find(|g| g.id == group) {
+            target.collapsed = false;
+        }
+        self.active = Some(id);
+        Some(id)
+    }
+
+    /// Nearest visible user tab outside `group` from the active tab.
+    /// Used when collapsing a group that holds the active tab.
+    pub fn nearest_visible_outside_group(&self, group: GroupId) -> Option<TabId> {
+        let active = self.active?;
+        let idx = self.index_of(active)?;
+        let len = self.tabs.len();
+        let mut candidates = Vec::new();
+        for d in 1..len {
+            if idx + d < len {
+                candidates.push(idx + d);
+            }
+            if let Some(left) = idx.checked_sub(d) {
+                candidates.push(left);
+            }
+        }
+        let visible_users: Vec<usize> = candidates
+            .into_iter()
+            .filter(|&i| {
+                let t = &self.tabs[i];
+                t.owner.is_user() && t.group != Some(group) && !self.is_hidden(t)
+            })
+            .collect();
+        visible_users
+            .iter()
+            .copied()
+            .find(|&i| !(self.tabs[i].pin.is_some() && self.tabs[i].sleeping))
+            .or_else(|| visible_users.first().copied())
+            .map(|i| self.tabs[i].id)
+    }
+
+    /// Next user tab to activate when unloading a pinned tab `id`.
+    /// Prefers visible awake/unpinned user tabs, then hidden awake/unpinned user tabs.
+    pub fn next_after_sleep_pin(&self, id: TabId) -> Option<TabId> {
+        let idx = self.index_of(id)?;
+        let len = self.tabs.len();
+        let users: Vec<usize> = (idx + 1..len)
+            .chain((0..idx).rev())
+            .filter(|&i| {
+                let t = &self.tabs[i];
+                t.owner.is_user() && !(t.pin.is_some() && t.sleeping)
+            })
+            .collect();
+        if users.is_empty() {
+            return None;
+        }
+        users
+            .iter()
+            .copied()
+            .find(|&i| !self.is_hidden(&self.tabs[i]))
+            .or_else(|| users.first().copied())
+            .map(|i| self.tabs[i].id)
     }
 
     /// D-11: an external agent's tab the user acts in becomes a normal

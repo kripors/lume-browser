@@ -9,10 +9,10 @@
 <body>
   <div id="tab-strip" role="tablist" aria-label="Tabs" aria-orientation="horizontal">
     <div id="tabs-head" aria-hidden="true">Tabs</div>
+    <div id="pinned-tabs" role="group" aria-label="Pinned tabs" hidden></div>
     <div id="tabs"></div>
     <span id="private-pill" hidden>Private</span>
     <span id="external-pill" hidden>External agent access on</span>
-    <div id="insert-indicator" hidden></div>
     <button class="icon-btn" id="new-tab-btn" aria-label="New tab" title="New tab (⌘T)">
       <svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span class="new-tab-label">New tab</span>
@@ -82,6 +82,7 @@
     <div id="bookmarks-list"></div>
     <button class="icon-btn bm-overflow" id="bookmarks-overflow-btn" hidden aria-label="More bookmarks" aria-haspopup="menu" title="More bookmarks">»</button>
   </div>
+  <div id="insert-indicator" hidden></div>
   <div id="progress" hidden><div id="progress-fill"></div></div>
   <div id="suggestions" role="listbox" aria-label="Suggestions" hidden></div>
   <div id="cheat-sheet" hidden>

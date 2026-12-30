@@ -28,6 +28,46 @@ pub enum ChromeCommand {
         tab_id: u64,
         to_index: usize,
     },
+    PinTab {
+        tab_id: u64,
+        #[serde(default)]
+        to_index: Option<usize>,
+    },
+    UnpinTab {
+        tab_id: u64,
+        #[serde(default)]
+        to_index: Option<usize>,
+    },
+    TogglePinTab,
+    ReturnToPin {
+        tab_id: u64,
+    },
+    MoveToGroup {
+        tab_id: u64,
+        group_id: u64,
+    },
+    UngroupTab {
+        tab_id: u64,
+    },
+    RenameGroup {
+        group_id: u64,
+        name: String,
+    },
+    SetGroupColor {
+        group_id: u64,
+        color: String,
+    },
+    ToggleGroupCollapsed {
+        group_id: u64,
+    },
+    TabContextMenu {
+        tab_id: u64,
+        rect: [f64; 4],
+    },
+    GroupContextMenu {
+        group_id: u64,
+        rect: [f64; 4],
+    },
     PreviousTab,
     NextTab,
     ZoomIn,
@@ -106,6 +146,28 @@ pub enum ChromeCommand {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinInfo {
+    pub title: String,
+    pub favicon: Option<String>,
+    pub host: String,
+    pub away: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGroupInfo {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInfo {
+    pub id: u64,
+    pub name: String,
+    pub color: String,
+    pub collapsed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabInfo {
     pub id: u64,
@@ -120,6 +182,10 @@ pub struct TabInfo {
     pub sleeping: bool,
     /// "user" | "agent" (D-01/D-05).
     pub owner: String,
+    pub pin: Option<PinInfo>,
+    pub group: Option<u64>,
+    pub agent_group: Option<AgentGroupInfo>,
+    pub waiting_approval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,6 +251,11 @@ pub enum ChromeEvent {
     TabsChanged {
         tabs: Vec<TabInfo>,
         active_id: Option<u64>,
+        groups: Vec<GroupInfo>,
+        can_pin: bool,
+    },
+    StartRenameGroup {
+        group_id: u64,
     },
     TabActivated {
         tab_id: u64,
@@ -355,6 +426,78 @@ mod tests {
             parse_command(r#"{"type":"open_bookmarks"}"#),
             Some(ChromeCommand::OpenBookmarks)
         );
+        assert_eq!(
+            parse_command(r#"{"type":"pin_tab","tab_id":4}"#),
+            Some(ChromeCommand::PinTab {
+                tab_id: 4,
+                to_index: None
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"pin_tab","tab_id":4,"to_index":1}"#),
+            Some(ChromeCommand::PinTab {
+                tab_id: 4,
+                to_index: Some(1)
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"unpin_tab","tab_id":4,"to_index":2}"#),
+            Some(ChromeCommand::UnpinTab {
+                tab_id: 4,
+                to_index: Some(2)
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"toggle_pin_tab"}"#),
+            Some(ChromeCommand::TogglePinTab)
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"return_to_pin","tab_id":4}"#),
+            Some(ChromeCommand::ReturnToPin { tab_id: 4 })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"move_to_group","tab_id":4,"group_id":2}"#),
+            Some(ChromeCommand::MoveToGroup {
+                tab_id: 4,
+                group_id: 2
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"ungroup_tab","tab_id":4}"#),
+            Some(ChromeCommand::UngroupTab { tab_id: 4 })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"rename_group","group_id":2,"name":"Work"}"#),
+            Some(ChromeCommand::RenameGroup {
+                group_id: 2,
+                name: "Work".into()
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"set_group_color","group_id":2,"color":"purple"}"#),
+            Some(ChromeCommand::SetGroupColor {
+                group_id: 2,
+                color: "purple".into()
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"toggle_group_collapsed","group_id":2}"#),
+            Some(ChromeCommand::ToggleGroupCollapsed { group_id: 2 })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"tab_context_menu","tab_id":4,"rect":[1,2,3,4]}"#),
+            Some(ChromeCommand::TabContextMenu {
+                tab_id: 4,
+                rect: [1.0, 2.0, 3.0, 4.0]
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"group_context_menu","group_id":2,"rect":[5,6,0,0]}"#),
+            Some(ChromeCommand::GroupContextMenu {
+                group_id: 2,
+                rect: [5.0, 6.0, 0.0, 0.0]
+            })
+        );
     }
 
     #[test]
@@ -364,6 +507,19 @@ mod tests {
         assert_eq!(parse_command(r#"{"type":"close_tab"}"#), None);
         assert_eq!(parse_command(r#"{"type":"suggest","id":1}"#), None);
         assert_eq!(parse_command(r#"{"type":"suggest","text":"a"}"#), None);
+        assert_eq!(parse_command(r#"{"type":"pin_tab"}"#), None);
+        assert_eq!(
+            parse_command(r#"{"type":"move_to_group","tab_id":1}"#),
+            None
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"rename_group","group_id":1}"#),
+            None
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"group_context_menu","group_id":1}"#),
+            None
+        );
         assert_eq!(parse_command("not json"), None);
         assert_eq!(parse_command(""), None);
     }
@@ -425,5 +581,49 @@ mod tests {
             json,
             r#"{"type":"suggestions","id":4,"items":[{"kind":"tab","title":"Rust","url":"https://rust-lang.org/","tab":2}]}"#
         );
+        let json = serde_json::to_string(&ChromeEvent::StartRenameGroup { group_id: 3 }).unwrap();
+        assert_eq!(json, r#"{"type":"start_rename_group","group_id":3}"#);
+        let json = serde_json::to_string(&ChromeEvent::TabsChanged {
+            tabs: vec![TabInfo {
+                id: 1,
+                url: "https://other.example/".into(),
+                title: "Other".into(),
+                favicon: None,
+                loading: false,
+                secure: true,
+                zoom: 100.0,
+                can_go_back: false,
+                can_go_forward: false,
+                sleeping: false,
+                owner: "user".into(),
+                pin: Some(PinInfo {
+                    title: "Pin".into(),
+                    favicon: Some("https://pin.example/i.png".into()),
+                    host: "pin.example".into(),
+                    away: true,
+                }),
+                group: None,
+                agent_group: None,
+                waiting_approval: false,
+            }],
+            active_id: Some(1),
+            groups: vec![GroupInfo {
+                id: 2,
+                name: "Work".into(),
+                color: "blue".into(),
+                collapsed: false,
+            }],
+            can_pin: true,
+        })
+        .unwrap();
+        let parsed: ChromeEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            ChromeEvent::TabsChanged {
+                active_id: Some(1),
+                can_pin: true,
+                ..
+            }
+        ));
     }
 }
