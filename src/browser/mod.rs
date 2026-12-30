@@ -30,6 +30,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod sleep;
 pub mod suggest;
+pub mod tab_menu;
 pub mod tabs;
 pub mod window;
 pub mod zoom;

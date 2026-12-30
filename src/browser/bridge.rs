@@ -1440,6 +1440,24 @@ pub struct ConversationHub {
 
 impl ConversationHub {
     #[cfg(test)]
+    pub(crate) fn attach_session_for_test(
+        &self,
+        session: u64,
+        conversation: ConversationId,
+    ) -> bool {
+        self.attach_session(session, conversation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_tab_grant_for_test(&self, conversation: ConversationId, tab: TabId) {
+        let mut convs = self.gate.convs.lock().unwrap();
+        convs
+            .entry(conversation)
+            .or_default()
+            .record(GateKey::Tab(tab), true);
+    }
+
+    #[cfg(test)]
     pub fn set_audit_log(&self, log: Option<Arc<AuditLog>>) {
         *self.audit.lock().unwrap() = log;
     }
@@ -1560,6 +1578,14 @@ impl ConversationHub {
             .map(|s| s.agent_name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "agent".into())
+    }
+
+    /// Display name for an agent session, if known and non-empty.
+    pub fn session_agent_name(&self, session: u64) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        let conv = inner.sessions.get(&session)?;
+        let name = inner.conversations.get(conv)?.agent_name.trim();
+        (!name.is_empty()).then(|| name.to_string())
     }
 
     pub fn begin_turn(
@@ -2162,6 +2188,21 @@ impl ConversationHub {
             .unwrap()
             .get(&conversation)
             .is_some_and(GateConv::waiting)
+    }
+
+    /// Every tab currently waiting on a user approval question.
+    pub fn waiting_tabs(&self) -> std::collections::HashSet<TabId> {
+        let convs = self.gate.convs.lock().unwrap();
+        let mut out = std::collections::HashSet::new();
+        for conv in convs.values() {
+            if let Some(vis) = &conv.visible {
+                out.insert(vis.key.tab());
+            }
+            for call in &conv.queue {
+                out.insert(call.key.tab());
+            }
+        }
+        out
     }
 
     /// The currently visible question (for card re-render on reopen).

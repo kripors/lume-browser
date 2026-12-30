@@ -4,7 +4,9 @@
 const $ = (id) => document.getElementById(id);
 const addressEl = $("address");
 const tabStripEl = $("tab-strip");
+const pinnedTabsEl = $("pinned-tabs");
 const tabsEl = $("tabs");
+const newTabBtn = $("new-tab-btn");
 const navGroupEl = $("nav-group");
 const insertEl = $("insert-indicator");
 const layoutBtn = $("layout-btn");
@@ -72,18 +74,29 @@ function applyLayout(isSide) {
     layoutBtn.setAttribute("aria-label", label);
     layoutBtn.title = tr(sideMode ? "Tabs on top (⌘⇧L)" : "Tabs on the side (⌘⇧L)");
   }
-  // Only non-focusable status pills move between rows; focusable controls stay put.
-  if (sideMode && navGroupEl) {
-    if (privatePill) navGroupEl.appendChild(privatePill);
-    if (externalPill) navGroupEl.appendChild(externalPill);
-  } else if (tabStripEl && insertEl) {
-    if (privatePill) tabStripEl.insertBefore(privatePill, insertEl);
-    if (externalPill) tabStripEl.insertBefore(externalPill, insertEl);
+  // Pinned tiles sit between navigation and Bookmarks in side mode, and first
+  // in the tab strip in top mode. Status pills move between rows too.
+  if (sideMode) {
+    if (pinnedTabsEl && bookmarksBarEl && bookmarksBarEl.parentNode) {
+      bookmarksBarEl.parentNode.insertBefore(pinnedTabsEl, bookmarksBarEl);
+    }
+    if (navGroupEl) {
+      if (privatePill) navGroupEl.appendChild(privatePill);
+      if (externalPill) navGroupEl.appendChild(externalPill);
+    }
+  } else if (tabStripEl) {
+    if (pinnedTabsEl && tabsEl) tabStripEl.insertBefore(pinnedTabsEl, tabsEl);
+    if (newTabBtn) {
+      if (privatePill) tabStripEl.insertBefore(privatePill, newTabBtn);
+      if (externalPill) tabStripEl.insertBefore(externalPill, newTabBtn);
+    }
   }
   insertEl.hidden = true;
   insertEl.style.left = "";
   insertEl.style.top = "";
-  const activeEl = tabsEl.querySelector(".tab.active");
+  insertEl.style.width = "";
+  insertEl.style.height = "";
+  const activeEl = document.querySelector(".tab.active");
   if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
   syncBookmarksSideVisibility();
   layoutBookmarksOverflow();
@@ -166,13 +179,21 @@ let suggestComposing = false;
 let suggestJustEndedComp = false;
 
 let tabs = new Map(); // id -> TabInfo snapshot from host
+let groups = new Map(); // id -> GroupInfo snapshot from host
+let canPin = false;
 let activeId = null;
 let loading = false;
 let progress = null;
 // Per-tab unsubmitted address text (T-02-03): keyed by TabId, cleared on
 // Enter/Esc/navigation in that tab. In-memory chrome state only.
 const drafts = new Map();
+// UI-only collapsed state for agent groups (keyed by owner session id).
+const collapsedAgentGroups = new Set();
 let dragId = null;
+let renamingGroupId = null;
+let renameInputEl = null;
+let renameOrigName = "";
+let isRerendering = false;
 
 function send(cmd) {
   window.ipc.postMessage(JSON.stringify(cmd));
@@ -489,18 +510,160 @@ function agentChip() {
   return wrap;
 }
 
-function renderTabs() {
-  tabsEl.textContent = "";
-  let activeEl = null;
-  for (const tab of tabs.values()) {
-    const isAgent = !!tab.owner && tab.owner !== "user";
-    const el = document.createElement("div");
-    el.className = "tab" + (tab.id === activeId ? " active" : "") + (tab.sleeping ? " sleeping" : "") + (isAgent ? " agent" : "");
-    el.setAttribute("role", "tab");
-    el.setAttribute("aria-selected", tab.id === activeId ? "true" : "false");
+function groupChevronNode() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "group-chevron");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  p.setAttribute("d", "M6 4l4 4-4 4");
+  p.setAttribute("fill", "none");
+  p.setAttribute("stroke", "currentColor");
+  p.setAttribute("stroke-width", "1.6");
+  p.setAttribute("stroke-linecap", "round");
+  p.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(p);
+  return svg;
+}
+
+function isPinnableTab(tab) {
+  return !!(tab && (tab.owner || "user") === "user" && !tab.pin && /^https?:\/\//i.test(tab.url || ""));
+}
+
+function clearDropHighlights() {
+  if (pinnedTabsEl) pinnedTabsEl.classList.remove("drop-target");
+  for (const h of document.querySelectorAll(".group-header.drop-target")) {
+    h.classList.remove("drop-target");
+  }
+}
+
+function hideInsert() {
+  insertEl.hidden = true;
+  insertEl.style.left = "";
+  insertEl.style.top = "";
+  insertEl.style.width = "";
+  insertEl.style.height = "";
+}
+
+function clearDragState() {
+  dragId = null;
+  document.body.classList.remove("dragging-pinnable");
+  hideInsert();
+  clearDropHighlights();
+}
+
+function showVerticalInsert(x, top, height) {
+  insertEl.hidden = false;
+  insertEl.style.left = Math.round(x - 1) + "px";
+  insertEl.style.top = Math.round(top) + "px";
+  insertEl.style.width = "2px";
+  insertEl.style.height = Math.max(16, Math.round(height)) + "px";
+}
+
+function showHorizontalInsert(left, y, width) {
+  insertEl.hidden = false;
+  insertEl.style.left = Math.round(left) + "px";
+  insertEl.style.top = Math.round(y - 1) + "px";
+  insertEl.style.width = Math.max(24, Math.round(width)) + "px";
+  insertEl.style.height = "2px";
+}
+
+function finishRename(save) {
+  if (renamingGroupId == null || !renameInputEl) return;
+  const id = renamingGroupId;
+  const orig = renameOrigName;
+  const val = renameInputEl.value.trim();
+  renamingGroupId = null;
+  renameInputEl = null;
+  renameOrigName = "";
+  if (save && val.length > 0 && val !== orig) {
+    send({ type: "rename_group", group_id: id, name: val });
+  }
+  renderTabs();
+}
+
+function startRenameGroup(groupId) {
+  const group = groups.get(groupId);
+  if (!group) return;
+  if (renamingGroupId != null && renamingGroupId !== groupId) {
+    finishRename(true);
+  }
+  renamingGroupId = groupId;
+  renameOrigName = group.name;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "group-rename-input";
+  input.maxLength = 60;
+  input.value = group.name;
+  input.setAttribute("aria-label", tr("Rename"));
+  input.addEventListener("mousedown", (e) => e.stopPropagation());
+  input.addEventListener("click", (e) => e.stopPropagation());
+  input.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finishRename(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finishRename(false);
+    }
+  });
+  input.addEventListener("blur", () => {
+    if (!isRerendering) finishRename(true);
+  });
+  renameInputEl = input;
+  renderTabs();
+  input.focus();
+  input.select();
+}
+
+function computeDropIndex(targetTabId, after) {
+  const ids = [...tabs.keys()];
+  const from = ids.indexOf(dragId);
+  let to = ids.indexOf(targetTabId);
+  if (from < 0 || to < 0) return -1;
+  if (after) to += 1;
+  if (from < to) to -= 1;
+  return to;
+}
+
+function buildTabNode(tab) {
+  const isAgent = !!tab.owner && tab.owner !== "user";
+  const isPinned = !isAgent && tab.pin != null;
+  const el = document.createElement("div");
+  el.className =
+    "tab" +
+    (tab.id === activeId ? " active" : "") +
+    (tab.sleeping ? " sleeping" : "") +
+    (isAgent ? " agent" : "") +
+    (isPinned ? " pinned" : "");
+  el.setAttribute("role", "tab");
+  el.setAttribute("aria-selected", tab.id === activeId ? "true" : "false");
+  el.draggable = true;
+  el.dataset.tabId = String(tab.id);
+  if (isPinned) {
+    el.dataset.pinned = "1";
+    const pinLabel = (tab.pin.title || "").trim() || tab.pin.host || tab.title || tr("New Tab");
+    el.setAttribute("aria-label", pinLabel);
+    el.title = pinLabel + (tab.sleeping ? " (sleeping)" : "");
+    el.appendChild(
+      faviconNode({
+        loading: tab.loading,
+        favicon: tab.pin.favicon || null,
+        title: pinLabel,
+        isBookmark: true,
+      })
+    );
+    if (tab.pin.away) {
+      const dot = document.createElement("span");
+      dot.className = "pin-away-dot";
+      dot.setAttribute("aria-hidden", "true");
+      el.appendChild(dot);
+    }
+  } else {
     if (isAgent) el.setAttribute("aria-label", tr("Agent tab: {title}", { title: tab.title || tr("New Tab") }));
-    el.draggable = true;
-    el.dataset.tabId = String(tab.id);
     el.title = (tab.title || "") + (tab.sleeping ? " (sleeping)" : "") + (isAgent ? " (agent)" : "");
     if (isAgent) el.appendChild(agentChip());
     el.appendChild(faviconNode(tab));
@@ -525,64 +688,314 @@ function renderTabs() {
     close.appendChild(x);
     close.addEventListener("click", (e) => { e.stopPropagation(); send({ type: "close_tab", tab_id: tab.id }); });
     el.appendChild(close);
-    el.addEventListener("click", () => send({ type: "activate_tab", tab_id: tab.id }));
-    el.addEventListener("auxclick", (e) => { if (e.button === 1) send({ type: "close_tab", tab_id: tab.id }); });
-    el.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
-    el.addEventListener("dragstart", (e) => {
-      dragId = tab.id;
-      e.dataTransfer.effectAllowed = "move";
-      try { e.dataTransfer.setData("text/plain", String(tab.id)); } catch (_) {}
-    });
-    el.addEventListener("dragend", () => { dragId = null; insertEl.hidden = true; });
-    el.addEventListener("dragover", (e) => {
-      if (dragId == null || dragId === tab.id) return;
-      e.preventDefault();
-      // Forbidden zone: another owner's group shows no insert indicator.
-      const dragTab = tabs.get(dragId);
-      if (dragTab && (dragTab.owner || "user") !== (tab.owner || "user")) { insertEl.hidden = true; return; }
-      const r = el.getBoundingClientRect();
-      const strip = tabStripEl.getBoundingClientRect();
-      insertEl.hidden = false;
-      if (sideMode) {
-        const before = e.clientY < r.top + r.height / 2;
-        insertEl.style.left = "";
-        insertEl.style.top = (before ? r.top : r.bottom) - strip.top - 1 + "px";
-        insertEl.dataset.beforeId = String(tab.id);
-        insertEl.dataset.after = before ? "1" : "0";
-      } else {
-        const before = e.clientX < r.left + r.width / 2;
-        insertEl.style.top = "";
-        insertEl.style.left = (before ? r.left : r.right) - strip.left + "px";
-        insertEl.dataset.beforeId = String(tab.id);
-        insertEl.dataset.after = before ? "1" : "0";
-      }
-    });
-    el.addEventListener("drop", (e) => {
-      e.preventDefault();
-      const ids = [...tabs.keys()];
-      const from = ids.indexOf(dragId);
-      let to = ids.indexOf(tab.id);
-      const r = el.getBoundingClientRect();
-      if (sideMode ? e.clientY >= r.top + r.height / 2 : e.clientX >= r.left + r.width / 2) to += 1;
-      // Clamp into the dragged tab's own owner group (host clamps too).
-      const dragOwner = (tabs.get(dragId) || {}).owner || "user";
-      let lo = ids.length, hi = 0;
-      ids.forEach((id, i) => { if (((tabs.get(id) || {}).owner || "user") === dragOwner) { lo = Math.min(lo, i); hi = Math.max(hi, i + 1); } });
-      if (lo < ids.length) to = Math.max(lo, Math.min(hi, to));
-      if (from < to) to -= 1;
-      insertEl.hidden = true;
-      if (from >= 0 && to >= 0) send({ type: "move_tab", tab_id: dragId, to_index: to });
-      dragId = null;
-    });
-    tabsEl.appendChild(el);
-    if (tab.id === activeId) activeEl = el;
   }
-  if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  el.addEventListener("click", () => send({ type: "activate_tab", tab_id: tab.id }));
+  el.addEventListener("auxclick", (e) => { if (e.button === 1) send({ type: "close_tab", tab_id: tab.id }); });
+  el.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+  el.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    send({ type: "tab_context_menu", tab_id: tab.id, rect: [e.clientX, e.clientY, 0, 0] });
+  });
+  el.addEventListener("dragstart", (e) => {
+    dragId = tab.id;
+    if (canPin && isPinnableTab(tab)) {
+      document.body.classList.add("dragging-pinnable");
+    }
+    e.dataTransfer.effectAllowed = "move";
+    try { e.dataTransfer.setData("text/plain", String(tab.id)); } catch (_) {}
+  });
+  el.addEventListener("dragend", () => clearDragState());
+  el.addEventListener("dragover", (e) => {
+    if (dragId == null || dragId === tab.id) return;
+    const dragTab = tabs.get(dragId);
+    if (!dragTab) return;
+    clearDropHighlights();
+    const dragOwner = dragTab.owner || "user";
+    const targetOwner = tab.owner || "user";
+    if (dragOwner !== targetOwner) {
+      hideInsert();
+      return;
+    }
+    const dragPinned = !!dragTab.pin;
+    // Cross-zone drag (pin or unpin) requires pinning to be allowed.
+    if (dragPinned !== isPinned) {
+      if (!canPin) { hideInsert(); return; }
+      if (!dragPinned && !isPinnableTab(dragTab)) { hideInsert(); return; }
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const r = el.getBoundingClientRect();
+    // Pinned tiles use a 3-column grid in side mode and a horizontal row in top mode:
+    // vertical insert bar on left/right of the hovered tile in both layouts.
+    if (isPinned || !sideMode) {
+      const before = e.clientX < r.left + r.width / 2;
+      showVerticalInsert(before ? r.left - (isPinned && sideMode ? 3 : 0) : r.right + (isPinned && sideMode ? 3 : 0), r.top + 2, r.height - 4);
+    } else {
+      const before = e.clientY < r.top + r.height / 2;
+      showHorizontalInsert(r.left, before ? r.top : r.bottom, r.width);
+    }
+  });
+  el.addEventListener("drop", (e) => {
+    if (dragId == null || dragId === tab.id) return;
+    const dragTab = tabs.get(dragId);
+    if (!dragTab) { clearDragState(); return; }
+    const dragOwner = dragTab.owner || "user";
+    const targetOwner = tab.owner || "user";
+    if (dragOwner !== targetOwner) { clearDragState(); return; }
+    const dragPinned = !!dragTab.pin;
+    if (dragPinned !== isPinned) {
+      if (!canPin || (!dragPinned && !isPinnableTab(dragTab))) {
+        clearDragState();
+        return;
+      }
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const r = el.getBoundingClientRect();
+    const after = (isPinned || !sideMode)
+      ? e.clientX >= r.left + r.width / 2
+      : e.clientY >= r.top + r.height / 2;
+    const to = computeDropIndex(tab.id, after);
+    const id = dragId;
+    clearDragState();
+    if (to < 0) return;
+    if (!dragPinned && isPinned) {
+      send({ type: "pin_tab", tab_id: id, to_index: to });
+    } else if (dragPinned && !isPinned) {
+      send({ type: "unpin_tab", tab_id: id, to_index: to });
+    } else {
+      send({ type: "move_tab", tab_id: id, to_index: to });
+    }
+  });
+  return el;
+}
+
+function renderTabs() {
+  if (renamingGroupId != null && !groups.has(renamingGroupId)) {
+    renamingGroupId = null;
+    renameInputEl = null;
+    renameOrigName = "";
+  }
+  isRerendering = true;
+  const hadRenameFocus = !!(renameInputEl && document.activeElement === renameInputEl);
+  const selStart = hadRenameFocus ? renameInputEl.selectionStart : null;
+  const selEnd = hadRenameFocus ? renameInputEl.selectionEnd : null;
+  if (renameInputEl && renameInputEl.parentNode) {
+    renameInputEl.parentNode.removeChild(renameInputEl);
+  }
+
+  if (pinnedTabsEl) pinnedTabsEl.textContent = "";
+  tabsEl.textContent = "";
+
+  const tabList = [...tabs.values()];
+  const pinnedList = [];
+  const normalList = [];
+  const agentRuns = [];
+  const agentIndexBySession = new Map();
+  const liveAgentSessions = new Set();
+
+  for (const tab of tabList) {
+    if (tab.owner && tab.owner !== "user") {
+      const sid = tab.agent_group ? tab.agent_group.id : 0;
+      const sname = (tab.agent_group && tab.agent_group.name) || tr("Agent");
+      liveAgentSessions.add(sid);
+      let idx = agentIndexBySession.get(sid);
+      if (idx == null) {
+        idx = agentRuns.length;
+        agentIndexBySession.set(sid, idx);
+        agentRuns.push({ id: sid, name: sname, tabs: [] });
+      }
+      agentRuns[idx].tabs.push(tab);
+    } else if (tab.pin != null) {
+      pinnedList.push(tab);
+    } else {
+      normalList.push(tab);
+    }
+  }
+  for (const sid of [...collapsedAgentGroups]) {
+    if (!liveAgentSessions.has(sid)) collapsedAgentGroups.delete(sid);
+  }
+
+  let activeEl = null;
+  if (pinnedTabsEl) {
+    pinnedTabsEl.hidden = pinnedList.length === 0;
+    for (const tab of pinnedList) {
+      const node = buildTabNode(tab);
+      pinnedTabsEl.appendChild(node);
+      if (tab.id === activeId) activeEl = node;
+    }
+  }
+
+  // Render normal user tabs and contiguous user groups in order.
+  let i = 0;
+  while (i < normalList.length) {
+    const tab = normalList[i];
+    const gid = tab.group;
+    const group = gid != null ? groups.get(gid) : null;
+    if (!group) {
+      const node = buildTabNode(tab);
+      tabsEl.appendChild(node);
+      if (tab.id === activeId) activeEl = node;
+      i += 1;
+      continue;
+    }
+    const run = [];
+    while (i < normalList.length && normalList[i].group === gid) {
+      run.push(normalList[i]);
+      i += 1;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "tab-group" + (group.collapsed ? " collapsed" : "");
+    wrap.dataset.groupId = String(group.id);
+    wrap.dataset.color = group.color || "blue";
+
+    if (renamingGroupId === group.id && renameInputEl) {
+      const renameWrap = document.createElement("div");
+      renameWrap.className = "group-header-rename";
+      const dot = document.createElement("span");
+      dot.className = "group-dot";
+      dot.setAttribute("aria-hidden", "true");
+      renameWrap.appendChild(dot);
+      renameWrap.appendChild(renameInputEl);
+      wrap.appendChild(renameWrap);
+    } else {
+      const header = document.createElement("button");
+      header.type = "button";
+      header.className = "group-header";
+      header.dataset.groupId = String(group.id);
+      header.setAttribute("aria-expanded", group.collapsed ? "false" : "true");
+      header.title = group.name;
+
+      const dot = document.createElement("span");
+      dot.className = "group-dot";
+      dot.setAttribute("aria-hidden", "true");
+      header.appendChild(dot);
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "group-name";
+      nameEl.textContent = group.name;
+      header.appendChild(nameEl);
+
+      if (group.collapsed) {
+        const countEl = document.createElement("span");
+        countEl.className = "group-count";
+        countEl.textContent = String(run.length);
+        header.appendChild(countEl);
+      }
+      header.appendChild(groupChevronNode());
+
+      header.addEventListener("click", () => {
+        send({ type: "toggle_group_collapsed", group_id: group.id });
+      });
+      header.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        send({ type: "group_context_menu", group_id: group.id, rect: [e.clientX, e.clientY, 0, 0] });
+      });
+      header.addEventListener("dragover", (e) => {
+        if (dragId == null) return;
+        const dragTab = tabs.get(dragId);
+        if (!dragTab || (dragTab.owner || "user") !== "user" || dragTab.pin != null) return;
+        e.preventDefault();
+        e.stopPropagation();
+        hideInsert();
+        clearDropHighlights();
+        header.classList.add("drop-target");
+      });
+      header.addEventListener("dragleave", () => {
+        header.classList.remove("drop-target");
+      });
+      header.addEventListener("drop", (e) => {
+        if (dragId == null) return;
+        const dragTab = tabs.get(dragId);
+        if (!dragTab || (dragTab.owner || "user") !== "user" || dragTab.pin != null) {
+          clearDragState();
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        const id = dragId;
+        clearDragState();
+        send({ type: "move_to_group", tab_id: id, group_id: group.id });
+      });
+      wrap.appendChild(header);
+    }
+
+    const body = document.createElement("div");
+    body.className = "group-tabs";
+    for (const member of run) {
+      const node = buildTabNode(member);
+      body.appendChild(node);
+      if (member.id === activeId && !group.collapsed) activeEl = node;
+    }
+    wrap.appendChild(body);
+    tabsEl.appendChild(wrap);
+  }
+
+  // Render agent groups (one per owner session, UI-only collapsible).
+  for (const ag of agentRuns) {
+    const mustExpand = ag.tabs.some((t) => t.id === activeId || t.waiting_approval);
+    if (mustExpand) collapsedAgentGroups.delete(ag.id);
+    const isCollapsed = !mustExpand && collapsedAgentGroups.has(ag.id);
+
+    const wrap = document.createElement("div");
+    wrap.className = "tab-group agent-group" + (isCollapsed ? " collapsed" : "");
+    wrap.dataset.agentGroupId = String(ag.id);
+
+    const header = document.createElement("button");
+    header.type = "button";
+    header.className = "group-header agent-group-header";
+    header.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+    header.title = ag.name;
+    header.appendChild(agentChip());
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "group-name";
+    nameEl.textContent = ag.name;
+    header.appendChild(nameEl);
+
+    if (isCollapsed) {
+      const countEl = document.createElement("span");
+      countEl.className = "group-count";
+      countEl.textContent = String(ag.tabs.length);
+      header.appendChild(countEl);
+    }
+    header.appendChild(groupChevronNode());
+
+    header.addEventListener("click", () => {
+      if (!isCollapsed && mustExpand) return;
+      if (collapsedAgentGroups.has(ag.id)) collapsedAgentGroups.delete(ag.id);
+      else collapsedAgentGroups.add(ag.id);
+      renderTabs();
+    });
+    header.addEventListener("contextmenu", (e) => e.preventDefault());
+    wrap.appendChild(header);
+
+    const body = document.createElement("div");
+    body.className = "group-tabs";
+    for (const member of ag.tabs) {
+      const node = buildTabNode(member);
+      body.appendChild(node);
+      if (member.id === activeId && !isCollapsed) activeEl = node;
+    }
+    wrap.appendChild(body);
+    tabsEl.appendChild(wrap);
+  }
+
+  if (hadRenameFocus && renameInputEl && renameInputEl.isConnected) {
+    renameInputEl.focus();
+    if (selStart != null && selEnd != null) {
+      try { renameInputEl.setSelectionRange(selStart, selEnd); } catch (_) {}
+    }
+  }
+  isRerendering = false;
+  if (!hadRenameFocus && activeEl) {
+    activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
 }
 
 // Window resizes don't re-render the strip; keep the active tab in view (UAT item 1).
 window.addEventListener("resize", () => {
-  const el = tabsEl.querySelector(".tab.active");
+  const el = document.querySelector(".tab.active");
   if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
   layoutBookmarksOverflow();
   if (suggestOpen) positionSuggestions();
@@ -820,6 +1233,8 @@ window.__lume_receive = (event) => {
       const nextActive = event.active_id == null ? null : event.active_id;
       if (nextActive !== activeId) closeSuggestions();
       tabs = next;
+      groups = new Map((event.groups || []).map((g) => [g.id, g]));
+      canPin = !!event.can_pin;
       activeId = nextActive;
       loading = !!(activeTab() && activeTab().loading);
       renderTabs();
@@ -827,6 +1242,9 @@ window.__lume_receive = (event) => {
       renderNav();
       break;
     }
+    case "start_rename_group":
+      startRenameGroup(event.group_id);
+      break;
     case "tab_activated":
       closeSuggestions();
       activeId = event.tab_id;
@@ -1194,7 +1612,55 @@ $("new-tab-btn").addEventListener("click", () => send({ type: "new_tab" }));
 zoomBtn.addEventListener("click", () => send({ type: "set_zoom", percent: 100 }));
 $("cheat-scrim").addEventListener("click", () => send({ type: "close_shortcuts" }));
 $("cheat-close").addEventListener("click", () => send({ type: "close_shortcuts" }));
-tabsEl.addEventListener("dragover", (e) => { if (dragId != null) e.preventDefault(); });
+if (pinnedTabsEl) {
+  pinnedTabsEl.addEventListener("dragover", (e) => {
+    if (dragId == null) return;
+    const dragTab = tabs.get(dragId);
+    if (!dragTab || (dragTab.owner || "user") !== "user") return;
+    if (!dragTab.pin && (!canPin || !isPinnableTab(dragTab))) return;
+    e.preventDefault();
+    hideInsert();
+    clearDropHighlights();
+    pinnedTabsEl.classList.add("drop-target");
+  });
+  pinnedTabsEl.addEventListener("dragleave", (e) => {
+    if (!pinnedTabsEl.contains(e.relatedTarget)) {
+      pinnedTabsEl.classList.remove("drop-target");
+    }
+  });
+  pinnedTabsEl.addEventListener("drop", (e) => {
+    if (dragId == null) return;
+    const dragTab = tabs.get(dragId);
+    if (!dragTab || (dragTab.owner || "user") !== "user") { clearDragState(); return; }
+    e.preventDefault();
+    const id = dragId;
+    const wasPinned = !!dragTab.pin;
+    clearDragState();
+    if (!wasPinned && canPin && isPinnableTab(dragTab)) {
+      send({ type: "pin_tab", tab_id: id });
+    }
+  });
+}
+tabsEl.addEventListener("dragover", (e) => {
+  if (dragId == null) return;
+  const dragTab = tabs.get(dragId);
+  if (!dragTab) return;
+  if (dragTab.pin && !canPin) return;
+  e.preventDefault();
+});
+tabsEl.addEventListener("drop", (e) => {
+  if (dragId == null) return;
+  const dragTab = tabs.get(dragId);
+  if (!dragTab) { clearDragState(); return; }
+  if (dragTab.pin && canPin) {
+    e.preventDefault();
+    const id = dragId;
+    clearDragState();
+    send({ type: "unpin_tab", tab_id: id });
+  } else {
+    clearDragState();
+  }
+});
 
 // Empty space in the tab strip, toolbar, or side column drags the window;
 // double-click follows the macOS title bar preference. Controls and tabs never move it.
@@ -1203,7 +1669,7 @@ function isDragSurface(target) {
   if (document.body.classList.contains("cheat-open")) return false;
   if (suggestOpen) return false;
   if (!target.closest("#tab-strip, #toolbar, body")) return false;
-  return !target.closest("button, input, a, .tab, #address-wrap, #private-pill, #external-pill, #cheat-sheet, #suggestions");
+  return !target.closest("button, input, a, .tab, .group-header, .group-header-rename, #address-wrap, #private-pill, #external-pill, #cheat-sheet, #suggestions");
 }
 document.addEventListener("mousedown", (e) => {
   if (suggestOpen && (!e.target || !e.target.closest || !e.target.closest("#address, #suggestions"))) {
@@ -1226,6 +1692,21 @@ document.addEventListener("keydown", (e) => {
     send({ type: "close_shortcuts" });
     return;
   }
+  if ((e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) && document.activeElement) {
+    const active = document.activeElement;
+    if (active.classList && active.classList.contains("group-header") && !active.classList.contains("agent-group-header") && active.dataset.groupId) {
+      e.preventDefault();
+      const r = active.getBoundingClientRect();
+      send({ type: "group_context_menu", group_id: Number(active.dataset.groupId), rect: [r.x, r.y, r.width, r.height] });
+      return;
+    }
+    if (active.classList && active.classList.contains("tab") && active.dataset.tabId) {
+      e.preventDefault();
+      const r = active.getBoundingClientRect();
+      send({ type: "tab_context_menu", tab_id: Number(active.dataset.tabId), rect: [r.x, r.y, r.width, r.height] });
+      return;
+    }
+  }
   const mod = e.metaKey || e.ctrlKey;
   if (!mod) return;
   const k = e.key.toLowerCase();
@@ -1236,16 +1717,19 @@ document.addEventListener("keydown", (e) => {
   else if (k === "w") { e.preventDefault(); send({ type: "close_tab", tab_id: activeId }); }
   else if (k === "1" || k === "2" || k === "3" || k === "4" || k === "5" || k === "6" || k === "7" || k === "8" || k === "9") {
     e.preventDefault();
-    const ids = [...tabs.keys()];
-    const idx = k === "9" && ids.length > 9 ? ids.length - 1 : Number(k) - 1;
-    if (ids[idx] != null) send({ type: "activate_tab", tab_id: ids[idx] });
+    const visibleIds = [...tabs.values()]
+      .filter((t) => !(t.group != null && groups.get(t.group)?.collapsed))
+      .map((t) => t.id);
+    const idx = k === "9" && visibleIds.length > 9 ? visibleIds.length - 1 : Number(k) - 1;
+    if (visibleIds[idx] != null) send({ type: "activate_tab", tab_id: visibleIds[idx] });
   }
   else if (e.key === "[") { e.preventDefault(); send({ type: "previous_tab" }); }
   else if (e.key === "]") { e.preventDefault(); send({ type: "next_tab" }); }
   else if (e.key === "+" || e.key === "=") { e.preventDefault(); send({ type: "zoom_in" }); }
   else if (e.key === "-" || e.key === "_") { e.preventDefault(); send({ type: "zoom_out" }); }
   else if (k === "0") { e.preventDefault(); send({ type: "set_zoom", percent: 100 }); }
-  else if (k === "d" && !e.shiftKey) { e.preventDefault(); send({ type: "toggle_bookmark" }); }
+  else if (k === "d" && !e.shiftKey && !e.altKey) { e.preventDefault(); send({ type: "toggle_bookmark" }); }
+  else if (k === "d" && e.shiftKey && !e.altKey) { e.preventDefault(); send({ type: "toggle_pin_tab" }); }
   else if ((k === "b" || e.code === "KeyB") && e.shiftKey && !e.altKey) { e.preventDefault(); send({ type: "toggle_bookmarks_bar" }); }
   else if ((k === "b" || e.code === "KeyB") && e.altKey && !e.shiftKey) { e.preventDefault(); send({ type: "open_bookmarks" }); }
   else if (k === "y" && !e.shiftKey) { e.preventDefault(); send({ type: "open_history" }); }

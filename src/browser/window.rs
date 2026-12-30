@@ -29,7 +29,8 @@ use wry::WebViewBuilderExtUnix;
 
 use super::address::{display_url, is_secure, resolve_input_with};
 use super::chrome_ipc::{
-    BookmarkBarItem, ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command,
+    AgentGroupInfo, BookmarkBarItem, ChromeCommand, ChromeEvent, GroupInfo, PinInfo, ShortcutRow,
+    TabInfo, parse_command,
 };
 use super::driver::js::{CONTENT_WORLD_NAME, DriverCommand, PRELUDE_JS, RECORDER_JS};
 use super::pages_ipc::{
@@ -46,7 +47,10 @@ use super::sleep::{
     EDITED_JS, PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible_with,
     never_sleeps, sleep_threshold_for,
 };
-use super::tabs::{TabId, TabModel};
+use super::tab_menu::TabMenuAction;
+#[cfg(target_os = "macos")]
+use super::tab_menu::TabMenuInfo;
+use super::tabs::{GroupColor, GroupId, Pin, TabGroup, TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
 use crate::i18n::{tr, trf};
 
@@ -618,6 +622,130 @@ fn is_http_url(url: &str) -> bool {
     url::Url::parse(url)
         .map(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
         .unwrap_or(false)
+}
+
+fn can_pin_in_window(kind: WindowKind, has_writer: bool) -> bool {
+    kind == WindowKind::Normal && has_writer
+}
+
+fn pin_host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| super::settings::strip_www(h).to_string())
+        })
+        .unwrap_or_else(|| display_url(url))
+}
+
+fn pin_away(pin_url: &str, current_url: &str) -> bool {
+    let host_of = |s: &str| {
+        url::Url::parse(s).ok().and_then(|u| {
+            u.host_str()
+                .map(|h| super::settings::strip_www(&h.to_ascii_lowercase()).to_string())
+        })
+    };
+    match (host_of(pin_url), host_of(current_url)) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    }
+}
+
+fn pin_page_differs(pin_url: &str, current_url: &str) -> bool {
+    match (url::Url::parse(pin_url), url::Url::parse(current_url)) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => pin_url != current_url,
+    }
+}
+
+fn agent_group_name(
+    hub: Option<&super::bridge::ConversationHub>,
+    remembered: &HashMap<u64, String>,
+    session: u64,
+) -> String {
+    hub.and_then(|h| h.session_agent_name(session))
+        .or_else(|| remembered.get(&session).cloned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| tr("Agent").to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosePlan {
+    Ignore,
+    UnloadPin {
+        open_new_tab: bool,
+        activate_first: Option<TabId>,
+    },
+    Remove {
+        open_new_tab: bool,
+        close_window_keep_pins: bool,
+    },
+}
+
+/// Pure close decision for a tab: pinned tabs unload instead of removing,
+/// and sleeping pinned tabs do not count as open tabs.
+fn plan_close_tab(model: &TabModel, id: TabId) -> ClosePlan {
+    let Some(tab) = model.get(id) else {
+        return ClosePlan::Ignore;
+    };
+    let other_open_users = model
+        .tabs()
+        .iter()
+        .filter(|t| t.id != id && t.owner.is_user() && !(t.pin.is_some() && t.sleeping))
+        .count();
+    let agents = model.tabs().iter().filter(|t| !t.owner.is_user()).count();
+    let sleeping_pins = model
+        .tabs()
+        .iter()
+        .filter(|t| t.id != id && t.owner.is_user() && t.pin.is_some() && t.sleeping)
+        .count();
+
+    if tab.pin.is_some() {
+        if other_open_users == 0 {
+            return ClosePlan::UnloadPin {
+                open_new_tab: true,
+                activate_first: None,
+            };
+        }
+        let activate_first = if model.active_id() == Some(id) {
+            model.next_after_sleep_pin(id)
+        } else {
+            None
+        };
+        return ClosePlan::UnloadPin {
+            open_new_tab: false,
+            activate_first,
+        };
+    }
+
+    if tab.owner.is_user() {
+        let is_blank_new_tab = tab.url.is_empty() && !is_lume_tab(tab);
+        if other_open_users == 0 {
+            if agents > 0 {
+                return ClosePlan::Remove {
+                    open_new_tab: true,
+                    close_window_keep_pins: false,
+                };
+            }
+            if sleeping_pins > 0 {
+                if is_blank_new_tab {
+                    return ClosePlan::Remove {
+                        open_new_tab: false,
+                        close_window_keep_pins: true,
+                    };
+                }
+                return ClosePlan::Remove {
+                    open_new_tab: true,
+                    close_window_keep_pins: false,
+                };
+            }
+        }
+    }
+
+    ClosePlan::Remove {
+        open_new_tab: false,
+        close_window_keep_pins: false,
+    }
 }
 
 /// Tabs an agent may list or touch; extension and Lume page tabs are invisible.
@@ -1320,6 +1448,8 @@ struct State {
     last_mouse_down: Option<objc2::rc::Retained<objc2_app_kit::NSEvent>>,
     model: TabModel,
     pages: HashMap<TabId, PageRuntime>,
+    /// Last known display name for each agent owner session.
+    agent_names: HashMap<u64, String>,
     cheat_open: bool,
     suggest: super::suggest::SuggestState,
     external_access: bool,
@@ -2639,6 +2769,7 @@ impl Shared {
             last_mouse_down: None,
             model: TabModel::new(),
             pages: HashMap::new(),
+            agent_names: HashMap::new(),
             cheat_open: false,
             suggest: super::suggest::SuggestState::new(),
             external_access: false,
@@ -2682,15 +2813,28 @@ impl Shared {
     }
 
     fn build_snapshot(state: &State) -> SessionSnapshot {
+        if state.kind == WindowKind::Private {
+            return SessionSnapshot {
+                window_id: state.window_id.clone(),
+                active_tab_id: None,
+                tabs: Vec::new(),
+                groups: Vec::new(),
+            };
+        }
         let active = state
             .model
             .active_tab()
             .filter(|t| session_tab_allowed(t))
             .map(|t| t.id);
+        let persisted = Self::persisted_tabs(state.model.tabs());
+        let used_groups: std::collections::HashSet<u64> = persisted
+            .iter()
+            .filter_map(|t| t.group.map(|g| g.0))
+            .collect();
         SessionSnapshot {
             window_id: state.window_id.clone(),
             active_tab_id: active.map(|i| i.0),
-            tabs: Self::persisted_tabs(state.model.tabs())
+            tabs: persisted
                 .iter()
                 .enumerate()
                 .map(|(i, t)| TabRow {
@@ -2702,7 +2846,18 @@ impl Shared {
                     favicon_url: t.favicon.clone(),
                     scroll_y: t.scroll_y,
                     was_active: Some(t.id) == active,
+                    pin_url: t.pin.as_ref().map(|p| p.url.clone()),
+                    pin_title: t.pin.as_ref().map(|p| p.title.clone()),
+                    pin_favicon: t.pin.as_ref().and_then(|p| p.favicon.clone()),
+                    group_id: t.group.map(|g| g.0),
                 })
+                .collect(),
+            groups: state
+                .model
+                .groups()
+                .iter()
+                .filter(|g| used_groups.contains(&g.id.0))
+                .cloned()
                 .collect(),
         }
     }
@@ -2775,8 +2930,40 @@ impl Shared {
     }
 
     fn emit_tabs(&self) {
-        let (tabs, active_id, bridge_infos) = {
+        let (hub, agent_sessions) = {
             let state = self.0.lock().unwrap();
+            let sessions: Vec<u64> = state
+                .model
+                .tabs()
+                .iter()
+                .filter_map(|t| match t.owner {
+                    super::tabs::TabOwner::Agent(session) => Some(session),
+                    super::tabs::TabOwner::User => None,
+                })
+                .collect();
+            (state.bridge_hub.clone(), sessions)
+        };
+        let waiting = hub.as_ref().map(|h| h.waiting_tabs()).unwrap_or_default();
+        let mut fresh_names: HashMap<u64, String> = HashMap::new();
+        if let Some(hub) = &hub {
+            for &session in &agent_sessions {
+                if !fresh_names.contains_key(&session)
+                    && let Some(name) = hub.session_agent_name(session)
+                {
+                    fresh_names.insert(session, name);
+                }
+            }
+        }
+        let (tabs, active_id, groups, can_pin, bridge_infos, mirror) = {
+            let mut state = self.0.lock().unwrap();
+            let active_sessions: std::collections::HashSet<u64> =
+                agent_sessions.iter().copied().collect();
+            state
+                .agent_names
+                .retain(|session, _| active_sessions.contains(session));
+            for (session, name) in fresh_names {
+                state.agent_names.insert(session, name);
+            }
             let bridge_infos: Vec<super::bridge::BridgeTabInfo> = state
                 .model
                 .tabs()
@@ -2784,31 +2971,75 @@ impl Shared {
                 .filter(|t| agent_sees_tab(t))
                 .map(super::bridge::bridge_tab_info)
                 .collect();
+            let can_pin = can_pin_in_window(state.kind, state.writer_tx.is_some());
             let tabs = state
                 .model
                 .tabs()
                 .iter()
-                .map(|t| TabInfo {
-                    id: t.id.0,
-                    url: t.url.clone(),
-                    title: t.title.clone(),
-                    favicon: t.favicon.clone(),
-                    loading: t.loading,
-                    secure: t.secure,
-                    zoom: t.zoom,
-                    can_go_back: t.can_go_back,
-                    can_go_forward: t.can_go_forward,
-                    sleeping: t.sleeping,
-                    owner: t.owner.wire().to_string(),
+                .map(|t| {
+                    let pin = t.pin.as_ref().map(|p| PinInfo {
+                        title: if p.title.is_empty() {
+                            pin_host(&p.url)
+                        } else {
+                            p.title.clone()
+                        },
+                        favicon: p.favicon.clone(),
+                        host: pin_host(&p.url),
+                        away: pin_away(&p.url, &t.url),
+                    });
+                    let agent_group = match t.owner {
+                        super::tabs::TabOwner::Agent(session) => Some(AgentGroupInfo {
+                            id: session,
+                            name: agent_group_name(None, &state.agent_names, session),
+                        }),
+                        super::tabs::TabOwner::User => None,
+                    };
+                    TabInfo {
+                        id: t.id.0,
+                        url: t.url.clone(),
+                        title: t.title.clone(),
+                        favicon: t.favicon.clone(),
+                        loading: t.loading,
+                        secure: t.secure,
+                        zoom: t.zoom,
+                        can_go_back: t.can_go_back,
+                        can_go_forward: t.can_go_forward,
+                        sleeping: t.sleeping,
+                        owner: t.owner.wire().to_string(),
+                        pin,
+                        group: t.group.map(|g| g.0),
+                        agent_group,
+                        waiting_approval: waiting.contains(&t.id),
+                    }
                 })
                 .collect();
-            (tabs, state.model.active_id().map(|id| id.0), bridge_infos)
+            let groups = state
+                .model
+                .groups()
+                .iter()
+                .map(|g| GroupInfo {
+                    id: g.id.0,
+                    name: g.name.clone(),
+                    color: g.color.as_str().to_string(),
+                    collapsed: g.collapsed,
+                })
+                .collect();
+            (
+                tabs,
+                state.model.active_id().map(|id| id.0),
+                groups,
+                can_pin,
+                bridge_infos,
+                state.bridge_tabs.clone(),
+            )
         };
-        {
-            let mirror = self.0.lock().unwrap().bridge_tabs.clone();
-            *mirror.lock().unwrap() = bridge_infos;
-        }
-        self.emit(&ChromeEvent::TabsChanged { tabs, active_id });
+        *mirror.lock().unwrap() = bridge_infos;
+        self.emit(&ChromeEvent::TabsChanged {
+            tabs,
+            active_id,
+            groups,
+            can_pin,
+        });
     }
 
     /// Pill state for normal windows only (private chrome never shows it);
@@ -5710,69 +5941,438 @@ impl Shared {
     }
 
     fn close_tab(&self, id: TabId) {
-        // D-06: closing the last USER tab while agent tabs remain opens
-        // a fresh activated user tab first — an agent tab never becomes
-        // active unbidden. The window closes only when no tab remains.
-        let needs_fresh_user = {
+        let plan = {
             let state = self.0.lock().unwrap();
-            match state.model.get(id) {
-                None => return, // T-02-01: unknown ids never reach a wry call.
-                Some(t) if t.owner.is_user() => {
-                    let users = state
-                        .model
-                        .tabs()
-                        .iter()
-                        .filter(|t| t.owner.is_user())
-                        .count();
-                    let agents = state
-                        .model
-                        .tabs()
-                        .iter()
-                        .filter(|t| !t.owner.is_user())
-                        .count();
-                    users == 1 && agents > 0
-                }
-                Some(_) => false,
-            }
+            plan_close_tab(&state.model, id)
         };
-        if needs_fresh_user {
-            let _ = self.spawn_user_tab(false, "");
+        match plan {
+            ClosePlan::Ignore => {}
+            ClosePlan::UnloadPin {
+                open_new_tab,
+                activate_first,
+            } => {
+                if open_new_tab {
+                    let _ = self.spawn_user_tab(false, "");
+                } else if let Some(next) = activate_first {
+                    self.activate_tab(next);
+                }
+                self.unload_pinned_tab(id);
+            }
+            ClosePlan::Remove {
+                open_new_tab,
+                close_window_keep_pins,
+            } => {
+                if open_new_tab {
+                    let _ = self.spawn_user_tab(false, "");
+                }
+                let (dropped, hub) = {
+                    let mut state = self.0.lock().unwrap();
+                    if state.model.get(id).is_none() {
+                        return;
+                    }
+                    if state.lume_page.map(|(tab, _)| tab) == Some(id) {
+                        state.lume_page = None;
+                        state.lume_ext_sent = None;
+                        state.lume_downloads_sig = None;
+                        state.lume_downloads_at = None;
+                        state.lume_downloads_shown = false;
+                        state.lume_downloads_running = 0;
+                        state.lume_downloads_ver = 0;
+                    }
+                    let dropped = state.pages.remove(&id);
+                    let _ = state.model.close(id);
+                    (dropped, state.bridge_hub.clone())
+                };
+                drop(dropped);
+                if let Some(hub) = hub {
+                    hub.forget_gate_tab(id);
+                }
+                let should_close =
+                    close_window_keep_pins || self.0.lock().unwrap().model.should_close_window();
+                if should_close {
+                    // Closing the last unpinned tab closes the window; pins remain saved.
+                    self.0.lock().unwrap().close_requested = true;
+                    self.mark_dirty();
+                    return;
+                }
+                self.sync_visibility();
+                if let Some(active) = self.active_id() {
+                    self.emit(&ChromeEvent::TabActivated { tab_id: active.0 });
+                }
+                self.emit_tabs();
+                self.emit_active();
+                self.mark_dirty();
+            }
         }
-        let outcome = {
+    }
+
+    /// Explicit close of a pinned tab: always unloads its webview, resets it
+    /// to the pinned address/title/icon, and drops its approval grants.
+    /// Caller must switch the active tab away from `id` first.
+    fn unload_pinned_tab(&self, id: TabId) {
+        let (dropped, hub) = {
             let mut state = self.0.lock().unwrap();
-            if state.model.get(id).is_none() {
+            if state.model.active_id() == Some(id) {
                 return;
             }
-            if state.lume_page.map(|(tab, _)| tab) == Some(id) {
-                state.lume_page = None;
-                state.lume_ext_sent = None;
-                state.lume_downloads_sig = None;
-                state.lume_downloads_at = None;
-                state.lume_downloads_shown = false;
-                state.lume_downloads_running = 0;
-                state.lume_downloads_ver = 0;
-            }
-            state.pages.remove(&id);
-            state.model.close(id)
+            let Some(tab) = state.model.get_mut(id) else {
+                return;
+            };
+            let Some(pin) = tab.pin.clone() else {
+                return;
+            };
+            tab.mark_sleeping();
+            tab.loading = false;
+            tab.url = pin.url.clone();
+            tab.title = if pin.title.is_empty() {
+                pin_host(&pin.url)
+            } else {
+                pin.title
+            };
+            tab.favicon = pin.favicon;
+            tab.secure = is_secure(&tab.url);
+            tab.can_go_back = false;
+            tab.can_go_forward = false;
+            tab.scroll_y = 0.0;
+            let dropped = state.pages.get_mut(&id).map(|page| {
+                #[cfg(target_os = "macos")]
+                let observer = page.fullscreen_observer.take();
+                #[cfg(not(target_os = "macos"))]
+                let observer = ();
+                page.html_fullscreen = false;
+                let view = page.view.take();
+                page.committed = false;
+                page.load_started = None;
+                page.last_probe_at = None;
+                page.restore_scroll = None;
+                page.failed_url = None;
+                page.showing_error = false;
+                (observer, view)
+            });
+            (dropped, state.bridge_hub.clone())
         };
-        let _ = outcome;
-        let hub = self.0.lock().unwrap().bridge_hub.clone();
+        drop(dropped);
         if let Some(hub) = hub {
             hub.forget_gate_tab(id);
         }
-        if self.0.lock().unwrap().model.should_close_window() {
-            // Closing the last tab closes the window; main loop exits on poll.
-            self.0.lock().unwrap().close_requested = true;
-            self.mark_dirty();
-            return;
-        }
         self.sync_visibility();
-        if let Some(active) = self.active_id() {
-            self.emit(&ChromeEvent::TabActivated { tab_id: active.0 });
-        }
         self.emit_tabs();
         self.emit_active();
         self.mark_dirty();
+    }
+
+    fn pin_tab(&self, id: TabId, to_index: Option<usize>) -> bool {
+        let ok = {
+            let mut state = self.0.lock().unwrap();
+            if !can_pin_in_window(state.kind, state.writer_tx.is_some()) {
+                return false;
+            }
+            if !state.model.pin(id) {
+                return false;
+            }
+            if let Some(idx) = to_index {
+                state.model.move_tab(id, idx);
+            }
+            true
+        };
+        if ok {
+            self.emit_tabs();
+            self.mark_dirty();
+        }
+        ok
+    }
+
+    fn unpin_tab(&self, id: TabId, to_index: Option<usize>) -> bool {
+        let ok = {
+            let mut state = self.0.lock().unwrap();
+            if !can_pin_in_window(state.kind, state.writer_tx.is_some()) {
+                return false;
+            }
+            if !state.model.unpin(id) {
+                return false;
+            }
+            if let Some(idx) = to_index {
+                state.model.move_tab(id, idx);
+            }
+            true
+        };
+        if ok {
+            self.emit_tabs();
+            self.mark_dirty();
+        }
+        ok
+    }
+
+    fn toggle_pin_active(&self) {
+        let target = {
+            let state = self.0.lock().unwrap();
+            state.model.active_tab().map(|t| (t.id, t.pin.is_some()))
+        };
+        if let Some((id, is_pinned)) = target {
+            if is_pinned {
+                self.unpin_tab(id, None);
+            } else {
+                self.pin_tab(id, None);
+            }
+        }
+    }
+
+    fn return_to_pin(&self, id: TabId) {
+        let info = {
+            let state = self.0.lock().unwrap();
+            state.model.get(id).and_then(|t| {
+                let pin = t.pin.as_ref()?;
+                is_http_url(&pin.url).then(|| (pin.clone(), t.sleeping))
+            })
+        };
+        let Some((pin, sleeping)) = info else {
+            return;
+        };
+        self.close_suggestions();
+        if sleeping {
+            {
+                let mut state = self.0.lock().unwrap();
+                if let Some(tab) = state.model.get_mut(id) {
+                    tab.url = pin.url.clone();
+                    tab.title = if pin.title.is_empty() {
+                        pin_host(&pin.url)
+                    } else {
+                        pin.title
+                    };
+                    tab.favicon = pin.favicon;
+                    tab.secure = is_secure(&tab.url);
+                    tab.scroll_y = 0.0;
+                }
+            }
+            self.emit_tabs();
+            self.mark_dirty();
+            return;
+        }
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.scroll_y = 0.0;
+            }
+        }
+        self.take_over(id);
+        self.navigate_to(id, pin.url);
+    }
+
+    fn create_group_for_tab(&self, id: TabId) -> Option<GroupId> {
+        let gid = {
+            let mut state = self.0.lock().unwrap();
+            let color = state.model.next_group_color();
+            state.model.group_tab(id, tr("Group"), color)?
+        };
+        self.emit_tabs();
+        self.mark_dirty();
+        self.emit(&ChromeEvent::StartRenameGroup { group_id: gid.0 });
+        Some(gid)
+    }
+
+    fn move_tab_to_group(&self, id: TabId, group: GroupId) -> bool {
+        let ok = self.0.lock().unwrap().model.move_to_group(id, group);
+        if ok {
+            self.emit_tabs();
+            self.mark_dirty();
+        }
+        ok
+    }
+
+    fn ungroup_tab(&self, id: TabId) -> bool {
+        let ok = self.0.lock().unwrap().model.ungroup_tab(id);
+        if ok {
+            self.emit_tabs();
+            self.mark_dirty();
+        }
+        ok
+    }
+
+    fn rename_group(&self, group: GroupId, name: &str) -> bool {
+        let ok = self
+            .0
+            .lock()
+            .unwrap()
+            .model
+            .edit_group(group, Some(name), None, None);
+        if ok {
+            self.emit_tabs();
+            self.mark_dirty();
+        }
+        ok
+    }
+
+    fn set_group_color(&self, group: GroupId, color: GroupColor) -> bool {
+        let ok = self
+            .0
+            .lock()
+            .unwrap()
+            .model
+            .edit_group(group, None, Some(color), None);
+        if ok {
+            self.emit_tabs();
+            self.mark_dirty();
+        }
+        ok
+    }
+
+    fn toggle_group_collapsed(&self, group: GroupId) -> bool {
+        enum Action {
+            None,
+            Changed,
+            ActivateThenCollapsed(TabId),
+        }
+        let action = {
+            let mut state = self.0.lock().unwrap();
+            let Some(collapsed) = state
+                .model
+                .groups()
+                .iter()
+                .find(|g| g.id == group)
+                .map(|g| g.collapsed)
+            else {
+                return false;
+            };
+            if collapsed {
+                if state.model.edit_group(group, None, None, Some(false)) {
+                    Action::Changed
+                } else {
+                    Action::None
+                }
+            } else {
+                let active_in_group = state
+                    .model
+                    .active_tab()
+                    .is_some_and(|t| t.group == Some(group));
+                if active_in_group {
+                    let Some(next) = state.model.nearest_visible_outside_group(group) else {
+                        return false;
+                    };
+                    state.model.edit_group(group, None, None, Some(true));
+                    Action::ActivateThenCollapsed(next)
+                } else if state.model.edit_group(group, None, None, Some(true)) {
+                    Action::Changed
+                } else {
+                    Action::None
+                }
+            }
+        };
+        match action {
+            Action::None => false,
+            Action::Changed => {
+                self.emit_tabs();
+                self.mark_dirty();
+                true
+            }
+            Action::ActivateThenCollapsed(next) => {
+                self.activate_tab(next);
+                true
+            }
+        }
+    }
+
+    fn open_tab_in_group(&self, group: GroupId) -> Option<TabId> {
+        self.close_suggestions();
+        let (window, size, id) = {
+            let mut state = self.0.lock().unwrap();
+            let id = state.model.open_in_group(group)?;
+            state.pages.insert(id, PageRuntime::default());
+            (state.window.clone(), state.size, id)
+        };
+        let window = window?;
+        match self.create_page(&window, size, id, None) {
+            Ok(view) => {
+                let _ = view.set_visible(true);
+                self.attach_page_view(id, view);
+            }
+            Err(e) => self.log_create_error("failed to create group tab webview", e),
+        }
+        self.sync_visibility();
+        self.emit(&ChromeEvent::TabActivated { tab_id: id.0 });
+        self.emit_tabs();
+        self.emit_active();
+        self.focus_address_js();
+        self.mark_dirty();
+        Some(id)
+    }
+
+    fn dissolve_group(&self, group: GroupId) -> bool {
+        let ok = self.0.lock().unwrap().model.dissolve_group(group);
+        if ok {
+            self.emit_tabs();
+            self.mark_dirty();
+        }
+        ok
+    }
+
+    fn close_group(&self, group: GroupId) {
+        let mut ids = {
+            let state = self.0.lock().unwrap();
+            let active = state.model.active_id();
+            let mut ids = state.model.group_tabs(group);
+            if let Some(pos) = active.and_then(|a| ids.iter().position(|id| *id == a)) {
+                let last = ids.len() - 1;
+                ids.swap(pos, last);
+            }
+            ids
+        };
+        for id in ids.drain(..) {
+            if self.0.lock().unwrap().close_requested {
+                break;
+            }
+            self.close_tab(id);
+        }
+    }
+
+    fn handle_tab_menu_action(&self, action: TabMenuAction) {
+        match action {
+            TabMenuAction::Pin(id) => {
+                self.pin_tab(TabId(id), None);
+            }
+            TabMenuAction::Unpin(id) => {
+                self.unpin_tab(TabId(id), None);
+            }
+            TabMenuAction::ReturnToPin(id) => {
+                self.return_to_pin(TabId(id));
+            }
+            TabMenuAction::NewGroup(id) => {
+                let _ = self.create_group_for_tab(TabId(id));
+            }
+            TabMenuAction::MoveToGroup { tab_id, group_id } => {
+                self.move_tab_to_group(TabId(tab_id), GroupId(group_id));
+            }
+            TabMenuAction::RemoveFromGroup(id) => {
+                self.ungroup_tab(TabId(id));
+            }
+            TabMenuAction::CloseTab(id) => {
+                self.close_tab(TabId(id));
+            }
+            TabMenuAction::RenameGroup(gid) => {
+                let exists = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .model
+                    .groups()
+                    .iter()
+                    .any(|g| g.id == GroupId(gid));
+                if exists {
+                    self.emit(&ChromeEvent::StartRenameGroup { group_id: gid });
+                }
+            }
+            TabMenuAction::SetGroupColor { group_id, color } => {
+                self.set_group_color(GroupId(group_id), color);
+            }
+            TabMenuAction::NewTabInGroup(gid) => {
+                let _ = self.open_tab_in_group(GroupId(gid));
+            }
+            TabMenuAction::Ungroup(gid) => {
+                self.dissolve_group(GroupId(gid));
+            }
+            TabMenuAction::CloseGroup(gid) => {
+                self.close_group(GroupId(gid));
+            }
+        }
     }
 
     fn activate_tab(&self, id: TabId) {
@@ -8664,6 +9264,7 @@ impl Shared {
             }
         }
         self.emit_gate_waiting(hub.gate_waiting(conversation));
+        self.emit_tabs();
     }
 
     fn emit_gate_waiting(&self, waiting: bool) {
@@ -8745,6 +9346,99 @@ impl Shared {
             ChromeCommand::CloseTab { tab_id } => self.close_tab(TabId(tab_id)),
             ChromeCommand::ActivateTab { tab_id } => self.activate_tab(TabId(tab_id)),
             ChromeCommand::MoveTab { tab_id, to_index } => self.move_tab(TabId(tab_id), to_index),
+            ChromeCommand::PinTab { tab_id, to_index } => {
+                self.pin_tab(TabId(tab_id), to_index);
+            }
+            ChromeCommand::UnpinTab { tab_id, to_index } => {
+                self.unpin_tab(TabId(tab_id), to_index);
+            }
+            ChromeCommand::TogglePinTab => self.toggle_pin_active(),
+            ChromeCommand::ReturnToPin { tab_id } => self.return_to_pin(TabId(tab_id)),
+            ChromeCommand::MoveToGroup { tab_id, group_id } => {
+                self.move_tab_to_group(TabId(tab_id), GroupId(group_id));
+            }
+            ChromeCommand::UngroupTab { tab_id } => {
+                self.ungroup_tab(TabId(tab_id));
+            }
+            ChromeCommand::RenameGroup { group_id, name } => {
+                self.rename_group(GroupId(group_id), &name);
+            }
+            ChromeCommand::SetGroupColor { group_id, color } => {
+                if let Some(color) = GroupColor::from_wire(&color) {
+                    self.set_group_color(GroupId(group_id), color);
+                }
+            }
+            ChromeCommand::ToggleGroupCollapsed { group_id } => {
+                self.toggle_group_collapsed(GroupId(group_id));
+            }
+            #[cfg(target_os = "macos")]
+            ChromeCommand::TabContextMenu { tab_id, rect } => {
+                use wry::WebViewExtMacOS;
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    let Some(tab) = state.model.get(TabId(tab_id)) else {
+                        return;
+                    };
+                    let can_pin = can_pin_in_window(state.kind, state.writer_tx.is_some())
+                        && tab.owner.is_user()
+                        && !is_lume_tab(tab)
+                        && is_http_url(&tab.url)
+                        && tab.pin.is_none();
+                    let return_host = tab
+                        .pin
+                        .as_ref()
+                        .filter(|p| pin_page_differs(&p.url, &tab.url))
+                        .map(|p| pin_host(&p.url));
+                    let info = TabMenuInfo {
+                        tab_id,
+                        is_agent: !tab.owner.is_user(),
+                        is_pinned: tab.pin.is_some(),
+                        can_pin,
+                        return_host,
+                        current_group: tab.group.map(|g| g.0),
+                        groups: state
+                            .model
+                            .groups()
+                            .iter()
+                            .map(|g| (g.id.0, g.name.clone()))
+                            .collect(),
+                    };
+                    match (state.chrome.as_ref(), state.window.as_ref()) {
+                        (Some(chrome), Some(win)) => Some((chrome.webview(), win.id(), info)),
+                        _ => None,
+                    }
+                };
+                if let Some((toolbar, win_id, info)) = target {
+                    let toolbar = objc2::rc::Retained::into_super(toolbar);
+                    super::tab_menu::show_tab_menu(toolbar, rect, win_id, info);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            ChromeCommand::GroupContextMenu { group_id, rect } => {
+                use wry::WebViewExtMacOS;
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    let Some(color) = state
+                        .model
+                        .groups()
+                        .iter()
+                        .find(|g| g.id == GroupId(group_id))
+                        .map(|g| g.color)
+                    else {
+                        return;
+                    };
+                    match (state.chrome.as_ref(), state.window.as_ref()) {
+                        (Some(chrome), Some(win)) => Some((chrome.webview(), win.id(), color)),
+                        _ => None,
+                    }
+                };
+                if let Some((toolbar, win_id, color)) = target {
+                    let toolbar = objc2::rc::Retained::into_super(toolbar);
+                    super::tab_menu::show_group_menu(toolbar, rect, win_id, group_id, color);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            ChromeCommand::TabContextMenu { .. } | ChromeCommand::GroupContextMenu { .. } => {}
             ChromeCommand::PreviousTab => self.step_tab(false),
             ChromeCommand::NextTab => self.step_tab(true),
             ChromeCommand::ZoomIn => self.zoom_step(true),
@@ -8978,6 +9672,7 @@ impl Shared {
             ShortcutAction::ToggleAgentChat => self.toggle_panel_from(None, PanelOpener::Shortcut),
             ShortcutAction::ToggleTabLayout => self.toggle_tab_layout(),
             ShortcutAction::ToggleBookmark => self.toggle_bookmark(),
+            ShortcutAction::TogglePinTab => self.toggle_pin_active(),
             ShortcutAction::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
             ShortcutAction::OpenBookmarks => self.open_page_section(Section::Bookmarks),
             ShortcutAction::OpenHistory => self.open_page_section(Section::History),
@@ -9829,31 +10524,62 @@ fn valid_restored_url(url: &str) -> bool {
 
 /// Pure restore planning: order preserved, corrupt/duplicate rows skipped,
 /// every tab starts sleeping (caller wakes only the active one, D-13).
-fn restore_plan(snapshot: &SessionSnapshot) -> (Vec<super::tabs::TabState>, Option<TabId>) {
+/// A pinned row reopens at its pin address, not at the last page.
+fn restore_plan(
+    snapshot: &SessionSnapshot,
+) -> (Vec<super::tabs::TabState>, Option<TabId>, Vec<TabGroup>) {
     let mut tabs: Vec<super::tabs::TabState> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut rows: Vec<&TabRow> = snapshot.tabs.iter().collect();
     rows.sort_by_key(|r| r.position);
     for row in rows {
-        if !seen.insert(row.tab_id) || !valid_restored_url(&row.url) {
+        let pin = row
+            .pin_url
+            .as_deref()
+            .filter(|url| is_http_url(url))
+            .map(|url| Pin {
+                url: url.to_string(),
+                title: row.pin_title.clone().unwrap_or_default(),
+                favicon: row.pin_favicon.clone(),
+            });
+        let effective_url = pin.as_ref().map_or(row.url.as_str(), |p| p.url.as_str());
+        if !seen.insert(row.tab_id) || !valid_restored_url(effective_url) {
             continue;
         }
         let mut tab = super::tabs::TabState::new(TabId(row.tab_id));
-        tab.url = row.url.clone();
+        tab.url = effective_url.to_string();
+        let pin_title = pin
+            .as_ref()
+            .map(|p| p.title.as_str())
+            .filter(|t| !t.is_empty());
+        let raw_title = pin_title.unwrap_or(row.title.as_str());
         // A new tab is saved with its title in the language of that day.
-        tab.title = if row.title.is_empty() || row.url.is_empty() {
+        tab.title = if raw_title.is_empty() || effective_url.is_empty() {
             tr("New Tab").into()
         } else {
-            row.title.clone()
+            raw_title.to_string()
         };
-        tab.favicon = row.favicon_url.clone();
+        tab.favicon = pin
+            .as_ref()
+            .and_then(|p| p.favicon.clone())
+            .or_else(|| row.favicon_url.clone());
         tab.favicon_bytes = row.favicon.clone();
-        tab.scroll_y = if row.scroll_y.is_finite() {
+        let pin_other_page = pin
+            .as_ref()
+            .is_some_and(|p| pin_page_differs(&p.url, &row.url));
+        tab.scroll_y = if !pin_other_page && row.scroll_y.is_finite() {
             row.scroll_y.max(0.0)
         } else {
             0.0
         };
         tab.secure = is_secure(&tab.url);
+        let is_pinned = pin.is_some();
+        tab.pin = pin;
+        tab.group = if is_pinned {
+            None
+        } else {
+            row.group_id.map(GroupId)
+        };
         tab.mark_sleeping();
         tabs.push(tab);
     }
@@ -9870,7 +10596,29 @@ fn restore_plan(snapshot: &SessionSnapshot) -> (Vec<super::tabs::TabState>, Opti
                 .filter(|id| tabs.iter().any(|t| t.id == *id))
         })
         .or_else(|| tabs.first().map(|t| t.id));
-    (tabs, active)
+    (tabs, active, snapshot.groups.clone())
+}
+
+/// Reopen setting: off still brings pinned tabs back; other tabs and
+/// groups stay behind.
+fn snapshot_for_startup(snapshot: SessionSnapshot, reopen_tabs: bool) -> Option<SessionSnapshot> {
+    if reopen_tabs {
+        return (!snapshot.tabs.is_empty()).then_some(snapshot);
+    }
+    let tabs: Vec<TabRow> = snapshot
+        .tabs
+        .into_iter()
+        .filter(|row| row.pin_url.as_deref().is_some_and(is_http_url))
+        .collect();
+    if tabs.is_empty() {
+        return None;
+    }
+    Some(SessionSnapshot {
+        window_id: snapshot.window_id,
+        active_tab_id: snapshot.active_tab_id,
+        tabs,
+        groups: Vec::new(),
+    })
 }
 
 impl Shared {
@@ -9878,7 +10626,8 @@ impl Shared {
     /// webview ONLY for the previously active tab, all others stay sleeping.
     fn restore_session(&self, snapshot: SessionSnapshot) {
         use super::tabs::TabState;
-        let (tabs, active): (Vec<TabState>, Option<TabId>) = restore_plan(&snapshot);
+        let (tabs, active, groups): (Vec<TabState>, Option<TabId>, Vec<TabGroup>) =
+            restore_plan(&snapshot);
         if tabs.is_empty() {
             self.open_tab(false);
             return;
@@ -9888,7 +10637,7 @@ impl Shared {
             for tab in &tabs {
                 state.pages.entry(tab.id).or_default();
             }
-            state.model.restore(tabs, active);
+            state.model.restore(tabs, active, groups);
         }
         if let Some(id) = active {
             self.wake_tab(id);
@@ -10202,14 +10951,10 @@ impl BrowserWindow {
             win.shared.open_tab(false);
             return Ok(win);
         }
-        let restored = if settings.reopen_tabs {
-            db_path
-                .as_deref()
-                .and_then(load_snapshot_from)
-                .filter(|s| !s.tabs.is_empty())
-        } else {
-            None
-        };
+        let restored = db_path
+            .as_deref()
+            .and_then(load_snapshot_from)
+            .and_then(|snapshot| snapshot_for_startup(snapshot, settings.reopen_tabs));
         match restored {
             Some(snapshot) => win.shared.restore_session(snapshot),
             None => win.shared.open_tab(false),
@@ -10245,6 +10990,11 @@ impl BrowserWindow {
 
     pub fn execute_action(&self, action: ShortcutAction) {
         self.shared.execute_action(action);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn handle_tab_menu_action(&self, action: TabMenuAction) {
+        self.shared.handle_tab_menu_action(action);
     }
 
     pub fn open_bookmark_by_id(&self, id: i64, new_tab: bool) {
@@ -10496,6 +11246,7 @@ fn sheet(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tabs::GroupColor;
     use super::*;
 
     #[test]
@@ -11186,6 +11937,10 @@ mod tests {
             favicon_url: None,
             scroll_y: 10.0,
             was_active,
+            pin_url: None,
+            pin_title: None,
+            pin_favicon: None,
+            group_id: None,
         }
     }
 
@@ -11239,8 +11994,10 @@ mod tests {
                 row(1, 3, "https://dup.example/", false), // duplicate id: skipped
                 row(4, 4, "", false),                    // new-tab row: kept
             ],
+            groups: Vec::new(),
         };
-        let (tabs, active) = restore_plan(&snap);
+        let (tabs, active, groups) = restore_plan(&snap);
+        assert!(groups.is_empty());
         assert_eq!(
             tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
             vec![TabId(1), TabId(2), TabId(4)]
@@ -11294,6 +12051,7 @@ mod tests {
                 row(1, 0, "https://a.example/", true),
                 row(2, 1, "https://b.example/", false),
             ],
+            groups: Vec::new(),
         };
         assert_eq!(restore_plan(&snap).1, Some(TabId(1)));
         // Neither -> first tab.
@@ -11301,6 +12059,7 @@ mod tests {
             window_id: "w".into(),
             active_tab_id: None,
             tabs: vec![row(5, 0, "https://a.example/", false)],
+            groups: Vec::new(),
         };
         assert_eq!(restore_plan(&snap2).1, Some(TabId(5)));
         // Empty snapshot -> no tabs (caller opens a fresh new-tab).
@@ -11308,6 +12067,7 @@ mod tests {
             window_id: "w".into(),
             active_tab_id: None,
             tabs: vec![],
+            groups: Vec::new(),
         };
         assert!(restore_plan(&snap3).0.is_empty());
     }
@@ -11907,5 +12667,523 @@ mod tests {
             should_poll_page_downloads(true, 0, 0, 3, 4, Some(now)),
             Some(false)
         );
+    }
+    #[test]
+    fn restore_plan_pinned_opens_at_pin_address_and_keeps_group() {
+        let groups = vec![TabGroup {
+            id: GroupId(1),
+            name: "Work".into(),
+            color: GroupColor::Purple,
+            collapsed: false,
+        }];
+        let mut pinned = row(1, 0, "https://last-page.example/", false);
+        pinned.title = "Last Page".into();
+        pinned.pin_url = Some("https://pinned.example/".into());
+        pinned.pin_title = Some("Pinned".into());
+        pinned.pin_favicon = Some("https://pinned.example/icon.png".into());
+        pinned.group_id = Some(1);
+        let mut grouped = row(2, 1, "https://grouped.example/", true);
+        grouped.group_id = Some(1);
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(2),
+            tabs: vec![pinned, grouped],
+            groups: groups.clone(),
+        };
+        let (tabs, active, restored_groups) = restore_plan(&snap);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].url, "https://pinned.example/");
+        assert_eq!(tabs[0].title, "Pinned");
+        assert!(tabs[0].pin.is_some());
+        assert!(tabs[0].group.is_none());
+        assert_eq!(tabs[1].group, Some(GroupId(1)));
+        assert_eq!(active, Some(TabId(2)));
+        assert_eq!(restored_groups, groups);
+        let mut model = super::super::tabs::TabModel::new();
+        model.restore(tabs, active, restored_groups);
+        assert_eq!(model.get(TabId(1)).unwrap().url, "https://pinned.example/");
+    }
+
+    #[test]
+    fn reopen_tabs_off_restores_only_pinned_tabs_and_no_groups() {
+        let mut pinned = row(1, 0, "https://last.example/", false);
+        pinned.pin_url = Some("https://pin.example/".into());
+        pinned.pin_title = Some("Pin".into());
+        let mut normal = row(2, 1, "https://grouped.example/", true);
+        normal.group_id = Some(1);
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(2),
+            tabs: vec![pinned, normal],
+            groups: vec![TabGroup {
+                id: GroupId(1),
+                name: "G".into(),
+                color: GroupColor::Green,
+                collapsed: false,
+            }],
+        };
+        let only_pins = snapshot_for_startup(snap.clone(), false).unwrap();
+        assert_eq!(only_pins.tabs.len(), 1);
+        assert_eq!(only_pins.tabs[0].tab_id, 1);
+        assert!(only_pins.tabs[0].pin_url.is_some());
+        assert!(only_pins.groups.is_empty());
+        let (tabs, active, groups) = restore_plan(&only_pins);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].url, "https://pin.example/");
+        assert_eq!(active, Some(TabId(1)));
+        assert!(groups.is_empty());
+        let all = snapshot_for_startup(snap, true).unwrap();
+        assert_eq!(all.tabs.len(), 2);
+        assert_eq!(all.groups.len(), 1);
+        let empty = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: None,
+            tabs: vec![row(3, 0, "https://plain.example/", true)],
+            groups: Vec::new(),
+        };
+        assert!(snapshot_for_startup(empty, false).is_none());
+    }
+
+    #[test]
+    fn restore_plan_reopen_off_without_pins_is_empty() {
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(1),
+            tabs: vec![row(1, 0, "https://plain.example/", true)],
+            groups: Vec::new(),
+        };
+        assert!(snapshot_for_startup(snap, false).is_none());
+    }
+
+    fn headless_shared(
+        kind: WindowKind,
+        with_writer: bool,
+        hub: Option<super::super::bridge::ConversationHub>,
+    ) -> (Shared, Option<std::sync::mpsc::Receiver<SessionSnapshot>>) {
+        let (driver_tx, driver_rx) = std::sync::mpsc::channel();
+        let (audit_tx, audit_rx) = std::sync::mpsc::channel();
+        let (writer_tx, writer_rx) = if with_writer {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        #[allow(clippy::arc_with_non_send_sync)]
+        let shared = Shared(Arc::new(Mutex::new(State {
+            chrome: None,
+            panel: None,
+            panel_open: false,
+            home: None,
+            chats: None,
+            chat: None,
+            resume_chat: false,
+            panel_opener: PanelOpener::None,
+            panel_prev_focus: PanelPrevFocus::None,
+            panel_ready: false,
+            panel_early: Vec::new(),
+            panel_width: PANEL_DEFAULT_WIDTH,
+            pending_read_only: false,
+            last_agent_status: None,
+            audit_open: false,
+            audit_last_sent_version: 0,
+            audit_last_sent_at: None,
+            audit_in_flight: false,
+            audit_tx,
+            audit_rx,
+            acp_client: None,
+            acp_client_agent: None,
+            connection: ConnectionState::new("claude"),
+            models: HashMap::new(),
+            picked_models: HashMap::new(),
+            acp_runs: AcpRunTracker::default(),
+            last_failed_prompt: None,
+            runtime: None,
+            bridge_hub: hub,
+            bridge_socket: None,
+            window: None,
+            size: PhysicalSize::new(1024, 768),
+            tab_layout: TabLayout::Top,
+            bookmarks_bar: false,
+            bookmarks_side_open: false,
+            theme: tao::window::Theme::Light,
+            window_fullscreen: false,
+            #[cfg(target_os = "macos")]
+            last_mouse_down: None,
+            model: TabModel::new(),
+            pages: HashMap::new(),
+            agent_names: HashMap::new(),
+            cheat_open: false,
+            suggest: super::super::suggest::SuggestState::new(),
+            external_access: false,
+            address_focused: false,
+            close_requested: false,
+            kind,
+            #[cfg(target_os = "macos")]
+            private_store: None,
+            #[cfg(target_os = "macos")]
+            blocker_sent: None,
+            #[cfg(target_os = "macos")]
+            downloads_sent: None,
+            lume_page: None,
+            lume_anchor: None,
+            bookmark_sent: None,
+            bookmarks_bar_sent: None,
+            lume_ext_sent: None,
+            lume_downloads_sig: None,
+            lume_downloads_at: None,
+            lume_downloads_shown: false,
+            lume_downloads_running: 0,
+            lume_downloads_ver: 0,
+            lume_open: None,
+            window_id: "test-win".into(),
+            writer_tx,
+            debouncer: Debouncer::new(Duration::from_secs(1)),
+            driver_tx,
+            driver_rx,
+            driver_pending: Vec::new(),
+            driver_shared: Arc::new(super::super::driver::js::DriverShared::default()),
+            bridge_tabs: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(debug_assertions)]
+            harness_started: false,
+        })));
+        (shared, writer_rx)
+    }
+
+    fn add_test_tab(shared: &Shared, url: &str, title: &str) -> TabId {
+        let mut s = shared.0.lock().unwrap();
+        let id = s.model.open();
+        if let Some(t) = s.model.get_mut(id) {
+            t.url = url.into();
+            t.title = title.into();
+            t.secure = is_secure(url);
+        }
+        s.pages.insert(id, PageRuntime::default());
+        id
+    }
+
+    #[test]
+    fn close_pinned_tab_keeps_it_resets_address_and_drops_grant() {
+        let hub = super::super::bridge::ConversationHub::default();
+        let (conv, _tok) = hub.mint_launched();
+        let (shared, _rx) = headless_shared(WindowKind::Normal, true, Some(hub.clone()));
+        let pin_id = add_test_tab(&shared, "https://pinned.example/", "Pinned");
+        {
+            let mut s = shared.0.lock().unwrap();
+            s.model.get_mut(pin_id).unwrap().favicon =
+                Some("https://pinned.example/icon.png".into());
+        }
+        assert!(shared.pin_tab(pin_id, None));
+        let other_id = add_test_tab(&shared, "https://other.example/", "Other");
+        {
+            let mut s = shared.0.lock().unwrap();
+            s.model.activate(pin_id);
+            let t = s.model.get_mut(pin_id).unwrap();
+            t.url = "https://away.example/article".into();
+            t.title = "Away Article".into();
+            t.favicon = Some("https://away.example/a.ico".into());
+            t.scroll_y = 320.0;
+        }
+        hub.record_tab_grant_for_test(conv, pin_id);
+        assert_eq!(hub.recorded_answer(conv, pin_id), Some(true));
+
+        shared.close_tab(pin_id);
+
+        let s = shared.0.lock().unwrap();
+        let pin_tab = s.model.get(pin_id).expect("pinned tab must stay");
+        assert!(pin_tab.pin.is_some());
+        assert!(pin_tab.sleeping && !pin_tab.live);
+        assert_eq!(pin_tab.url, "https://pinned.example/");
+        assert_eq!(pin_tab.title, "Pinned");
+        assert_eq!(
+            pin_tab.favicon.as_deref(),
+            Some("https://pinned.example/icon.png")
+        );
+        assert_eq!(pin_tab.scroll_y, 0.0);
+        assert_eq!(s.model.active_id(), Some(other_id));
+        assert!(!s.close_requested);
+        drop(s);
+        assert_eq!(
+            hub.recorded_answer(conv, pin_id),
+            None,
+            "approval grant dropped"
+        );
+    }
+
+    #[test]
+    fn close_last_awake_tab_with_only_pins_left_opens_new_tab_then_closes_window() {
+        let (shared, _rx) = headless_shared(WindowKind::Normal, true, None);
+        let p1 = add_test_tab(&shared, "https://p1.example/", "P1");
+        let p2 = add_test_tab(&shared, "https://p2.example/", "P2");
+        assert!(shared.pin_tab(p1, None));
+        assert!(shared.pin_tab(p2, None));
+        {
+            let mut s = shared.0.lock().unwrap();
+            s.model.get_mut(p2).unwrap().mark_sleeping();
+            s.model.activate(p1);
+        }
+
+        // Closing the only awake pin opens a New Tab and sleeps the pin.
+        shared.close_tab(p1);
+        let blank_id = {
+            let s = shared.0.lock().unwrap();
+            assert!(!s.close_requested);
+            assert!(s.model.get(p1).unwrap().sleeping);
+            assert!(s.model.get(p2).unwrap().sleeping);
+            let active = s.model.active_tab().expect("new tab active");
+            assert!(active.url.is_empty());
+            assert!(active.pin.is_none());
+            active.id
+        };
+
+        // Navigating that tab to a page and closing it opens a fresh New Tab instead of closing.
+        {
+            let mut s = shared.0.lock().unwrap();
+            s.model.get_mut(blank_id).unwrap().url = "https://site.example/".into();
+        }
+        shared.close_tab(blank_id);
+        let second_blank = {
+            let s = shared.0.lock().unwrap();
+            assert!(!s.close_requested);
+            assert!(s.model.get(blank_id).is_none());
+            let active = s.model.active_tab().expect("fresh new tab active");
+            assert!(active.url.is_empty());
+            active.id
+        };
+
+        // Closing the blank New Tab when only sleeping pins remain closes the window and keeps pins.
+        shared.close_tab(second_blank);
+        let s = shared.0.lock().unwrap();
+        assert!(s.close_requested);
+        assert!(s.model.get(second_blank).is_none());
+        let snap = Shared::build_snapshot(&s);
+        assert_eq!(snap.tabs.len(), 2);
+        assert!(snap.tabs.iter().all(|r| r.pin_url.is_some()));
+    }
+
+    #[test]
+    fn pin_refused_in_private_without_writer_and_for_lume_pages() {
+        let (priv_win, _) = headless_shared(WindowKind::Private, false, None);
+        let pt = add_test_tab(&priv_win, "https://example.com/", "Example");
+        assert!(!priv_win.pin_tab(pt, None));
+        assert!(
+            priv_win
+                .0
+                .lock()
+                .unwrap()
+                .model
+                .get(pt)
+                .unwrap()
+                .pin
+                .is_none()
+        );
+
+        let (no_writer, _) = headless_shared(WindowKind::Normal, false, None);
+        let nt = add_test_tab(&no_writer, "https://example.com/", "Example");
+        assert!(!no_writer.pin_tab(nt, None));
+        assert!(
+            no_writer
+                .0
+                .lock()
+                .unwrap()
+                .model
+                .get(nt)
+                .unwrap()
+                .pin
+                .is_none()
+        );
+
+        let (normal, _) = headless_shared(WindowKind::Normal, true, None);
+        let lume = add_test_tab(&normal, "https://lume.internal/", "Settings");
+        normal
+            .0
+            .lock()
+            .unwrap()
+            .model
+            .get_mut(lume)
+            .unwrap()
+            .lume_page = true;
+        assert!(!normal.pin_tab(lume, None));
+        assert!(
+            normal
+                .0
+                .lock()
+                .unwrap()
+                .model
+                .get(lume)
+                .unwrap()
+                .pin
+                .is_none()
+        );
+
+        let blank = add_test_tab(&normal, "", "New Tab");
+        assert!(!normal.pin_tab(blank, None));
+
+        let ok_tab = add_test_tab(&normal, "https://rust-lang.org/", "Rust");
+        assert!(normal.pin_tab(ok_tab, None));
+        assert!(
+            normal
+                .0
+                .lock()
+                .unwrap()
+                .model
+                .get(ok_tab)
+                .unwrap()
+                .pin
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn pin_and_group_commands_with_unknown_ids_do_nothing() {
+        let (shared, _) = headless_shared(WindowKind::Normal, true, None);
+        let t = add_test_tab(&shared, "https://example.com/", "Example");
+        for cmd in [
+            ChromeCommand::PinTab {
+                tab_id: 9999,
+                to_index: Some(0),
+            },
+            ChromeCommand::UnpinTab {
+                tab_id: 9999,
+                to_index: Some(0),
+            },
+            ChromeCommand::ReturnToPin { tab_id: 9999 },
+            ChromeCommand::MoveToGroup {
+                tab_id: t.0,
+                group_id: 9999,
+            },
+            ChromeCommand::MoveToGroup {
+                tab_id: 9999,
+                group_id: 9999,
+            },
+            ChromeCommand::UngroupTab { tab_id: 9999 },
+            ChromeCommand::RenameGroup {
+                group_id: 9999,
+                name: "X".into(),
+            },
+            ChromeCommand::SetGroupColor {
+                group_id: 9999,
+                color: "blue".into(),
+            },
+            ChromeCommand::SetGroupColor {
+                group_id: 1,
+                color: "neon".into(),
+            },
+            ChromeCommand::ToggleGroupCollapsed { group_id: 9999 },
+            ChromeCommand::TabContextMenu {
+                tab_id: 9999,
+                rect: [0.0; 4],
+            },
+            ChromeCommand::GroupContextMenu {
+                group_id: 9999,
+                rect: [0.0; 4],
+            },
+        ] {
+            shared.handle_command(cmd);
+        }
+        for action in [
+            TabMenuAction::Pin(9999),
+            TabMenuAction::Unpin(9999),
+            TabMenuAction::ReturnToPin(9999),
+            TabMenuAction::NewGroup(9999),
+            TabMenuAction::MoveToGroup {
+                tab_id: 9999,
+                group_id: 9999,
+            },
+            TabMenuAction::RemoveFromGroup(9999),
+            TabMenuAction::RenameGroup(9999),
+            TabMenuAction::SetGroupColor {
+                group_id: 9999,
+                color: GroupColor::Red,
+            },
+            TabMenuAction::NewTabInGroup(9999),
+            TabMenuAction::Ungroup(9999),
+            TabMenuAction::CloseGroup(9999),
+        ] {
+            shared.handle_tab_menu_action(action);
+        }
+        let s = shared.0.lock().unwrap();
+        assert_eq!(s.model.tabs().len(), 1);
+        assert!(s.model.groups().is_empty());
+        assert!(s.model.get(t).unwrap().pin.is_none());
+    }
+
+    #[test]
+    fn collapse_group_with_active_tab_activates_nearest_visible_or_refuses() {
+        let (shared, _) = headless_shared(WindowKind::Normal, true, None);
+        let a = add_test_tab(&shared, "https://a.example/", "A");
+        let b = add_test_tab(&shared, "https://b.example/", "B");
+        let g = shared.create_group_for_tab(a).unwrap();
+        assert!(shared.move_tab_to_group(b, g));
+        // Only tabs in group `g`: no visible tab outside -> must NOT collapse.
+        shared.0.lock().unwrap().model.activate(a);
+        assert!(!shared.toggle_group_collapsed(g));
+        assert!(!shared.0.lock().unwrap().model.groups()[0].collapsed);
+        assert_eq!(shared.active_id(), Some(a));
+
+        // Add a visible tab outside the group -> collapsing activates it.
+        let c = add_test_tab(&shared, "https://c.example/", "C");
+        shared.0.lock().unwrap().model.activate(a);
+        assert!(shared.toggle_group_collapsed(g));
+        assert!(shared.0.lock().unwrap().model.groups()[0].collapsed);
+        assert_eq!(shared.active_id(), Some(c));
+
+        // Expanding works again.
+        assert!(shared.toggle_group_collapsed(g));
+        assert!(!shared.0.lock().unwrap().model.groups()[0].collapsed);
+    }
+
+    #[test]
+    fn agent_group_names_resolve_known_remembered_and_fallback() {
+        let hub = super::super::bridge::ConversationHub::default();
+        let (conv, _tok) = hub.mint_launched();
+        assert!(hub.attach_session_for_test(42, conv));
+        let mut remembered = HashMap::new();
+        // Empty agent name falls back to "Agent".
+        assert_eq!(agent_group_name(Some(&hub), &remembered, 42), "Agent");
+        hub.set_agent_name(conv, "Claude");
+        assert_eq!(agent_group_name(Some(&hub), &remembered, 42), "Claude");
+        // Unknown session without remembered name falls back to "Agent".
+        assert_eq!(agent_group_name(Some(&hub), &remembered, 99), "Agent");
+        // Remembered name persists when hub no longer has the session.
+        remembered.insert(99, "Codex".into());
+        assert_eq!(agent_group_name(Some(&hub), &remembered, 99), "Codex");
+        assert_eq!(agent_group_name(None, &remembered, 99), "Codex");
+    }
+
+    #[test]
+    fn snapshot_of_private_window_is_empty_of_tabs_and_groups() {
+        let (priv_win, _) = headless_shared(WindowKind::Private, false, None);
+        let a = add_test_tab(&priv_win, "https://secret.example/", "Secret");
+        let b = add_test_tab(&priv_win, "https://secret2.example/", "Secret 2");
+        let g = priv_win.create_group_for_tab(a).unwrap();
+        assert!(priv_win.move_tab_to_group(b, g));
+        let s = priv_win.0.lock().unwrap();
+        assert_eq!(s.model.groups().len(), 1);
+        let snap = Shared::build_snapshot(&s);
+        assert!(snap.tabs.is_empty());
+        assert!(snap.groups.is_empty());
+        assert_eq!(snap.active_tab_id, None);
+    }
+
+    #[test]
+    fn restore_plan_drops_scroll_from_other_page_on_pinned_tab() {
+        let mut away_pin = row(1, 0, "https://other.example/deep", false);
+        away_pin.scroll_y = 450.0;
+        away_pin.pin_url = Some("https://pinned.example/".into());
+        away_pin.pin_title = Some("Pinned".into());
+        let mut home_pin = row(2, 1, "https://pinned2.example/", true);
+        home_pin.scroll_y = 180.0;
+        home_pin.pin_url = Some("https://pinned2.example/".into());
+        home_pin.pin_title = Some("Pinned 2".into());
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(2),
+            tabs: vec![away_pin, home_pin],
+            groups: Vec::new(),
+        };
+        let (tabs, _, _) = restore_plan(&snap);
+        assert_eq!(tabs[0].scroll_y, 0.0, "other page scroll must not apply");
+        assert_eq!(tabs[1].scroll_y, 180.0, "same page scroll preserved");
+        assert!(tabs[0].sleeping && tabs[1].sleeping);
     }
 }

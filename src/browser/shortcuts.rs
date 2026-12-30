@@ -22,6 +22,7 @@ pub enum ShortcutAction {
     ToggleAgentChat,
     ToggleTabLayout,
     ToggleBookmark,
+    TogglePinTab,
     ToggleBookmarksBar,
     OpenBookmarks,
     OpenHistory,
@@ -66,6 +67,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     s(ShortcutAction::ZoomOut, "Zoom Out", "⌘−"),
     s(ShortcutAction::ActualSize, "Actual Size", "⌘0"),
     s(ShortcutAction::ToggleBookmark, "Bookmark This Page", "⌘D"),
+    s(ShortcutAction::TogglePinTab, "Pin Tab", "⌘⇧D"),
     s(
         ShortcutAction::ToggleBookmarksBar,
         "Show Bookmarks Bar",
@@ -159,7 +161,13 @@ pub fn lookup(key: char, command: bool, shift: bool, alt: bool) -> Option<Shortc
         '+' | '=' => ShortcutAction::ZoomIn,
         '-' | '_' => ShortcutAction::ZoomOut,
         '0' => ShortcutAction::ActualSize,
-        'd' => ShortcutAction::ToggleBookmark,
+        'd' => {
+            if shift {
+                ShortcutAction::TogglePinTab
+            } else {
+                ShortcutAction::ToggleBookmark
+            }
+        }
         'b' if shift => ShortcutAction::ToggleBookmarksBar,
         'y' => ShortcutAction::OpenHistory,
         'j' if shift => ShortcutAction::OpenDownloads,
@@ -219,6 +227,7 @@ mod tests {
             ("⌘−", "Zoom Out"),
             ("⌘0", "Actual Size"),
             ("⌘D", "Bookmark This Page"),
+            ("⌘⇧D", "Pin Tab"),
             ("⌘⇧B", "Show Bookmarks Bar"),
             ("⌘⌥B", "Manage Bookmarks"),
             ("⌘Y", "History"),
@@ -295,6 +304,8 @@ mod tests {
         assert_eq!(lookup('-', true, false, false), Some(ZoomOut));
         assert_eq!(lookup('0', true, false, false), Some(ActualSize));
         assert_eq!(lookup('d', true, false, false), Some(ToggleBookmark));
+        assert_eq!(lookup('d', true, true, false), Some(TogglePinTab));
+        assert_eq!(lookup('d', true, false, true), None);
         assert_eq!(lookup('b', true, true, false), Some(ToggleBookmarksBar));
         assert_eq!(lookup('b', true, false, true), Some(OpenBookmarks));
         assert_eq!(lookup('b', true, false, false), None);

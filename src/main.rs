@@ -54,6 +54,7 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
         ShortcutAction::ZoomOut => (Modifiers::META, Code::Minus),
         ShortcutAction::ActualSize => (Modifiers::META, Code::Digit0),
         ShortcutAction::ToggleBookmark => (Modifiers::META, Code::KeyD),
+        ShortcutAction::TogglePinTab => (Modifiers::META | Modifiers::SHIFT, Code::KeyD),
         ShortcutAction::ToggleBookmarksBar => (Modifiers::META | Modifiers::SHIFT, Code::KeyB),
         ShortcutAction::OpenBookmarks => (Modifiers::META | Modifiers::ALT, Code::KeyB),
         ShortcutAction::OpenHistory => (Modifiers::META, Code::KeyY),
@@ -689,6 +690,20 @@ fn main() -> Result<()> {
                         continue;
                     }
                     #[cfg(target_os = "macos")]
+                    if let Some(what) = ev.id.0.strip_prefix(browser::tab_menu::MENU_PREFIX) {
+                        let target = browser::tab_menu::take_target_window()
+                            .and_then(|id| by_id(&windows, id))
+                            .and_then(|idx| windows.get(idx))
+                            .or_else(|| windows.iter().find(|w| w.is_focused()))
+                            .or_else(|| windows.last());
+                        if let (Some(win), Some(action)) =
+                            (target, browser::tab_menu::parse_menu_action(what))
+                        {
+                            win.handle_tab_menu_action(action);
+                        }
+                        continue;
+                    }
+                    #[cfg(target_os = "macos")]
                     if let Some(what) = ev.id.0.strip_prefix(browser::bookmarks_menu::MENU_PREFIX) {
                         let target = browser::bookmarks_menu::take_target_window()
                             .and_then(|id| by_id(&windows, id))
@@ -861,4 +876,39 @@ fn main() -> Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod menu_id_tests {
+    use super::*;
+
+    /// A right-click menu prefix that also matches a menu-bar id swallows that item.
+    #[test]
+    fn menu_prefixes_never_match_another_menu_id() {
+        let ids = [
+            MENU_CHEAT_SHEET,
+            MENU_TAB_LAYOUT,
+            MENU_BOOKMARK_PAGE,
+            MENU_BOOKMARKS_BAR,
+            MENU_MANAGE_BOOKMARKS,
+            MENU_EXTERNAL_ACCESS,
+        ];
+        let prefixes = [
+            browser::tab_menu::MENU_PREFIX,
+            browser::bookmarks_menu::MENU_PREFIX,
+            browser::downloads::MENU_PREFIX,
+            MENU_EXTENSION_PREFIX,
+            MENU_SHORTCUT_PREFIX,
+        ];
+        for (i, prefix) in prefixes.iter().enumerate() {
+            assert!(ids.iter().all(|id| !id.starts_with(prefix)), "{prefix}");
+            assert!(
+                prefixes
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| i == j || !other.starts_with(prefix)),
+                "{prefix}"
+            );
+        }
+    }
 }
