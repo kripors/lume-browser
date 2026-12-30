@@ -12146,6 +12146,8 @@ impl Drop for BrowserWindow {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         drop(self.appearance_observer.take());
+        #[cfg(windows)]
+        super::windows::forget_keyboard_focus(self.window.id());
         // Quit path: flush the debounced snapshot before the writer joins,
         // so relaunch sees the last state (kill -9 bound: ~1s, see session.rs).
         self.shared.flush_pending();
@@ -12246,6 +12248,16 @@ impl BrowserWindow {
                 .with_title_hidden(true)
                 // Vertically center traffic lights with the 32px tabs (y=8..40, center=24px).
                 .with_traffic_light_inset(tao::dpi::LogicalPosition::new(14.0, 26.0));
+        }
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+            use tao::window::Icon;
+            // Resource 1 is the icon `build.rs` puts in lume.exe.
+            let icon = |px| Icon::from_resource(1, Some(PhysicalSize::new(px, px))).ok();
+            builder = builder
+                .with_window_icon(icon(32))
+                .with_taskbar_icon(icon(256));
         }
         let window = Arc::new(builder.build(target)?);
         let theme = window.theme();
@@ -12429,7 +12441,38 @@ impl BrowserWindow {
     }
 
     pub fn is_focused(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            super::windows::is_foreground(self.window.hwnd())
+        }
+        #[cfg(not(windows))]
         self.window.is_focused()
+    }
+
+    /// The window came to the front: give the keyboard back to its content.
+    #[cfg(windows)]
+    pub fn restore_keyboard(&self) {
+        use wry::WebViewExtWindows;
+        if super::windows::restore_keyboard_focus(self.window.id()) {
+            return;
+        }
+        let controller = {
+            let state = self.shared.0.lock().unwrap();
+            if state.home.is_some() {
+                state.panel.as_ref()
+            } else {
+                state
+                    .model
+                    .active_id()
+                    .and_then(|id| state.pages.get(&id))
+                    .and_then(|p| p.view.as_ref())
+            }
+            .map(|v| v.controller())
+        };
+        if let Some(controller) = controller {
+            super::windows::focus_controller(&controller);
+        }
     }
 
     pub fn execute_action(&self, action: ShortcutAction) {

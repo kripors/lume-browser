@@ -139,9 +139,9 @@ mod platform {
         SHFileOperationW, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOP, IDOK, IsChild, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MessageBoxW, SW_HIDE,
-        SW_SHOW, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+        GetForegroundWindow, HWND_TOP, IDOK, IsChild, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL,
+        MessageBoxW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
     };
     use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
     use wry::Rect;
@@ -168,6 +168,8 @@ mod platform {
         static FULLSCREEN_QUEUE: RefCell<Vec<(WindowId, TabId, bool)>> = const { RefCell::new(Vec::new()) };
         static PAGE_CLOSED_QUEUE: RefCell<Vec<(WindowId, TabId)>> = const { RefCell::new(Vec::new()) };
         static DOWNLOAD_SETTLE_QUEUE: RefCell<Vec<(WindowId, TabId)>> = const { RefCell::new(Vec::new()) };
+        /// The webview that last had the keyboard, per window.
+        static LAST_FOCUS: RefCell<Vec<(WindowId, ICoreWebView2Controller)>> = const { RefCell::new(Vec::new()) };
     }
 
     enum PendingPopup {
@@ -338,6 +340,20 @@ mod platform {
     ) {
         let mut token = 0i64;
         let _ = unsafe {
+            controller.add_GotFocus(
+                &FocusChangedEventHandler::create(Box::new(move |controller, _| {
+                    if let Some(controller) = controller {
+                        LAST_FOCUS.with_borrow_mut(|list| {
+                            list.retain(|(id, _)| *id != window_id);
+                            list.push((window_id, controller));
+                        });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+        let _ = unsafe {
             controller.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else {
@@ -378,6 +394,34 @@ mod platform {
                 &mut token,
             )
         };
+    }
+
+    /// Windows gives the keyboard to the window itself when the user comes
+    /// back to it. Hand it to the webview that had it. False when that one is
+    /// gone or hidden.
+    pub fn restore_keyboard_focus(window_id: WindowId) -> bool {
+        let last = LAST_FOCUS.with_borrow(|list| {
+            list.iter()
+                .find(|(id, _)| *id == window_id)
+                .map(|(_, controller)| controller.clone())
+        });
+        last.is_some_and(|controller| {
+            unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) }.is_ok()
+        })
+    }
+
+    pub fn forget_keyboard_focus(window_id: WindowId) {
+        let gone = LAST_FOCUS.with_borrow_mut(|list| {
+            list.iter()
+                .position(|(id, _)| *id == window_id)
+                .map(|i| list.swap_remove(i))
+        });
+        drop(gone);
+    }
+
+    /// True also while a webview inside the window has the keyboard.
+    pub fn is_foreground(hwnd: isize) -> bool {
+        unsafe { GetForegroundWindow() }.0 as isize == hwnd
     }
 
     pub fn drain_shortcut_actions() -> Vec<(WindowId, ShortcutAction)> {

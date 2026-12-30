@@ -414,6 +414,7 @@ body.side #suggestions { width: 480px; }
 .cheat-row { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; break-inside: avoid; }
 .cheat-glyph { width: 64px; flex: none; text-align: right; font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 body.windows .cheat-glyph { width: 92px; }
+body.windows #cheat-modal { width: 620px; }
 .cheat-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Side tab column (236px left frame; same DOM nodes, no duplication). */
 body.side {
