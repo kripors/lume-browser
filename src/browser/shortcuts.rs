@@ -21,6 +21,10 @@ pub enum ShortcutAction {
     SummarizeThisPage,
     ToggleAgentChat,
     ToggleTabLayout,
+    ToggleBookmark,
+    OpenHistory,
+    OpenDownloads,
+    OpenSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +63,10 @@ pub const SHORTCUTS: &[Shortcut] = &[
     s(ShortcutAction::ZoomIn, "Zoom In", "⌘+"),
     s(ShortcutAction::ZoomOut, "Zoom Out", "⌘−"),
     s(ShortcutAction::ActualSize, "Actual Size", "⌘0"),
+    s(ShortcutAction::ToggleBookmark, "Bookmark This Page", "⌘D"),
+    s(ShortcutAction::OpenHistory, "History", "⌘Y"),
+    s(ShortcutAction::OpenDownloads, "Downloads", "⌘⇧J"),
+    s(ShortcutAction::OpenSettings, "Settings", "⌘,"),
     s(
         ShortcutAction::NewPrivateWindow,
         "New Private Window",
@@ -133,6 +141,10 @@ pub fn lookup(key: char, command: bool, shift: bool) -> Option<ShortcutAction> {
         '+' | '=' => ShortcutAction::ZoomIn,
         '-' | '_' => ShortcutAction::ZoomOut,
         '0' => ShortcutAction::ActualSize,
+        'd' => ShortcutAction::ToggleBookmark,
+        'y' => ShortcutAction::OpenHistory,
+        'j' if shift => ShortcutAction::OpenDownloads,
+        ',' => ShortcutAction::OpenSettings,
         's' if shift => ShortcutAction::SummarizeThisPage,
         'a' if shift => ShortcutAction::ToggleAgentChat,
         '/' => ShortcutAction::ToggleCheatSheet,
@@ -180,6 +192,10 @@ mod tests {
             ("⌘+", "Zoom In"),
             ("⌘−", "Zoom Out"),
             ("⌘0", "Actual Size"),
+            ("⌘D", "Bookmark This Page"),
+            ("⌘Y", "History"),
+            ("⌘⇧J", "Downloads"),
+            ("⌘,", "Settings"),
             ("⌘⇧N", "New Private Window"),
             ("⌘⇧S", "Summarize This Page"),
             ("⌘⇧A", "Agent Chat"),
@@ -235,6 +251,11 @@ mod tests {
         assert_eq!(lookup('+', true, true), Some(ZoomIn));
         assert_eq!(lookup('-', true, false), Some(ZoomOut));
         assert_eq!(lookup('0', true, false), Some(ActualSize));
+        assert_eq!(lookup('d', true, false), Some(ToggleBookmark));
+        assert_eq!(lookup('y', true, false), Some(OpenHistory));
+        assert_eq!(lookup('j', true, true), Some(OpenDownloads));
+        assert_eq!(lookup('j', true, false), None);
+        assert_eq!(lookup(',', true, false), Some(OpenSettings));
         assert_eq!(lookup('n', true, true), Some(NewPrivateWindow));
         assert_eq!(lookup('/', true, false), Some(ToggleCheatSheet));
         assert_eq!(lookup('s', true, true), Some(SummarizeThisPage));

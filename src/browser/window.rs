@@ -30,10 +30,14 @@ use wry::WebViewBuilderExtUnix;
 use super::address::{display_url, is_secure, resolve_input};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
 use super::driver::js::{CONTENT_WORLD_NAME, DriverCommand, PRELUDE_JS, RECORDER_JS};
+use super::pages_ipc::{
+    self, AgentItem, BookmarkItem, DownloadAction, ExtensionItem, PageCommand, PageEvent, Section,
+};
 use super::session::{
     Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from,
     mark_dirty as session_mark_dirty, spawn_session_writer,
 };
+use super::settings::Settings;
 use super::shortcuts::{ShortcutAction, cheat_sheet_rows};
 use super::sleep::{
     EDITED_JS, PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible, sleep_threshold,
@@ -465,6 +469,80 @@ fn is_extension_url(url: &str) -> bool {
     url.starts_with("webkit-extension://")
 }
 
+/// The tab's own record decides this, set by the host at creation. Never
+/// inferred from a URL or anything a page says.
+fn is_lume_tab(tab: &super::tabs::TabState) -> bool {
+    tab.lume_page
+}
+
+fn is_http_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .map(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+        .unwrap_or(false)
+}
+
+/// Tabs an agent may list or touch; extension and Lume page tabs are invisible.
+fn agent_sees_tab(tab: &super::tabs::TabState) -> bool {
+    !is_extension_url(&tab.url) && !is_lume_tab(tab)
+}
+
+fn agent_may_drive(tab: &super::tabs::TabState) -> bool {
+    agent_sees_tab(tab)
+}
+
+/// Tabs kept in the session file.
+fn session_tab_allowed(tab: &super::tabs::TabState) -> bool {
+    tab.owner.is_user() && !is_extension_url(&tab.url) && !is_lume_tab(tab)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisitFacts {
+    private: bool,
+    user_tab: bool,
+    lume_page: bool,
+    extension: bool,
+    error_page: bool,
+    became_download: bool,
+    restored_or_woken: bool,
+}
+
+/// Whether a finished load or a same-document move goes into history.
+fn should_record_visit(facts: VisitFacts, url: &str) -> bool {
+    if facts.private
+        || !facts.user_tab
+        || facts.lume_page
+        || facts.extension
+        || facts.error_page
+        || facts.became_download
+        || facts.restored_or_woken
+    {
+        return false;
+    }
+    is_http_url(url)
+}
+
+fn page_download_state(state: &str, exists: bool) -> String {
+    if state == "done" && !exists {
+        "missing".into()
+    } else {
+        state.into()
+    }
+}
+
+fn section_title(section: Section) -> String {
+    let key = match section {
+        Section::History => "History",
+        Section::Bookmarks => "Bookmarks",
+        Section::Downloads => "Downloads",
+        Section::Settings => "Settings",
+    };
+    tr(key).to_string()
+}
+
+fn lume_page_url(section: Section) -> String {
+    format!("lume://chrome/pages.html#{}", section.key())
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct ResponderRef(objc2::rc::Retained<objc2_app_kit::NSResponder>);
@@ -534,6 +612,9 @@ const PANEL_HTML: &str = include_str!("../../ui/panel.html");
 const PANEL_CSS: &str = include_str!("../../ui/panel.css");
 const PANEL_JS: &str = include_str!("../../ui/panel.js");
 const ERROR_HTML: &str = include_str!("../../ui/error.html");
+const PAGES_HTML: &str = include_str!("../../ui/pages.html");
+const PAGES_CSS: &str = include_str!("../../ui/pages.css");
+const PAGES_JS: &str = include_str!("../../ui/pages.js");
 
 /// wry 0.58 exposes no navigation-failure callback (provisional or committed),
 /// so off macOS a load that never commits within this window counts as failed.
@@ -944,6 +1025,8 @@ impl PageRuntime {
         self.committed = false;
         self.load_started = Some(Instant::now());
         self.last_progress = -1.0;
+        self.history_skip = false;
+        self.became_download = false;
         #[cfg(target_os = "macos")]
         {
             self.idle_since = None;
@@ -980,6 +1063,10 @@ struct PageRuntime {
     opener: Option<TabId>,
     /// Currently stacked un-hidden below the active page (agent tabs).
     stacked: bool,
+    /// One load must not enter history (wake, restore, download).
+    history_skip: bool,
+    /// This load turned into a download.
+    became_download: bool,
 }
 
 /// How the panel was opened (focus-return memory, per open).
@@ -1083,6 +1170,13 @@ struct State {
     blocker_sent: Option<Option<bool>>,
     #[cfg(target_os = "macos")]
     downloads_sent: Option<super::downloads::Summary>,
+    /// The one Lume page tab of this window and the section it shows.
+    lume_page: Option<(TabId, Section)>,
+    /// Last star state sent to the chrome.
+    bookmark_sent: Option<(bool, bool)>,
+    lume_ext_sig: Option<String>,
+    lume_downloads_sig: Option<String>,
+    lume_downloads_at: Option<Instant>,
     window_id: String,
     writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
     debouncer: Debouncer,
@@ -1250,6 +1344,122 @@ fn wake_loop() {
     }
 }
 
+fn settings_file_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("lume").join("settings.json"))
+}
+
+/// One settings instance for the whole app, loaded once on first use.
+fn app_settings() -> std::sync::MutexGuard<'static, Settings> {
+    static SETTINGS: std::sync::OnceLock<Mutex<Settings>> = std::sync::OnceLock::new();
+    SETTINGS
+        .get_or_init(|| {
+            let loaded = settings_file_path()
+                .map(|p| super::settings::load(&p))
+                .unwrap_or_default();
+            Mutex::new(loaded)
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn save_app_settings(settings: &Settings) {
+    if let Some(path) = settings_file_path()
+        && let Err(e) = super::settings::save(&path, settings)
+    {
+        tracing::warn!("settings not saved: {e}");
+    }
+}
+
+struct AgentsCache {
+    values: Option<Vec<AgentItem>>,
+    rx: Option<std::sync::mpsc::Receiver<Vec<AgentItem>>>,
+}
+
+fn default_agent_items() -> Vec<AgentItem> {
+    crate::acp::agent::agent_registry()
+        .into_iter()
+        .map(|def| AgentItem {
+            id: def.id.to_string(),
+            name: def.display_name.to_string(),
+            found: false,
+        })
+        .collect()
+}
+
+/// Looked up off the main thread once; false until the lookup answers.
+fn agent_items() -> Vec<AgentItem> {
+    static AGENTS: std::sync::OnceLock<Mutex<AgentsCache>> = std::sync::OnceLock::new();
+    let mut cache = AGENTS
+        .get_or_init(|| {
+            Mutex::new(AgentsCache {
+                values: None,
+                rx: None,
+            })
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(values) = &cache.values {
+        return values.clone();
+    }
+    if cache.rx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        cache.rx = Some(rx);
+        std::thread::spawn(move || {
+            let items = crate::acp::agent::agent_registry()
+                .into_iter()
+                .map(|def| AgentItem {
+                    found: crate::acp::agent::resolve_command(&def).is_ok(),
+                    id: def.id.to_string(),
+                    name: def.display_name.to_string(),
+                })
+                .collect::<Vec<_>>();
+            let _ = tx.send(items);
+            wake_loop();
+        });
+    }
+    default_agent_items()
+}
+
+fn agents_updated() -> bool {
+    static AGENTS: std::sync::OnceLock<Mutex<AgentsCache>> = std::sync::OnceLock::new();
+    let Some(cache) = AGENTS.get() else {
+        return false;
+    };
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let received = cache.rx.as_ref().and_then(|rx| rx.try_recv().ok());
+    match received {
+        Some(values) => {
+            cache.values = Some(values);
+            cache.rx = None;
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn extension_items() -> Vec<ExtensionItem> {
+    super::extensions::KNOWN
+        .iter()
+        .map(|(id, name)| ExtensionItem {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            on: super::extensions::is_on(id),
+            busy: super::extensions::is_busy(id),
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn extension_items() -> Vec<ExtensionItem> {
+    Vec::new()
+}
+
+thread_local! {
+    static NORMAL_WINDOWS: std::cell::RefCell<Vec<std::sync::Weak<Mutex<State>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[derive(Clone)]
 struct Shared(Arc<Mutex<State>>);
 
@@ -1288,7 +1498,7 @@ fn summarize_reason_for(
 fn mention_tabs(tabs: &[super::tabs::TabState]) -> Vec<super::panel_ipc::MentionTab> {
     let mut out: Vec<super::panel_ipc::MentionTab> = Vec::new();
     for tab in tabs {
-        if tab.url.is_empty() || tab.url == "about:blank" || is_extension_url(&tab.url) {
+        if tab.url.is_empty() || tab.url == "about:blank" || !agent_sees_tab(tab) {
             continue;
         }
         let host = super::bridge::card_host(&tab.url);
@@ -1588,6 +1798,11 @@ impl Shared {
             blocker_sent: None,
             #[cfg(target_os = "macos")]
             downloads_sent: None,
+            lume_page: None,
+            bookmark_sent: None,
+            lume_ext_sig: None,
+            lume_downloads_sig: None,
+            lume_downloads_at: None,
             window_id: uuid::Uuid::new_v4().to_string(),
             writer_tx,
             debouncer: Debouncer::new(Duration::from_secs(1)),
@@ -1604,16 +1819,14 @@ impl Shared {
     /// Rows persisted to session restore: user tabs only — agent tabs
     /// are never persisted or restored (D-01, Pitfall 6).
     fn persisted_tabs(tabs: &[super::tabs::TabState]) -> Vec<&super::tabs::TabState> {
-        tabs.iter()
-            .filter(|t| t.owner.is_user() && !is_extension_url(&t.url))
-            .collect()
+        tabs.iter().filter(|t| session_tab_allowed(t)).collect()
     }
 
     fn build_snapshot(state: &State) -> SessionSnapshot {
         let active = state
             .model
             .active_tab()
-            .filter(|t| t.owner.is_user() && !is_extension_url(&t.url))
+            .filter(|t| session_tab_allowed(t))
             .map(|t| t.id);
         SessionSnapshot {
             window_id: state.window_id.clone(),
@@ -1681,9 +1894,24 @@ impl Shared {
         let Ok(json) = serde_json::to_string(event) else {
             return;
         };
-        let state = self.0.lock().unwrap();
-        if let Some(chrome) = &state.chrome {
-            let _ = chrome.evaluate_script(&format!("window.__lume_receive({json})"));
+        let script = format!("window.__lume_receive({json})");
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let wv = self.0.lock().unwrap().chrome.as_ref().map(|v| v.webview());
+            if let Some(wv) = wv {
+                use objc2_foundation::NSString;
+                unsafe {
+                    wv.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let state = self.0.lock().unwrap();
+            if let Some(chrome) = &state.chrome {
+                let _ = chrome.evaluate_script(&script);
+            }
         }
     }
 
@@ -1694,7 +1922,7 @@ impl Shared {
                 .model
                 .tabs()
                 .iter()
-                .filter(|t| !is_extension_url(&t.url))
+                .filter(|t| agent_sees_tab(t))
                 .map(super::bridge::bridge_tab_info)
                 .collect();
             let tabs = state
@@ -1789,6 +2017,7 @@ impl Shared {
         self.emit_chip();
         self.emit_summarize_state();
         self.sync_home();
+        self.emit_bookmark_state();
     }
 
     /// The chat fills a new tab and steps aside once a page is there.
@@ -2780,6 +3009,718 @@ impl Shared {
         Ok(view)
     }
 
+    // ---- Lume page ----
+
+    fn lume_page_id(&self) -> Option<TabId> {
+        let state = self.0.lock().unwrap();
+        let (id, _) = state.lume_page?;
+        state.model.get(id).is_some_and(is_lume_tab).then_some(id)
+    }
+
+    fn eval_lume(&self, id: TabId, script: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                state
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.webview())
+            };
+            if let Some(wv) = wv {
+                use objc2_foundation::NSString;
+                unsafe {
+                    wv.evaluateJavaScript_completionHandler(&NSString::from_str(script), None);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let state = self.0.lock().unwrap();
+            if let Some(view) = state.pages.get(&id).and_then(|p| p.view.as_ref()) {
+                let _ = view.evaluate_script(script);
+            }
+        }
+    }
+
+    fn send_page_event_to(&self, id: TabId, event: &PageEvent) {
+        let valid = {
+            let state = self.0.lock().unwrap();
+            state.lume_page.map(|(tab, _)| tab) == Some(id)
+                && state.model.get(id).is_some_and(is_lume_tab)
+                && state.pages.get(&id).is_some_and(|p| p.view.is_some())
+        };
+        if !valid {
+            return;
+        }
+        let Ok(json) = serde_json::to_string(event) else {
+            return;
+        };
+        self.eval_lume(id, &format!("window.__lume_receive({json})"));
+    }
+
+    fn notify_lume_page(&self, event: &PageEvent) {
+        if let Some(id) = self.lume_page_id() {
+            self.send_page_event_to(id, event);
+        }
+    }
+
+    fn notify_history_changed(&self) {
+        self.notify_lume_page(&PageEvent::HistoryChanged);
+    }
+
+    fn send_page_settings_to_current(&self) {
+        let Some(id) = self.lume_page_id() else {
+            return;
+        };
+        let values = app_settings().clone();
+        let download_dir_shown = if values.download_dir.is_empty() {
+            dirs::download_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            values.download_dir.clone()
+        };
+        let extensions = extension_items();
+        let ext_sig = serde_json::to_string(&extensions).unwrap_or_default();
+        let agents = agent_items();
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.lume_page.map(|(tab, _)| tab) == Some(id) {
+                state.lume_ext_sig = Some(ext_sig);
+            }
+        }
+        self.send_page_event_to(
+            id,
+            &PageEvent::Settings {
+                values,
+                download_dir_shown,
+                extensions,
+                agents,
+            },
+        );
+    }
+
+    fn send_page_bookmarks_to_current(&self) {
+        let Some(id) = self.lume_page_id() else {
+            return;
+        };
+        let items = super::library::shared()
+            .bookmarks()
+            .into_iter()
+            .map(|b| BookmarkItem {
+                id: b.id,
+                parent: b.parent,
+                title: b.title,
+                url: b.url,
+            })
+            .collect();
+        self.send_page_event_to(id, &PageEvent::Bookmarks { items });
+    }
+
+    fn refresh_bookmarks(&self) {
+        self.send_page_bookmarks_to_current();
+        self.emit_bookmark_state();
+    }
+
+    fn build_page_downloads(&self) -> Vec<pages_ipc::DownloadItem> {
+        super::library::shared()
+            .downloads(500)
+            .into_iter()
+            .map(|item| {
+                let mut state = item.state;
+                let mut received = item.received;
+                let mut total = item.total;
+                if state == "running"
+                    && let Some((live_state, got, size)) = live_download(item.id)
+                {
+                    state = live_state.to_string();
+                    received = got;
+                    total = size;
+                }
+                state = page_download_state(&state, std::path::Path::new(&item.path).exists());
+                pages_ipc::DownloadItem {
+                    id: item.id,
+                    name: item.name,
+                    url: item.url,
+                    state,
+                    received,
+                    total,
+                    at: item.at,
+                }
+            })
+            .collect()
+    }
+
+    fn send_page_downloads_event(&self, force: bool) {
+        let Some(id) = self.lume_page_id() else {
+            return;
+        };
+        let items = self.build_page_downloads();
+        let event = PageEvent::Downloads { items };
+        let sig = serde_json::to_string(&event).unwrap_or_default();
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.lume_page.map(|(tab, _)| tab) != Some(id) {
+                return;
+            }
+            state.lume_downloads_at = Some(Instant::now());
+            if !force && state.lume_downloads_sig.as_ref() == Some(&sig) {
+                return;
+            }
+            state.lume_downloads_sig = Some(sig);
+        }
+        self.send_page_event_to(id, &event);
+    }
+
+    fn open_page_section(&self, section: Section) {
+        let private = self.0.lock().unwrap().kind == WindowKind::Private;
+        if private {
+            let target = NORMAL_WINDOWS.with(|list| {
+                let mut list = list.borrow_mut();
+                list.retain(|w| w.strong_count() > 0);
+                list.iter().find_map(|w| w.upgrade())
+            });
+            if let Some(arc) = target {
+                Shared(arc).open_page_section_normal(section);
+            }
+            return;
+        }
+        self.open_page_section_normal(section);
+    }
+
+    fn open_page_section_normal(&self, section: Section) {
+        let existing = {
+            let state = self.0.lock().unwrap();
+            state
+                .lume_page
+                .map(|(id, _)| id)
+                .filter(|id| state.model.get(*id).is_some_and(is_lume_tab))
+        };
+        if let Some(id) = existing {
+            {
+                let mut state = self.0.lock().unwrap();
+                state.lume_page = Some((id, section));
+                if let Some(tab) = state.model.get_mut(id) {
+                    tab.title = section_title(section);
+                }
+            }
+            if self.active_id() != Some(id) {
+                self.activate_tab(id);
+            } else {
+                self.emit_tabs();
+                self.emit_active();
+            }
+            self.send_page_event_to(id, &PageEvent::Section { name: section });
+            self.with_page(id, |view| {
+                let _ = view.focus();
+            });
+            return;
+        }
+        let Some(id) = self.spawn_lume_tab(section) else {
+            return;
+        };
+        self.with_page(id, |view| {
+            let _ = view.focus();
+        });
+    }
+
+    fn spawn_lume_tab(&self, section: Section) -> Option<TabId> {
+        let (window, size, id) = {
+            let mut state = self.0.lock().unwrap();
+            let id = state.model.open();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.lume_page = true;
+                tab.url = String::new();
+                tab.title = section_title(section);
+                tab.loading = false;
+            }
+            state.pages.insert(id, PageRuntime::default());
+            state.lume_page = Some((id, section));
+            state.lume_ext_sig = None;
+            state.lume_downloads_sig = None;
+            state.lume_downloads_at = None;
+            (state.window.clone(), state.size, id)
+        };
+        let window = window?;
+        match self.create_lume_page(&window, size, id, section) {
+            Ok(view) => {
+                let _ = view.set_visible(true);
+                self.attach_page_view(id, view);
+            }
+            Err(e) => {
+                self.log_create_error("failed to create Lume page webview", e);
+                let mut state = self.0.lock().unwrap();
+                state.pages.remove(&id);
+                state.model.close(id);
+                state.lume_page = None;
+                return None;
+            }
+        }
+        self.sync_visibility();
+        self.emit(&ChromeEvent::TabActivated { tab_id: id.0 });
+        self.emit_tabs();
+        self.emit_active();
+        self.mark_dirty();
+        Some(id)
+    }
+
+    fn create_lume_page(
+        &self,
+        window: &Window,
+        size: PhysicalSize<u32>,
+        id: TabId,
+        section: Section,
+    ) -> Result<WebView> {
+        let ipc = self.clone();
+        let (panel_open, panel_width, layout) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.panel_open,
+                state.panel_width,
+                state.effective_layout(),
+            )
+        };
+        let view = build_child(
+            WebViewBuilder::new()
+                .with_custom_protocol("lume".into(), chrome_protocol)
+                .with_url(lume_page_url(section))
+                .with_navigation_handler(|url| {
+                    url == "lume://chrome/pages.html"
+                        || url.starts_with("lume://chrome/pages.html#")
+                })
+                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                .with_ipc_handler(move |request: Request<String>| {
+                    if let Some(cmd) = pages_ipc::parse_command(request.body()) {
+                        ipc.handle_page_command(id, cmd);
+                    }
+                }),
+            window,
+            page_bounds_for(size, panel_open, panel_width, layout),
+        )?;
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let above = {
+                let state = self.0.lock().unwrap();
+                state
+                    .panel
+                    .as_ref()
+                    .or(state.chrome.as_ref())
+                    .map(|v| v.webview())
+            };
+            let page_wv = view.webview();
+            if let Some(above) = above
+                && let Some(parent) = unsafe { page_wv.superview() }
+            {
+                parent.addSubview_positioned_relativeTo(
+                    &page_wv,
+                    objc2_app_kit::NSWindowOrderingMode::Below,
+                    Some(&above),
+                );
+            }
+            set_webview_corner_radius(&view.webview(), CARD_RADIUS);
+            suppress_page_focus(&view.webview(), self.active_id() != Some(id));
+        }
+        self.order_panel();
+        Ok(view)
+    }
+
+    fn replace_lume_tab(&self, id: TabId, url: String) {
+        let (window, size) = {
+            let mut state = self.0.lock().unwrap();
+            let is_lume = state.model.get(id).is_some_and(is_lume_tab);
+            if !is_lume {
+                return;
+            }
+            if state.lume_page.map(|(tab, _)| tab) == Some(id) {
+                state.lume_page = None;
+            }
+            state.lume_ext_sig = None;
+            state.lume_downloads_sig = None;
+            state.lume_downloads_at = None;
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.lume_page = false;
+                tab.url = url.clone();
+                tab.secure = is_secure(&url);
+                tab.loading = true;
+            }
+            (state.window.clone(), state.size)
+        };
+        let Some(window) = window else { return };
+        match self.create_page(&window, size, id, None) {
+            Ok(view) => {
+                let _ = view.set_visible(true);
+                self.attach_page_view(id, view);
+                self.load_into(id, url, false);
+            }
+            Err(e) => {
+                self.log_create_error("failed to replace Lume page tab", e);
+            }
+        }
+    }
+
+    fn record_visit_if_allowed(&self, id: TabId, consume_skip: bool) {
+        let info = {
+            let mut state = self.0.lock().unwrap();
+            let kind = state.kind;
+            let Some(tab) = state.model.get(id) else {
+                return;
+            };
+            let user_tab = tab.owner.is_user();
+            let lume = is_lume_tab(tab);
+            let extension = is_extension_url(&tab.url);
+            let url = tab.url.clone();
+            let title = tab.title.clone();
+            let Some(page) = state.pages.get_mut(&id) else {
+                return;
+            };
+            let skip = page.history_skip;
+            if consume_skip {
+                page.history_skip = false;
+            }
+            let error_page =
+                page.showing_error || page.failed_url.as_ref().is_some_and(|u| !u.is_empty());
+            let facts = VisitFacts {
+                private: kind == WindowKind::Private,
+                user_tab,
+                lume_page: lume,
+                extension,
+                error_page,
+                became_download: page.became_download,
+                restored_or_woken: skip,
+            };
+            (facts, url, title)
+        };
+        if should_record_visit(info.0, &info.1) {
+            super::library::shared().visit(&info.1, &info.2);
+            self.notify_history_changed();
+        }
+    }
+
+    fn emit_bookmark_state(&self) {
+        let url = {
+            let state = self.0.lock().unwrap();
+            if state.kind == WindowKind::Private {
+                None
+            } else {
+                state
+                    .model
+                    .active_tab()
+                    .filter(|t| !is_lume_tab(t) && is_http_url(&t.url))
+                    .map(|t| t.url.clone())
+            }
+        };
+        let visible = url.is_some();
+        let bookmarked = url
+            .as_deref()
+            .is_some_and(|u| super::library::shared().bookmarked(u).is_some());
+        let next = (visible, bookmarked);
+        let should_send = {
+            let mut state = self.0.lock().unwrap();
+            if state.bookmark_sent == Some(next) {
+                false
+            } else {
+                state.bookmark_sent = Some(next);
+                true
+            }
+        };
+        if should_send {
+            self.emit(&ChromeEvent::BookmarkState {
+                visible,
+                bookmarked,
+            });
+        }
+    }
+
+    fn toggle_bookmark(&self) {
+        let info = {
+            let state = self.0.lock().unwrap();
+            if state.kind == WindowKind::Private {
+                return;
+            }
+            let Some(tab) = state.model.active_tab() else {
+                return;
+            };
+            if is_lume_tab(tab) || !is_http_url(&tab.url) {
+                return;
+            }
+            let title = if tab.title.trim().is_empty() {
+                tab.url.clone()
+            } else {
+                tab.title.clone()
+            };
+            (tab.url.clone(), title)
+        };
+        let (url, title) = info;
+        let library = super::library::shared();
+        if let Some(id) = library.bookmarked(&url) {
+            library.delete_bookmark(id);
+        } else {
+            library.save_bookmark(None, None, &title, Some(&url));
+        }
+        self.refresh_bookmarks();
+    }
+
+    fn handle_page_command(&self, id: TabId, cmd: PageCommand) {
+        let current = {
+            let state = self.0.lock().unwrap();
+            state.lume_page.map(|(tab, _)| tab) == Some(id)
+                && state.model.get(id).is_some_and(is_lume_tab)
+        };
+        if !current {
+            return;
+        }
+        match cmd {
+            PageCommand::Ready => {
+                let section = {
+                    let state = self.0.lock().unwrap();
+                    state
+                        .lume_page
+                        .filter(|(tab, _)| *tab == id)
+                        .map(|(_, section)| section)
+                        .unwrap_or(Section::History)
+                };
+                self.send_page_event_to(id, &PageEvent::Section { name: section });
+                self.send_page_settings_to_current();
+                self.send_page_bookmarks_to_current();
+                self.send_page_downloads_event(true);
+            }
+            PageCommand::Open { url, new_tab } => {
+                if !is_http_url(&url) {
+                    return;
+                }
+                let Ok(parsed) = url::Url::parse(&url) else {
+                    return;
+                };
+                let href = parsed.to_string();
+                if new_tab {
+                    if let Some(tab) = self.spawn_user_tab(false, "") {
+                        self.load_into(tab, href, false);
+                    }
+                } else {
+                    self.load_into(id, href, false);
+                }
+            }
+            PageCommand::HistoryQuery { query, before } => {
+                let rows = super::library::shared().history(&query, before, 101);
+                let more = rows.len() > 100;
+                let items = rows
+                    .into_iter()
+                    .take(100)
+                    .map(|h| pages_ipc::HistoryItem {
+                        id: h.id,
+                        url: h.url,
+                        title: h.title,
+                        at: h.at,
+                    })
+                    .collect();
+                self.send_page_event_to(
+                    id,
+                    &PageEvent::History {
+                        query,
+                        before,
+                        items,
+                        more,
+                    },
+                );
+            }
+            PageCommand::HistoryDelete { id: visit_id } => {
+                super::library::shared().delete_visit(visit_id);
+                self.notify_history_changed();
+            }
+            PageCommand::BookmarksGet => self.send_page_bookmarks_to_current(),
+            PageCommand::BookmarkSave {
+                id: bookmark_id,
+                parent,
+                title,
+                url,
+            } => {
+                super::library::shared().save_bookmark(bookmark_id, parent, &title, url.as_deref());
+                self.refresh_bookmarks();
+            }
+            PageCommand::BookmarkMove {
+                id: bookmark_id,
+                parent,
+                index,
+            } => {
+                super::library::shared().move_bookmark(bookmark_id, parent, index.max(0) as usize);
+                self.refresh_bookmarks();
+            }
+            PageCommand::BookmarkDelete { id: bookmark_id } => {
+                super::library::shared().delete_bookmark(bookmark_id);
+                self.refresh_bookmarks();
+            }
+            PageCommand::BookmarksImport => {
+                let path = dirs::home_dir()
+                    .map(|h| h.join("Library/Application Support/Comet/Default/Bookmarks"));
+                let event = match path {
+                    Some(path) if path.exists() => {
+                        match super::library::shared().import_chromium(&path) {
+                            Ok(added) => {
+                                self.refresh_bookmarks();
+                                PageEvent::ImportDone { added, error: None }
+                            }
+                            Err(e) => {
+                                tracing::warn!("bookmarks import: {e}");
+                                PageEvent::ImportDone {
+                                    added: 0,
+                                    error: Some(tr("Comet bookmarks file is not valid.").into()),
+                                }
+                            }
+                        }
+                    }
+                    _ => PageEvent::ImportDone {
+                        added: 0,
+                        error: Some(tr("Comet bookmarks file not found.").into()),
+                    },
+                };
+                self.send_page_event_to(id, &event);
+            }
+            PageCommand::DownloadAction { id: dl_id, action } => {
+                match action {
+                    DownloadAction::Open => {
+                        if let Some(path) = super::library::shared().download_path(dl_id) {
+                            let path = std::path::PathBuf::from(path);
+                            if path.exists() {
+                                open_download_path(&path);
+                            }
+                        }
+                    }
+                    DownloadAction::Reveal => {
+                        if let Some(path) = super::library::shared().download_path(dl_id) {
+                            let path = std::path::PathBuf::from(path);
+                            if path.exists() {
+                                reveal_download_path(&path);
+                            }
+                        }
+                    }
+                    DownloadAction::Cancel => cancel_download(dl_id),
+                    DownloadAction::Remove => super::library::shared().remove_download(dl_id),
+                }
+                self.send_page_downloads_event(true);
+            }
+            PageCommand::DownloadsClear => {
+                super::library::shared().clear_finished_downloads();
+                self.send_page_downloads_event(true);
+            }
+            PageCommand::SettingsSet { key, value } => {
+                let snapshot = {
+                    let mut settings = app_settings();
+                    settings.set(&key, value);
+                    settings.clone()
+                };
+                save_app_settings(&snapshot);
+                self.send_page_settings_to_current();
+            }
+            PageCommand::ExtensionSet { id: ext_id, on } => {
+                #[cfg(target_os = "macos")]
+                if let Some((known, name)) = super::extensions::KNOWN
+                    .iter()
+                    .find(|(known, _)| *known == ext_id.as_str())
+                {
+                    if on {
+                        self.confirm_extension(known, name);
+                    } else {
+                        super::extensions::turn_off(known);
+                    }
+                    self.send_page_settings_to_current();
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = (ext_id, on);
+            }
+            PageCommand::ChooseDownloadDir => {
+                tracing::debug!("pages: choose_download_dir (part B)");
+            }
+            PageCommand::SitesGet => {
+                tracing::debug!("pages: sites_get (part B)");
+            }
+            PageCommand::SiteDelete { site } => {
+                tracing::debug!(?site, "pages: site_delete (part B)");
+            }
+            PageCommand::ClearData { what, period } => {
+                tracing::debug!(?what, ?period, "pages: clear_data (part B)");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn confirm_extension(&self, id: &'static str, name: &str) {
+        use block2::RcBlock;
+        use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
+        use objc2_foundation::NSString;
+        use tao::platform::macos::WindowExtMacOS;
+        let window = self.0.lock().unwrap().window.clone();
+        let Some(window) = window else {
+            super::extensions::turn_on(id);
+            return;
+        };
+        let ns_ptr = window.ns_window() as *const NSWindow;
+        if ns_ptr.is_null() {
+            super::extensions::turn_on(id);
+            return;
+        }
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let ns_window: &NSWindow = unsafe { &*ns_ptr };
+        let named = [("name", name)];
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&trf("Turn on {name}?", &named)));
+        alert.setInformativeText(&NSString::from_str(&trf(
+            "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",
+            &named,
+        )));
+        alert.addButtonWithTitle(&NSString::from_str(tr("Turn on")));
+        alert.addButtonWithTitle(&NSString::from_str(tr("Cancel")));
+        let shown = alert.clone();
+        let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+            let _ = &shown;
+            if response == NSAlertFirstButtonReturn {
+                super::extensions::turn_on(id);
+            }
+        });
+        alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
+    }
+
+    fn poll_lume_page(&self) {
+        let agents_changed = agents_updated();
+        let Some(id) = self.lume_page_id() else {
+            return;
+        };
+        if agents_changed {
+            self.send_page_settings_to_current();
+        }
+        let extensions = extension_items();
+        let ext_sig = serde_json::to_string(&extensions).unwrap_or_default();
+        let ext_changed = {
+            let mut state = self.0.lock().unwrap();
+            if state.lume_page.map(|(tab, _)| tab) != Some(id) {
+                return;
+            }
+            if state.lume_ext_sig.as_ref() == Some(&ext_sig) {
+                false
+            } else {
+                state.lume_ext_sig = Some(ext_sig);
+                true
+            }
+        };
+        if ext_changed {
+            self.send_page_settings_to_current();
+        }
+        let due = {
+            let state = self.0.lock().unwrap();
+            state
+                .lume_downloads_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        };
+        if due {
+            self.send_page_downloads_event(false);
+        }
+    }
+
     /// Store a newly built page webview and watch its HTML/video fullscreen state.
     fn attach_page_view(&self, id: TabId, view: WebView) {
         #[cfg(target_os = "macos")]
@@ -3037,6 +3978,12 @@ impl Shared {
             let mut state = self.0.lock().unwrap();
             if state.model.get(id).is_none() {
                 return;
+            }
+            if state.lume_page.map(|(tab, _)| tab) == Some(id) {
+                state.lume_page = None;
+                state.lume_ext_sig = None;
+                state.lume_downloads_sig = None;
+                state.lume_downloads_at = None;
             }
             state.pages.remove(&id);
             state.model.close(id)
@@ -3349,6 +4296,17 @@ impl Shared {
     /// `from_cache`: wake path — reuse cached document and subresources so a
     /// slept tab paints without waiting on the network (busy links made it seconds).
     fn load_into(&self, id: TabId, url: String, from_cache: bool) {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .model
+            .get(id)
+            .is_some_and(is_lume_tab)
+        {
+            self.replace_lume_tab(id, url);
+            return;
+        }
         let is_active = self.active_id() == Some(id);
         if !self.mark_loading(id, &url) {
             return;
@@ -3506,8 +4464,12 @@ impl Shared {
     fn on_started(&self, id: TabId, url: &str) {
         {
             let mut state = self.0.lock().unwrap();
+            let lume = state.model.get(id).is_some_and(is_lume_tab);
             if let Some(page) = state.pages.get_mut(&id) {
                 page.committed = true;
+            }
+            if lume {
+                return;
             }
             // Page-initiated navigations reset host nav state here;
             // the error document never clears a failure (see js.rs).
@@ -3517,6 +4479,30 @@ impl Shared {
 
     fn on_finished(&self, id: TabId) {
         let is_active = self.active_id() == Some(id);
+        let lume = self
+            .0
+            .lock()
+            .unwrap()
+            .model
+            .get(id)
+            .is_some_and(is_lume_tab);
+        if lume {
+            {
+                let mut state = self.0.lock().unwrap();
+                let Some(tab) = state.model.get_mut(id) else {
+                    return;
+                };
+                tab.loading = false;
+                if let Some(page) = state.pages.get_mut(&id) {
+                    page.load_started = None;
+                }
+            }
+            self.emit_tabs();
+            if is_active {
+                self.emit_active();
+            }
+            return;
+        }
         {
             let mut state = self.0.lock().unwrap();
             let page = state.pages.get(&id);
@@ -3551,6 +4537,7 @@ impl Shared {
                 .driver_shared
                 .note_finished(id, &finished_url, back, forward);
         }
+        self.record_visit_if_allowed(id, true);
         self.emit_tabs();
         if is_active {
             self.emit_active();
@@ -3576,16 +4563,35 @@ impl Shared {
         if title.is_empty() {
             return;
         }
-        {
+        let title_url = {
             let mut state = self.0.lock().unwrap();
+            if state.model.get(id).is_some_and(is_lume_tab) {
+                return;
+            }
+            let normal = state.kind == WindowKind::Normal;
+            let page_ok = state.pages.get(&id).is_none_or(|p| {
+                !p.showing_error && p.failed_url.as_ref().is_none_or(|u| u.is_empty())
+            });
             let Some(tab) = state.model.get_mut(id) else {
                 return;
             };
             tab.title = title.clone();
-        }
+            let record = normal
+                && tab.owner.is_user()
+                && !is_extension_url(&tab.url)
+                && is_http_url(&tab.url)
+                && page_ok;
+            record.then(|| tab.url.clone())
+        };
         self.emit_tabs();
         if self.active_id() == Some(id) {
-            self.emit(&ChromeEvent::TitleChanged { title });
+            self.emit(&ChromeEvent::TitleChanged {
+                title: title.clone(),
+            });
+        }
+        if let Some(url) = title_url {
+            super::library::shared().set_title(&url, &title);
+            self.notify_history_changed();
         }
         self.mark_dirty();
     }
@@ -3671,7 +4677,7 @@ impl Shared {
         let Some(tab) = state.model.get_mut(id) else {
             return;
         };
-        if tab.sleeping {
+        if tab.sleeping || is_lume_tab(tab) {
             return;
         }
         tab.mark_sleeping();
@@ -3752,6 +4758,9 @@ impl Shared {
                 .get(id)
                 .map(|t| (t.title.clone(), t.favicon.clone()));
             self.load_into(id, url, true);
+            if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+                page.history_skip = true;
+            }
             if let Some((title, favicon)) = saved
                 && let Some(tab) = self.0.lock().unwrap().model.get_mut(id)
             {
@@ -4688,8 +5697,18 @@ impl Shared {
     ) -> Vec<crate::acp::client::MentionedTab> {
         mentions
             .into_iter()
-            .map(|m| {
+            .filter_map(|m| {
                 let id = TabId(m.id);
+                if self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .model
+                    .get(id)
+                    .is_some_and(is_lume_tab)
+                {
+                    return None;
+                }
                 self.wake_tab(id);
                 let mut state = self.0.lock().unwrap();
                 let page = state.model.get_mut(id).map(|tab| {
@@ -4697,11 +5716,11 @@ impl Shared {
                     tab.last_active_at = Instant::now();
                     (tab.title.clone(), tab.url.clone())
                 });
-                crate::acp::client::MentionedTab {
+                Some(crate::acp::client::MentionedTab {
                     label: m.label,
                     id,
                     page,
-                }
+                })
             })
             .collect()
     }
@@ -4711,7 +5730,7 @@ impl Shared {
         let (private, hub, socket, runtime, context) = {
             let state = self.0.lock().unwrap();
             let context = match state.model.active_tab() {
-                Some(tab) if tab.url.is_empty() || tab.url == "about:blank" => {
+                Some(tab) if tab.url.is_empty() || tab.url == "about:blank" || is_lume_tab(tab) => {
                     ActiveTabContext::NewTab
                 }
                 Some(tab) => ActiveTabContext::Normal {
@@ -4850,7 +5869,7 @@ impl Shared {
     /// Why Summarize is disabled right now (None = enabled), host-side
     /// from tab kind/load/error + running state. Exact UI-SPEC copy.
     fn summarize_reason(&self) -> Option<String> {
-        let (private, url, loading, failed, running) = {
+        let (private, url, loading, failed, running, lume) = {
             let state = self.0.lock().unwrap();
             let tab = state.model.active_tab();
             (
@@ -4865,8 +5884,12 @@ impl Shared {
                         .is_some_and(|u| !u.is_empty())
                 }),
                 state.acp_runs.running(),
+                tab.is_some_and(is_lume_tab),
             )
         };
+        if lume {
+            return Some(tr("The Lume page is not shared with the agent").into());
+        }
         summarize_reason_for(private, url.as_deref(), loading, failed, running)
     }
 
@@ -4889,7 +5912,7 @@ impl Shared {
                 .model
                 .tabs()
                 .iter()
-                .filter(|t| t.owner.is_user())
+                .filter(|t| t.owner.is_user() && !is_lume_tab(t))
                 .filter_map(|t| {
                     let page = state.pages.get(&t.id)?;
                     let view = page.view.as_ref().filter(|_| page.extensions)?.webview();
@@ -5057,6 +6080,8 @@ impl Shared {
             if let Some(page) = state.pages.get_mut(&id) {
                 page.load_started = None;
                 page.committed = true;
+                page.became_download = true;
+                page.history_skip = true;
             }
             state.driver_shared.note_load_failed(id);
         }
@@ -5099,13 +6124,17 @@ impl Shared {
     /// a private window (no chip exists there).
     fn chip_label(&self) -> Option<String> {
         let state = self.0.lock().unwrap();
-        let owned = state.model.active_tab().map(|t| {
-            (
-                t.title.clone(),
-                t.url.clone(),
-                state.pages.get(&t.id).and_then(|p| p.failed_url.clone()),
-            )
-        });
+        let owned = state
+            .model
+            .active_tab()
+            .filter(|t| !is_lume_tab(t))
+            .map(|t| {
+                (
+                    t.title.clone(),
+                    t.url.clone(),
+                    state.pages.get(&t.id).and_then(|p| p.failed_url.clone()),
+                )
+            });
         chip_label_for(
             state.kind == WindowKind::Private,
             owned
@@ -5719,6 +6748,7 @@ impl Shared {
         match cmd {
             // Events emitted before chrome.js ran were dropped: resend all state.
             ChromeCommand::Ready => {
+                self.0.lock().unwrap().bookmark_sent = None;
                 self.emit_tabs();
                 self.emit_active();
                 self.emit_external_access();
@@ -5857,6 +6887,10 @@ impl Shared {
             ChromeCommand::DragWindow => self.drag_window(),
             ChromeCommand::TitlebarDoubleClick => self.titlebar_double_click(),
             ChromeCommand::ToggleTabLayout => self.toggle_tab_layout(),
+            ChromeCommand::ToggleBookmark => self.toggle_bookmark(),
+            ChromeCommand::OpenHistory => self.open_page_section(Section::History),
+            ChromeCommand::OpenDownloads => self.open_page_section(Section::Downloads),
+            ChromeCommand::OpenSettings => self.open_page_section(Section::Settings),
         }
     }
 
@@ -5910,6 +6944,10 @@ impl Shared {
             ShortcutAction::SummarizeThisPage => self.request_summary(true),
             ShortcutAction::ToggleAgentChat => self.toggle_panel_from(None, PanelOpener::Shortcut),
             ShortcutAction::ToggleTabLayout => self.toggle_tab_layout(),
+            ShortcutAction::ToggleBookmark => self.toggle_bookmark(),
+            ShortcutAction::OpenHistory => self.open_page_section(Section::History),
+            ShortcutAction::OpenDownloads => self.open_page_section(Section::Downloads),
+            ShortcutAction::OpenSettings => self.open_page_section(Section::Settings),
         }
     }
 
@@ -6151,6 +7189,9 @@ impl Shared {
                     } else {
                         match state.model.get(p.cmd.tab) {
                             None => Some(super::driver::DriverError::TabNotFound),
+                            Some(t) if !agent_may_drive(t) => {
+                                Some(super::driver::DriverError::TabNotFound)
+                            }
                             Some(t) if ctx.no_wake && t.owner.is_user() && t.sleeping => {
                                 Some(super::driver::DriverError::TabAsleep)
                             }
@@ -6188,6 +7229,7 @@ impl Shared {
                 let state = self.0.lock().unwrap();
                 match state.model.get(tab) {
                     None => (false, false, false, false),
+                    Some(t) if !agent_may_drive(t) => (false, false, false, false),
                     Some(t) => (
                         true,
                         t.sleeping,
@@ -6279,8 +7321,19 @@ impl Shared {
                     }
                 }
                 Some(super::driver::js::TabCmd::CloseTab { tab }) => {
-                    self.close_tab(*tab);
-                    Ok("ok".to_string())
+                    let allowed = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .model
+                        .get(*tab)
+                        .is_some_and(agent_may_drive);
+                    if allowed {
+                        self.close_tab(*tab);
+                        Ok("ok".to_string())
+                    } else {
+                        Err(super::driver::DriverError::TabNotFound)
+                    }
                 }
                 #[cfg(debug_assertions)]
                 Some(super::driver::js::TabCmd::Open) => {
@@ -6297,8 +7350,19 @@ impl Shared {
                 }
                 #[cfg(debug_assertions)]
                 Some(super::driver::js::TabCmd::Activate(id)) => {
-                    self.activate_tab(*id);
-                    Ok("ok".to_string())
+                    let allowed = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .model
+                        .get(*id)
+                        .is_some_and(agent_may_drive);
+                    if allowed {
+                        self.activate_tab(*id);
+                        Ok("ok".to_string())
+                    } else {
+                        Err(super::driver::DriverError::TabNotFound)
+                    }
                 }
                 None => Err(super::driver::DriverError::TabNotFound),
             };
@@ -6420,6 +7484,7 @@ impl Shared {
             self.close_page_closed_tabs();
             self.run_downloads();
         }
+        self.poll_lume_page();
         self.run_driver_commands();
         #[cfg(debug_assertions)]
         if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {
@@ -6441,14 +7506,19 @@ impl Shared {
         self.sweep_sleep_eligible();
         let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
         for id in tab_ids {
-            let (failed, moved) = {
+            let (failed, moved, moved_url) = {
                 let mut s = self.0.lock().unwrap();
                 let loading = s.model.get(id).is_some_and(|t| t.loading);
+                let lume = s.model.get(id).is_some_and(is_lume_tab);
+                let old_url = s.model.get(id).map(|t| t.url.clone());
                 let Some(page) = s.pages.get_mut(&id) else {
                     continue;
                 };
-                let failed =
-                    loading && !page.committed && page.load_started.is_some() && load_ended(page);
+                let failed = !lume
+                    && loading
+                    && !page.committed
+                    && page.load_started.is_some()
+                    && load_ended(page);
                 // TOOL-04: keep driver history bounds fresh across
                 // same-document moves (no Finished event fires there).
                 let bounds = page.view.as_ref().map(|view| {
@@ -6461,26 +7531,35 @@ impl Shared {
                 let live_url = page
                     .view
                     .as_ref()
-                    .filter(|_| !page.showing_error)
+                    .filter(|_| !page.showing_error && !lume)
                     .and_then(settled_url);
                 if let Some((back, forward)) = bounds {
                     s.driver_shared.note_history_bounds(id, back, forward);
                 }
                 // Sites like YouTube change page without a load, so the
                 // Back button and address follow the live view here.
+                let mut moved_url = false;
                 let moved = !failed
                     && live_url.is_some_and(|url| {
+                        let changed_url = old_url.as_deref() != Some(url.as_str());
                         s.model.get_mut(id).is_some_and(|tab| {
                             let (back, forward) = bounds.unwrap_or_default();
-                            tab.follow_live(url, back, forward)
+                            let changed = tab.follow_live(url, back, forward);
+                            if changed {
+                                moved_url = changed_url;
+                            }
+                            changed
                         })
                     });
-                (failed, moved)
+                (failed, moved, moved_url)
             };
             if failed {
                 self.fail(id);
             }
             if moved {
+                if moved_url {
+                    self.record_visit_if_allowed(id, false);
+                }
                 self.emit_tabs();
                 if self.active_id() == Some(id) {
                     self.emit_active();
@@ -6531,6 +7610,39 @@ impl Shared {
         let mut state = self.0.lock().unwrap();
         std::mem::replace(&mut state.close_requested, false)
     }
+}
+
+fn live_download(id: i64) -> Option<(&'static str, i64, Option<i64>)> {
+    #[cfg(target_os = "macos")]
+    {
+        super::downloads::live(id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+fn open_download_path(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    super::downloads::open_path(path);
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+fn reveal_download_path(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    super::downloads::reveal_path(path);
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+fn cancel_download(id: i64) {
+    #[cfg(target_os = "macos")]
+    super::downloads::cancel_download(id);
+    #[cfg(not(target_os = "macos"))]
+    let _ = id;
 }
 
 #[cfg(target_os = "macos")]
@@ -6629,6 +7741,12 @@ fn chrome_protocol(_id: wry::WebViewId, request: Request<Vec<u8>>) -> Response<C
         (PANEL_JS, "text/javascript")
     } else if path.ends_with("panel.html") {
         (PANEL_HTML, "text/html")
+    } else if path.ends_with("pages.css") {
+        (PAGES_CSS, "text/css")
+    } else if path.ends_with("pages.js") {
+        (PAGES_JS, "text/javascript")
+    } else if path.ends_with("pages.html") {
+        (PAGES_HTML, "text/html")
     } else if path.ends_with("chrome.css") {
         (CHROME_CSS, "text/css")
     } else if path.ends_with("chrome.js") {
@@ -6963,6 +8081,14 @@ impl BrowserWindow {
             writer_tx,
             runtime,
         );
+        drop(app_settings());
+        if kind == WindowKind::Normal {
+            NORMAL_WINDOWS.with(|list| {
+                let mut list = list.borrow_mut();
+                list.retain(|w| w.strong_count() > 0);
+                list.push(Arc::downgrade(&shared.0));
+            });
+        }
 
         let ipc = shared.clone();
         let chrome = build_child(
@@ -7207,20 +8333,7 @@ impl BrowserWindow {
     /// Ask before an extension is downloaded and turned on.
     #[cfg(target_os = "macos")]
     pub fn confirm_extension(&self, id: &'static str, name: &str) {
-        let name = [("name", name)];
-        self.sheet(
-            &trf("Turn on {name}?", &name),
-            &trf(
-                "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",
-                &name,
-            ),
-            &[tr("Turn on"), tr("Cancel")],
-            move |yes| {
-                if yes {
-                    super::extensions::turn_on(id);
-                }
-            },
-        );
+        self.shared.confirm_extension(id, name);
     }
 
     #[cfg(target_os = "macos")]
@@ -8023,5 +9136,120 @@ mod tests {
                 "case '{name}' failed"
             );
         }
+    }
+
+    #[test]
+    fn visit_rule_matrix_and_private_window_never_records() {
+        let normal = VisitFacts {
+            private: false,
+            user_tab: true,
+            lume_page: false,
+            extension: false,
+            error_page: false,
+            became_download: false,
+            restored_or_woken: false,
+        };
+        assert!(should_record_visit(normal, "https://example.com/a"));
+        assert!(should_record_visit(normal, "http://example.com/a"));
+        for url in [
+            "file:///tmp/x",
+            "about:blank",
+            "javascript:void(0)",
+            "lume://chrome/pages.html",
+            "",
+        ] {
+            assert!(!should_record_visit(normal, url), "url={url}");
+        }
+        let blocked = [
+            VisitFacts {
+                private: true,
+                ..normal
+            },
+            VisitFacts {
+                user_tab: false,
+                ..normal
+            },
+            VisitFacts {
+                lume_page: true,
+                ..normal
+            },
+            VisitFacts {
+                extension: true,
+                ..normal
+            },
+            VisitFacts {
+                error_page: true,
+                ..normal
+            },
+            VisitFacts {
+                became_download: true,
+                ..normal
+            },
+            VisitFacts {
+                restored_or_woken: true,
+                ..normal
+            },
+        ];
+        for facts in blocked {
+            assert!(
+                !should_record_visit(facts, "https://example.com/a"),
+                "{facts:?}"
+            );
+        }
+        // The private window rule alone keeps every address out.
+        assert!(!should_record_visit(
+            VisitFacts {
+                private: true,
+                ..normal
+            },
+            "https://private.example/"
+        ));
+    }
+
+    #[test]
+    fn lume_page_tab_record_is_authoritative_and_hidden_from_agent_and_session() {
+        use super::super::tabs::{TabOwner, TabState};
+        let mut lume = TabState::new(TabId(7));
+        lume.lume_page = true;
+        lume.title = "History".into();
+        assert!(is_lume_tab(&lume));
+        assert!(!agent_sees_tab(&lume));
+        assert!(!agent_may_drive(&lume));
+        assert!(!session_tab_allowed(&lume));
+        assert!(mention_tabs(&[lume.clone()]).is_empty());
+        let mut user = TabState::new(TabId(8));
+        user.url = "https://example.com/".into();
+        assert!(agent_sees_tab(&user));
+        assert!(agent_may_drive(&user));
+        assert!(session_tab_allowed(&user));
+        // A URL that merely looks like the Lume page is not the record.
+        let mut fake = TabState::new(TabId(9));
+        fake.url = "lume://chrome/pages.html#history".into();
+        assert!(!is_lume_tab(&fake));
+        // A real record with a blank address still wins.
+        let mut blank_lume = TabState::new(TabId(10));
+        blank_lume.lume_page = true;
+        blank_lume.url = String::new();
+        assert!(is_lume_tab(&blank_lume));
+        assert!(!agent_may_drive(&blank_lume));
+
+        let mut agent = TabState::new(TabId(11));
+        agent.owner = TabOwner::Agent(3);
+        agent.url = "https://agent.example/".into();
+        let tabs = vec![user.clone(), lume.clone(), agent];
+        let kept: Vec<u64> = Shared::persisted_tabs(&tabs)
+            .iter()
+            .map(|t| t.id.0)
+            .collect();
+        assert_eq!(kept, vec![8]);
+    }
+
+    #[test]
+    fn missing_state_only_for_finished_files_that_are_gone() {
+        assert_eq!(page_download_state("done", true), "done");
+        assert_eq!(page_download_state("done", false), "missing");
+        assert_eq!(page_download_state("failed", false), "failed");
+        assert_eq!(page_download_state("cancelled", false), "cancelled");
+        assert_eq!(page_download_state("running", false), "running");
     }
 }

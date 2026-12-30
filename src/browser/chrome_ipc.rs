@@ -66,6 +66,11 @@ pub enum ChromeCommand {
     TitlebarDoubleClick,
     /// Switch between tabs on top and tabs in the side column.
     ToggleTabLayout,
+    /// Star button click or ⌘D: add or remove the active page's bookmark.
+    ToggleBookmark,
+    OpenHistory,
+    OpenDownloads,
+    OpenSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +180,12 @@ pub enum ChromeEvent {
         running: usize,
         progress: Option<f64>,
     },
+    /// Address-bar star: hidden when the tab has no http/https page or in
+    /// a private window; sent only when the state changes.
+    BookmarkState {
+        visible: bool,
+        bookmarked: bool,
+    },
     /// Buttons of the extensions that are on.
     #[cfg(target_os = "macos")]
     ExtensionsChanged {
@@ -266,5 +277,14 @@ mod tests {
         );
         let json = serde_json::to_string(&ChromeEvent::LayoutChanged { side: true }).unwrap();
         assert_eq!(json, r#"{"type":"layout_changed","side":true}"#);
+        let json = serde_json::to_string(&ChromeEvent::BookmarkState {
+            visible: true,
+            bookmarked: false,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"bookmark_state","visible":true,"bookmarked":false}"#
+        );
     }
 }

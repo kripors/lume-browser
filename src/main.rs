@@ -49,6 +49,10 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
         ShortcutAction::ZoomIn => (Modifiers::META, Code::Equal),
         ShortcutAction::ZoomOut => (Modifiers::META, Code::Minus),
         ShortcutAction::ActualSize => (Modifiers::META, Code::Digit0),
+        ShortcutAction::ToggleBookmark => (Modifiers::META, Code::KeyD),
+        ShortcutAction::OpenHistory => (Modifiers::META, Code::KeyY),
+        ShortcutAction::OpenDownloads => (Modifiers::META | Modifiers::SHIFT, Code::KeyJ),
+        ShortcutAction::OpenSettings => (Modifiers::META, Code::Comma),
         ShortcutAction::NewPrivateWindow => (Modifiers::META | Modifiers::SHIFT, Code::KeyN),
         ShortcutAction::ToggleCheatSheet => (Modifiers::META, Code::Slash),
         ShortcutAction::SummarizeThisPage => (Modifiers::META | Modifiers::SHIFT, Code::KeyS),
@@ -173,6 +177,10 @@ fn shortcut_key(code: KeyCode, shift: bool) -> Option<char> {
         KeyCode::KeyL => 'l',
         KeyCode::KeyR => 'r',
         KeyCode::KeyN => 'n',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyJ => 'j',
+        KeyCode::Comma => ',',
         KeyCode::Digit1 => '1',
         KeyCode::Digit2 => '2',
         KeyCode::Digit3 => '3',
@@ -565,7 +573,17 @@ fn main() -> Result<()> {
                     }
                     #[cfg(target_os = "macos")]
                     if let Some(what) = ev.id.0.strip_prefix(browser::downloads::MENU_PREFIX) {
-                        browser::downloads::menu_action(what);
+                        if what == "all:0" {
+                            if let Some(win) = windows
+                                .iter()
+                                .find(|w| w.is_focused())
+                                .or_else(|| windows.last())
+                            {
+                                win.execute_action(ShortcutAction::OpenDownloads);
+                            }
+                        } else {
+                            browser::downloads::menu_action(what);
+                        }
                         continue;
                     }
                     #[cfg(target_os = "macos")]

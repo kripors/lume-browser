@@ -70,6 +70,9 @@ pub struct TabState {
     pub favicon_bytes: Vec<u8>,
     /// Created by an external agent: user input takes it over (D-11).
     pub external: bool,
+    /// Lume's own page tab, set by the host when it creates it. Never
+    /// inferred from a URL a page could name.
+    pub lume_page: bool,
 }
 
 impl TabState {
@@ -91,6 +94,7 @@ impl TabState {
             favicon_bytes: Vec::new(),
             owner: TabOwner::User,
             external: false,
+            lume_page: false,
         }
     }
 

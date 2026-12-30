@@ -732,6 +732,24 @@ const PT: &[(&str, &str)] = &[
         "Não foi possível importar do Comet: {error}",
     ),
     ("Remove site", "Remover site"),
+    ("Bookmark This Page", "Favoritar Esta Página"),
+    ("Bookmark this page", "Favoritar esta página"),
+    ("Bookmark this page (⌘D)", "Favoritar esta página (⌘D)"),
+    ("Remove bookmark", "Remover favorito"),
+    ("Remove bookmark (⌘D)", "Remover favorito (⌘D)"),
+    (
+        "The Lume page is not shared with the agent",
+        "A página do Lume não é compartilhada com o agente",
+    ),
+    ("Show All Downloads", "Mostrar Todos os Downloads"),
+    (
+        "Comet bookmarks file not found.",
+        "Arquivo de favoritos do Comet não encontrado.",
+    ),
+    (
+        "Comet bookmarks file is not valid.",
+        "Arquivo de favoritos do Comet inválido.",
+    ),
 ];
 
 #[cfg(test)]

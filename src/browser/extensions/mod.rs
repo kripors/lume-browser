@@ -95,6 +95,7 @@ thread_local! {
 
 /// Results of the installs, for the main loop.
 static READY: Mutex<Vec<(&str, PathBuf)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 static FAILED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 
 // ---- what WebKit asks about tabs and the window ----
@@ -549,6 +550,8 @@ pub fn is_on(id: &str) -> bool {
 /// Download if needed, then load. Failures land in `take_failures`.
 pub fn turn_on(id: &'static str) {
     let Some(root) = install::root() else { return };
+    PENDING.lock().unwrap().push(id);
+    wake();
     std::thread::spawn(move || {
         match install::install_latest(&root, id) {
             Ok(dir) => READY.lock().unwrap().push((id, dir)),
@@ -557,8 +560,14 @@ pub fn turn_on(id: &'static str) {
                 FAILED.lock().unwrap().push(id);
             }
         }
+        PENDING.lock().unwrap().retain(|p| *p != id);
         wake();
     });
+}
+
+pub fn is_busy(id: &str) -> bool {
+    let pending = PENDING.lock().unwrap().contains(&id);
+    pending || READY.lock().unwrap().iter().any(|(rid, _)| *rid == id)
 }
 
 /// Load what `turn_on` downloaded. The window calls it right after `sync`:

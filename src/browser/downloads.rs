@@ -363,6 +363,10 @@ fn end(download: &WKDownload, state: State) {
     }
 }
 
+pub fn cancel_download(id: i64) {
+    cancel(id);
+}
+
 fn cancel(id: i64) {
     let download = LIST.with_borrow(|list| {
         list.iter()
@@ -448,6 +452,18 @@ fn overall(sizes: &[(i64, Option<i64>)]) -> Option<f64> {
     (total > 0).then(|| (got as f64 / total as f64 * 100.0).floor() / 100.0)
 }
 
+/// Live state and bytes of a download owned by this run, by library id.
+pub fn live(id: i64) -> Option<(&'static str, i64, Option<i64>)> {
+    let found = LIST.with_borrow(|list| {
+        list.iter()
+            .find(|e| e.id == id && e.state != State::Waiting)
+            .map(|e| (e.state, e.download.clone()))
+    });
+    let (state, download) = found?;
+    let (received, total) = progress(&download);
+    Some((state.name(), received, total))
+}
+
 /// The list under the toolbar button.
 pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool, private: bool) {
     // The menu runs its own event loop, so it opens after this event ends.
@@ -496,6 +512,12 @@ pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool, priva
         }
         let _ = menu.append(&muda::PredefinedMenuItem::separator());
         let _ = menu.append(&muda::MenuItem::with_id(
+            format!("{MENU_PREFIX}all:0"),
+            tr("Show All Downloads"),
+            true,
+            None,
+        ));
+        let _ = menu.append(&muda::MenuItem::with_id(
             format!("{MENU_PREFIX}folder:0"),
             tr("Open Downloads Folder"),
             true,
@@ -538,9 +560,17 @@ pub fn menu_action(what: &str) {
     }
 }
 
+pub fn open_path(path: &Path) {
+    open(path);
+}
+
 fn open(path: &Path) {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     NSWorkspace::sharedWorkspace().openURL(&url);
+}
+
+pub fn reveal_path(path: &Path) {
+    reveal(path);
 }
 
 fn reveal(path: &Path) {
@@ -562,6 +592,8 @@ fn keep_time() {
         if !busy {
             unsafe { timer.as_ref() }.invalidate();
             TIMER.set(None);
+        } else if let Some(proxy) = super::window::LOOP_PROXY.get() {
+            let _ = proxy.send_event(());
         }
     });
     let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, true, &tick) };

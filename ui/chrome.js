@@ -17,6 +17,7 @@ const searchIcon = $("search-icon");
 const lockIcon = $("lock-icon");
 const notSecure = $("not-secure-label");
 const zoomBtn = $("zoom-indicator");
+const bookmarkBtn = $("bookmark-btn");
 const privatePill = $("private-pill");
 const externalPill = $("external-pill");
 const chatBtn = $("chat-btn");
@@ -447,6 +448,16 @@ window.__lume_receive = (event) => {
       panelWaiting = !!event.waiting;
       applyPanelWaiting();
       break;
+    case "bookmark_state": {
+      if (bookmarkBtn) {
+        bookmarkBtn.hidden = !event.visible;
+        const on = !!event.bookmarked;
+        bookmarkBtn.setAttribute("aria-pressed", on ? "true" : "false");
+        bookmarkBtn.setAttribute("aria-label", tr(on ? "Remove bookmark" : "Bookmark this page"));
+        bookmarkBtn.title = tr(on ? "Remove bookmark (⌘D)" : "Bookmark this page (⌘D)");
+      }
+      break;
+    }
     case "downloads_state": {
       const percent = event.progress == null ? null : Math.floor(event.progress * 100);
       const text = !event.running ? tr("Downloads")
@@ -561,9 +572,10 @@ if (summarizeBtn) {
   });
 }
 // The address bar keeps its focus, so closing the panel or switching layout can stay there.
-for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, downloadsBtn]) {
+for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, downloadsBtn, bookmarkBtn]) {
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
+if (bookmarkBtn) bookmarkBtn.addEventListener("click", () => send({ type: "toggle_bookmark" }));
 if (layoutBtn) layoutBtn.addEventListener("click", () => send({ type: "toggle_tab_layout" }));
 extensionsBtn.addEventListener("click", () => {
   if (extensionsBtn.getAttribute("aria-disabled") === "true") return;
@@ -631,6 +643,10 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "+" || e.key === "=") { e.preventDefault(); send({ type: "zoom_in" }); }
   else if (e.key === "-" || e.key === "_") { e.preventDefault(); send({ type: "zoom_out" }); }
   else if (k === "0") { e.preventDefault(); send({ type: "set_zoom", percent: 100 }); }
+  else if (k === "d" && !e.shiftKey) { e.preventDefault(); send({ type: "toggle_bookmark" }); }
+  else if (k === "y" && !e.shiftKey) { e.preventDefault(); send({ type: "open_history" }); }
+  else if (k === "j" && e.shiftKey) { e.preventDefault(); send({ type: "open_downloads" }); }
+  else if (e.key === ",") { e.preventDefault(); send({ type: "open_settings" }); }
   else if (e.key === "/") { e.preventDefault(); send({ type: "toggle_shortcuts" }); }
   else if (k === "s" && e.shiftKey) { e.preventDefault(); if (summarizeBtn && summarizeBtn.getAttribute("aria-disabled") !== "true") send({ type: "summarize_clicked" }); }
   else if (k === "a" && e.shiftKey) { e.preventDefault(); send({ type: "toggle_panel" }); }

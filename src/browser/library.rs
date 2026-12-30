@@ -113,6 +113,7 @@ pub struct DownloadItem {
     pub id: i64,
     pub name: String,
     pub url: String,
+    pub path: String,
     pub state: String,
     pub received: i64,
     pub total: Option<i64>,
@@ -180,6 +181,10 @@ enum Job {
     Downloads {
         limit: usize,
         reply: mpsc::Sender<Vec<DownloadItem>>,
+    },
+    DownloadPath {
+        id: i64,
+        reply: mpsc::Sender<Option<String>>,
     },
     RemoveDownload(i64),
     ClearFinished,
@@ -392,6 +397,11 @@ impl LibraryStore {
         self.ask(|reply| Job::Downloads { limit, reply }, Vec::new())
     }
 
+    /// Path kept for a download row; never shown to the page.
+    pub fn download_path(&self, id: i64) -> Option<String> {
+        self.ask(|reply| Job::DownloadPath { id, reply }, None)
+    }
+
     pub fn remove_download(&self, id: i64) {
         self.send(Job::RemoveDownload(id));
     }
@@ -525,6 +535,14 @@ fn run(conn: &Connection, job: Job) -> Result<()> {
         }
         Job::Downloads { limit, reply } => {
             let _ = reply.send(downloads(conn, limit)?);
+        }
+        Job::DownloadPath { id, reply } => {
+            let path = conn
+                .query_row("SELECT path FROM downloads WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let _ = reply.send(path);
         }
         Job::RemoveDownload(id) => {
             conn.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
@@ -1355,7 +1373,7 @@ fn suggest_bookmarks(conn: &Connection, text: &str, limit: usize) -> Result<Vec<
 
 fn downloads(conn: &Connection, limit: usize) -> Result<Vec<DownloadItem>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, url, state, received, total, at FROM downloads \
+        "SELECT id, name, url, path, state, received, total, at FROM downloads \
          ORDER BY at DESC, id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit as i64], |r| {
@@ -1363,10 +1381,11 @@ fn downloads(conn: &Connection, limit: usize) -> Result<Vec<DownloadItem>> {
             id: r.get(0)?,
             name: r.get(1)?,
             url: r.get(2)?,
-            state: r.get(3)?,
-            received: r.get(4)?,
-            total: r.get(5)?,
-            at: r.get(6)?,
+            path: r.get(3)?,
+            state: r.get(4)?,
+            received: r.get(5)?,
+            total: r.get(6)?,
+            at: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1886,6 +1905,11 @@ mod tests {
         assert_eq!(rows[0].total, None);
         assert_eq!(rows[0].name, "b.bin");
         assert_eq!(rows[0].url, "https://b.com/b");
+        assert_eq!(rows[0].path, "/tmp/b");
+        assert_eq!(
+            lib.download_path(first),
+            Some(file.to_string_lossy().into_owned())
+        );
         lib.finish_download(first, "done", 50, Some(100));
         let rows = lib.downloads(10);
         let done = rows.iter().find(|r| r.id == first).unwrap();
