@@ -27,16 +27,21 @@ use wry::{Rect, WebView, WebViewBuilder};
 ))]
 use wry::WebViewBuilderExtUnix;
 
-use super::address::{display_url, is_secure, resolve_input};
+use super::address::{display_url, is_secure, resolve_input_with};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
 use super::driver::js::{CONTENT_WORLD_NAME, DriverCommand, PRELUDE_JS, RECORDER_JS};
+use super::pages_ipc::{
+    self, AgentItem, BookmarkItem, DownloadAction, ExtensionItem, PageCommand, PageEvent, Section,
+};
 use super::session::{
     Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from,
     mark_dirty as session_mark_dirty, spawn_session_writer,
 };
+use super::settings::Settings;
 use super::shortcuts::{ShortcutAction, cheat_sheet_rows};
 use super::sleep::{
-    EDITED_JS, PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible, sleep_threshold,
+    EDITED_JS, PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible_with,
+    never_sleeps, sleep_threshold_for,
 };
 use super::tabs::{TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
@@ -67,48 +72,12 @@ pub fn effective_layout(choice: TabLayout, size: PhysicalSize<u32>) -> TabLayout
     }
 }
 
-fn layout_pref_path() -> Option<std::path::PathBuf> {
-    dirs::data_dir().map(|d| d.join("lume").join("layout.txt"))
-}
-
-fn parse_tab_layout(text: &str) -> TabLayout {
-    match text.trim() {
-        "side" => TabLayout::Side,
-        _ => TabLayout::Top,
-    }
-}
-
-fn read_tab_layout_from(path: &std::path::Path) -> TabLayout {
-    std::fs::read_to_string(path)
-        .map(|s| parse_tab_layout(&s))
-        .unwrap_or(TabLayout::Top)
-}
-
-fn write_tab_layout_to(path: &std::path::Path, layout: TabLayout) {
-    let Some(dir) = path.parent() else { return };
-    let partial = dir.join("layout.part");
-    let text = match layout {
-        TabLayout::Top => "top\n",
-        TabLayout::Side => "side\n",
-    };
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&partial, text))
-        .and_then(|()| std::fs::rename(&partial, path));
-    if let Err(e) = written {
-        tracing::warn!("tab layout choice not saved: {e}");
-    }
-}
-
+/// Layout choice lives in `Settings::tabs_side` now.
 pub fn load_tab_layout() -> TabLayout {
-    layout_pref_path()
-        .as_deref()
-        .map(read_tab_layout_from)
-        .unwrap_or(TabLayout::Top)
-}
-
-fn save_tab_layout(layout: TabLayout) {
-    if let Some(path) = layout_pref_path() {
-        write_tab_layout_to(&path, layout);
+    if settings_snapshot().tabs_side {
+        TabLayout::Side
+    } else {
+        TabLayout::Top
     }
 }
 
@@ -116,16 +85,101 @@ const FRAME_LIGHT: (u8, u8, u8, u8) = (0xE6, 0xE9, 0xF5, 255);
 const FRAME_DARK: (u8, u8, u8, u8) = (0x14, 0x18, 0x29, 255);
 const FRAME_PRIVATE: (u8, u8, u8, u8) = (0x2E, 0x22, 0x38, 255);
 
-/// Native window and chrome/panel frame color for a window kind and theme.
-pub fn frame_color(kind: WindowKind, theme: tao::window::Theme) -> (u8, u8, u8, u8) {
-    match kind {
-        WindowKind::Private => FRAME_PRIVATE,
-        WindowKind::Normal => match theme {
-            tao::window::Theme::Dark => FRAME_DARK,
-            _ => FRAME_LIGHT,
-        },
+fn effective_ui_theme(setting: &str, system: tao::window::Theme) -> tao::window::Theme {
+    match setting {
+        "dark" => tao::window::Theme::Dark,
+        "light" => tao::window::Theme::Light,
+        _ => system,
     }
 }
+
+/// Chrome (and native frame) `--dominant` from `ui/themes.css`.
+fn chrome_dominant(color_theme: &str, theme: tao::window::Theme) -> (u8, u8, u8, u8) {
+    let dark = theme == tao::window::Theme::Dark;
+    match (color_theme, dark) {
+        ("graphite", false) => (0xE4, 0xE6, 0xEB, 255),
+        ("graphite", true) => (0x11, 0x13, 0x17, 255),
+        ("forest", false) => (0xDF, 0xEC, 0xE4, 255),
+        ("forest", true) => (0x0D, 0x15, 0x11, 255),
+        ("sunset", false) => (0xF2, 0xE5, 0xD7, 255),
+        ("sunset", true) => (0x17, 0x10, 0x0C, 255),
+        ("rose", false) => (0xF1, 0xE1, 0xE8, 255),
+        ("rose", true) => (0x17, 0x0F, 0x14, 255),
+        (_, false) => FRAME_LIGHT,
+        (_, true) => FRAME_DARK,
+    }
+}
+
+/// Panel and Lume page `--dominant` from `ui/themes.css`.
+fn content_dominant(color_theme: &str, theme: tao::window::Theme) -> (u8, u8, u8, u8) {
+    let dark = theme == tao::window::Theme::Dark;
+    match (color_theme, dark) {
+        ("graphite", true) => (0x17, 0x19, 0x1E, 255),
+        ("forest", true) => (0x12, 0x1C, 0x17, 255),
+        ("sunset", true) => (0x20, 0x17, 0x12, 255),
+        ("rose", true) => (0x20, 0x16, 0x1C, 255),
+        (_, false) => (0xFF, 0xFF, 0xFF, 255),
+        (_, true) => (0x1C, 0x21, 0x36, 255),
+    }
+}
+
+/// Native window, chrome and frame color for a window kind, color theme and
+/// effective interface theme.
+pub fn frame_color_for(
+    kind: WindowKind,
+    color_theme: &str,
+    theme: tao::window::Theme,
+) -> (u8, u8, u8, u8) {
+    match kind {
+        WindowKind::Private => FRAME_PRIVATE,
+        WindowKind::Normal => chrome_dominant(color_theme, theme),
+    }
+}
+
+#[cfg(test)]
+fn frame_color(kind: WindowKind, theme: tao::window::Theme) -> (u8, u8, u8, u8) {
+    frame_color_for(kind, "lume", theme)
+}
+
+#[cfg(target_os = "macos")]
+fn apply_interface_appearance(wv: &objc2_web_kit::WKWebView, theme: &str) {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    };
+    let appearance = match theme {
+        "dark" => unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) },
+        "light" => unsafe { NSAppearance::appearanceNamed(NSAppearanceNameAqua) },
+        _ => None,
+    };
+    match appearance {
+        Some(appearance) => wv.setAppearance(Some(&appearance)),
+        None => wv.setAppearance(None),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_interface_appearance(_wv: &(), _theme: &str) {}
+
+#[cfg(target_os = "macos")]
+fn set_webview_background(wv: &objc2_web_kit::WKWebView, rgba: (u8, u8, u8, u8)) {
+    use objc2_app_kit::NSColor;
+    let (r, g, b, a) = rgba;
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+        f64::from(a) / 255.0,
+    );
+    let sel = objc2::sel!(setUnderPageBackgroundColor:);
+    if wv.respondsToSelector(sel) {
+        unsafe {
+            let _: () = objc2::msg_send![wv, setUnderPageBackgroundColor: &*color];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_webview_background(_wv: &(), _rgba: (u8, u8, u8, u8)) {}
 
 #[cfg(target_os = "macos")]
 fn theme_of_appearance(appearance: &objc2_app_kit::NSAppearance) -> tao::window::Theme {
@@ -465,6 +519,78 @@ fn is_extension_url(url: &str) -> bool {
     url.starts_with("webkit-extension://")
 }
 
+/// The tab's own record decides this, set by the host at creation. Never
+/// inferred from a URL or anything a page says.
+fn is_lume_tab(tab: &super::tabs::TabState) -> bool {
+    tab.lume_page
+}
+
+fn is_http_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .map(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+        .unwrap_or(false)
+}
+
+/// Tabs an agent may list or touch; extension and Lume page tabs are invisible.
+fn agent_sees_tab(tab: &super::tabs::TabState) -> bool {
+    !is_extension_url(&tab.url) && !is_lume_tab(tab)
+}
+
+fn agent_may_drive(tab: &super::tabs::TabState) -> bool {
+    agent_sees_tab(tab)
+}
+
+/// Tabs kept in the session file.
+fn session_tab_allowed(tab: &super::tabs::TabState) -> bool {
+    tab.owner.is_user() && !is_extension_url(&tab.url) && !is_lume_tab(tab)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisitFacts {
+    private: bool,
+    user_tab: bool,
+    lume_page: bool,
+    extension: bool,
+    error_page: bool,
+    restored_or_woken: bool,
+}
+
+/// Whether a finished load or a same-document move goes into history.
+fn should_record_visit(facts: VisitFacts, url: &str) -> bool {
+    if facts.private
+        || !facts.user_tab
+        || facts.lume_page
+        || facts.extension
+        || facts.error_page
+        || facts.restored_or_woken
+    {
+        return false;
+    }
+    is_http_url(url)
+}
+
+fn page_download_state(state: &str, exists: bool) -> String {
+    if state == "done" && !exists {
+        "missing".into()
+    } else {
+        state.into()
+    }
+}
+
+fn section_title(section: Section) -> String {
+    let key = match section {
+        Section::History => "History",
+        Section::Bookmarks => "Bookmarks",
+        Section::Downloads => "Downloads",
+        Section::Settings => "Settings",
+    };
+    tr(key).to_string()
+}
+
+fn lume_page_url(section: Section) -> String {
+    format!("lume://chrome/pages.html#{}", section.key())
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct ResponderRef(objc2::rc::Retained<objc2_app_kit::NSResponder>);
@@ -534,6 +660,10 @@ const PANEL_HTML: &str = include_str!("../../ui/panel.html");
 const PANEL_CSS: &str = include_str!("../../ui/panel.css");
 const PANEL_JS: &str = include_str!("../../ui/panel.js");
 const ERROR_HTML: &str = include_str!("../../ui/error.html");
+const PAGES_HTML: &str = include_str!("../../ui/pages.html");
+const PAGES_CSS: &str = include_str!("../../ui/pages.css");
+const PAGES_JS: &str = include_str!("../../ui/pages.js");
+const THEMES_CSS: &str = include_str!("../../ui/themes.css");
 
 /// wry 0.58 exposes no navigation-failure callback (provisional or committed),
 /// so off macOS a load that never commits within this window counts as failed.
@@ -912,6 +1042,10 @@ impl State {
         effective_layout(self.tab_layout, self.size)
     }
 
+    fn chrome_expanded(&self) -> bool {
+        self.cheat_open || self.suggest.is_open()
+    }
+
     /// The user's own blank tab in front, if any. A page's popup starts
     /// blank too, but belongs to that page.
     fn home_tab(&self) -> Option<TabId> {
@@ -919,6 +1053,7 @@ impl State {
         let page = self.pages.get(&tab.id)?;
         (self.kind == WindowKind::Normal
             && tab.owner.is_user()
+            && !is_lume_tab(tab)
             && (tab.url.is_empty() || tab.url == "about:blank")
             && page.opener.is_none()
             && page.failed_url.is_none())
@@ -944,6 +1079,7 @@ impl PageRuntime {
         self.committed = false;
         self.load_started = Some(Instant::now());
         self.last_progress = -1.0;
+        self.history_skip = false;
         #[cfg(target_os = "macos")]
         {
             self.idle_since = None;
@@ -980,6 +1116,8 @@ struct PageRuntime {
     opener: Option<TabId>,
     /// Currently stacked un-hidden below the active page (agent tabs).
     stacked: bool,
+    /// One load must not enter history (wake, restore).
+    history_skip: bool,
 }
 
 /// How the panel was opened (focus-return memory, per open).
@@ -1051,7 +1189,7 @@ struct State {
     /// spawned with: text emitted for that client's in-flight events
     /// keeps naming that agent, never a newly picked one.
     acp_client_agent: Option<(&'static str, &'static str)>,
-    agent_picker: AgentPickerState,
+    connection: ConnectionState,
     /// What each agent offers and uses, by agent id, once it was asked.
     models: HashMap<String, crate::acp::client::Models>,
     /// The model the user picked for each agent (saved).
@@ -1072,6 +1210,7 @@ struct State {
     model: TabModel,
     pages: HashMap<TabId, PageRuntime>,
     cheat_open: bool,
+    suggest: super::suggest::SuggestState,
     external_access: bool,
     address_focused: bool,
     close_requested: bool,
@@ -1083,6 +1222,18 @@ struct State {
     blocker_sent: Option<Option<bool>>,
     #[cfg(target_os = "macos")]
     downloads_sent: Option<super::downloads::Summary>,
+    /// The one Lume page tab of this window and the section it shows.
+    lume_page: Option<(TabId, Section)>,
+    /// Optional Settings anchor to scroll to on the next section message.
+    lume_anchor: Option<String>,
+    /// Last star state sent to the chrome.
+    bookmark_sent: Option<(bool, bool)>,
+    lume_ext_sig: Option<String>,
+    lume_downloads_sig: Option<String>,
+    lume_downloads_at: Option<Instant>,
+    /// Address the Lume page asked to open in its own place. It waits for
+    /// the main loop: the swap drops the webview that is still calling.
+    lume_open: Option<(TabId, String)>,
     window_id: String,
     writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
     debouncer: Debouncer,
@@ -1165,70 +1316,47 @@ impl AcpRunTracker {
     }
 }
 
-/// Picker/switch bookkeeping (host-owned; the panel select is only a
-/// mirror). Silent switch only with a really empty conversation: no
-/// messages (a failed first message counts). An agent started only to
-/// list its models does not count as a conversation.
-#[derive(Clone, PartialEq, Eq)]
-struct AgentPickerState {
+/// Which agent the current conversation uses. The `agent` setting decides
+/// the next new conversation; an open conversation or an old chat keeps
+/// the agent it started with.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ConnectionState {
     active_id: String,
-    pending_id: Option<String>,
     has_messages: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum PickOutcome {
-    Silent(String),
-    Warn { from: String, to: String },
-    RejectRunning,
-    Same,
-    Unknown,
-}
-
-impl AgentPickerState {
-    fn new() -> Self {
+impl ConnectionState {
+    fn new(default_agent: &str) -> Self {
         Self {
-            active_id: "claude".to_string(),
-            pending_id: None,
+            active_id: default_agent.to_string(),
             has_messages: false,
         }
     }
 
-    fn pick(&mut self, target: &str, known: bool, running: bool) -> PickOutcome {
-        if !known {
-            return PickOutcome::Unknown;
-        }
-        if target == self.active_id {
-            return PickOutcome::Same;
-        }
-        if running {
-            self.pending_id = None;
-            return PickOutcome::RejectRunning;
-        }
-        if !self.has_messages {
-            self.active_id = target.to_string();
-            self.pending_id = None;
-            return PickOutcome::Silent(target.to_string());
-        }
-        self.pending_id = Some(target.to_string());
-        PickOutcome::Warn {
-            from: self.active_id.clone(),
-            to: target.to_string(),
+    /// Returns true when an empty conversation takes the new setting.
+    fn agent_setting_changed(&mut self, agent: &str) -> bool {
+        if !self.has_messages && self.active_id != agent {
+            self.active_id = agent.to_string();
+            true
+        } else {
+            false
         }
     }
 
-    /// Confirm the warning bar: the picked agent becomes active and
-    /// the old conversation's bookkeeping is dropped. Returns the
-    /// new active id when a switch was pending.
-    fn confirm(&mut self) -> Option<String> {
-        let to = self.pending_id.take()?;
-        self.active_id = to.clone();
+    fn reset(&mut self, setting_agent: &str) {
+        self.active_id = setting_agent.to_string();
         self.has_messages = false;
-        Some(to)
     }
 
-    fn cancel_pending(&mut self) -> bool {
-        self.pending_id.take().is_some()
+    fn open_chat(&mut self, agent_id: &str, known: bool) {
+        if known {
+            self.active_id = agent_id.to_string();
+        }
+        self.has_messages = true;
+    }
+
+    fn mark_conversation(&mut self) {
+        self.has_messages = true;
     }
 }
 
@@ -1248,6 +1376,458 @@ fn wake_loop() {
     if let Some(proxy) = LOOP_PROXY.get() {
         let _ = proxy.send_event(());
     }
+}
+
+fn settings_file_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("lume").join("settings.json"))
+}
+
+fn legacy_layout_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("lume").join("layout.txt"))
+}
+
+fn legacy_adblock_off_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("lume").join("adblock").join("off.txt"))
+}
+
+/// One settings instance for the whole app, loaded once on first use.
+fn app_settings() -> std::sync::MutexGuard<'static, Settings> {
+    static SETTINGS: std::sync::OnceLock<Mutex<Settings>> = std::sync::OnceLock::new();
+    SETTINGS
+        .get_or_init(|| {
+            let loaded = settings_file_path()
+                .map(|p| {
+                    let layout = legacy_layout_path().unwrap_or_default();
+                    let off = legacy_adblock_off_path().unwrap_or_default();
+                    super::settings::load_or_migrate(&p, &layout, &off)
+                })
+                .unwrap_or_default();
+            Mutex::new(loaded)
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Load (and migrate) settings before the menu and blocker start.
+pub fn init_settings() {
+    drop(app_settings());
+}
+
+pub(crate) fn settings_snapshot() -> Settings {
+    app_settings().clone()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SettingsChanges {
+    theme: bool,
+    colors: bool,
+    layout: bool,
+    agent: bool,
+    ads: bool,
+    cookies: bool,
+    search: bool,
+    sleep: bool,
+    downloads: bool,
+    reopen: bool,
+    autoplay: bool,
+}
+
+impl SettingsChanges {
+    fn any(self) -> bool {
+        self.theme
+            || self.colors
+            || self.layout
+            || self.agent
+            || self.ads
+            || self.cookies
+            || self.search
+            || self.sleep
+            || self.downloads
+            || self.reopen
+            || self.autoplay
+    }
+}
+
+/// Which settings actually differ between two snapshots.
+fn diff_settings(old: &Settings, new: &Settings) -> SettingsChanges {
+    SettingsChanges {
+        theme: old.theme != new.theme,
+        colors: old.color_theme != new.color_theme || old.wallpaper != new.wallpaper,
+        layout: old.tabs_side != new.tabs_side,
+        agent: old.agent != new.agent,
+        ads: old.block_ads != new.block_ads || old.ads_allowed_sites != new.ads_allowed_sites,
+        cookies: old.cookies_blocked_sites != new.cookies_blocked_sites,
+        search: old.search_engine != new.search_engine,
+        sleep: old.sleep_minutes != new.sleep_minutes || old.never_sleep != new.never_sleep,
+        downloads: old.download_dir != new.download_dir
+            || old.ask_where_to_save != new.ask_where_to_save,
+        reopen: old.reopen_tabs != new.reopen_tabs,
+        autoplay: old.block_autoplay != new.block_autoplay,
+    }
+}
+
+/// Change one or more settings through the single save + apply path.
+fn update_settings(change: impl FnOnce(&mut Settings)) -> bool {
+    let (old, new) = {
+        let mut settings = app_settings();
+        let old = settings.clone();
+        change(&mut settings);
+        let new = settings.clone();
+        (old, new)
+    };
+    save_app_settings(&new);
+    let changed = old != new;
+    if changed {
+        apply_settings(&old, &new);
+    }
+    changed
+}
+
+/// The one place a settings change takes effect. Runs once at startup too.
+fn apply_settings(old: &Settings, new: &Settings) {
+    let changes = diff_settings(old, new);
+    if !changes.any() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if changes.ads {
+            super::adblock::configure(new.block_ads, &new.ads_allowed_sites);
+        }
+        if changes.cookies {
+            super::adblock::set_cookie_sites(&new.cookies_blocked_sites);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = changes;
+    for window in all_windows() {
+        window.apply_settings(old, new, changes);
+    }
+    wake_loop();
+}
+
+/// Apply the loaded settings once before the first window is built.
+pub fn apply_startup_settings() {
+    let settings = settings_snapshot();
+    apply_settings(&Settings::default(), &settings);
+}
+
+enum SiteDataResult {
+    Sites {
+        window_id: String,
+        items: Vec<String>,
+    },
+    Cleared {
+        window_id: String,
+        ok: bool,
+    },
+    Refresh {
+        window_id: String,
+    },
+}
+
+static SITE_DATA_RESULTS: Mutex<Vec<SiteDataResult>> = Mutex::new(Vec::new());
+
+fn push_site_result(result: SiteDataResult) {
+    SITE_DATA_RESULTS.lock().unwrap().push(result);
+    wake_loop();
+}
+
+fn take_site_results(window_id: &str) -> Vec<SiteDataResult> {
+    let mut all = SITE_DATA_RESULTS.lock().unwrap();
+    let mut mine = Vec::new();
+    let mut rest = Vec::new();
+    for result in all.drain(..) {
+        let is_mine = match &result {
+            SiteDataResult::Sites { window_id: id, .. }
+            | SiteDataResult::Cleared { window_id: id, .. }
+            | SiteDataResult::Refresh { window_id: id } => id == window_id,
+        };
+        if is_mine {
+            mine.push(result);
+        } else {
+            rest.push(result);
+        }
+    }
+    *all = rest;
+    mine
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Clear the normal persistent store's cookies/site storage or caches.
+#[cfg(target_os = "macos")]
+fn clear_site_data(window_id: String, cookies: bool, cache: bool, since_ms: Option<i64>) {
+    use block2::RcBlock;
+    use objc2_foundation::{NSDate, NSSet, NSString};
+    use objc2_web_kit::{
+        WKWebsiteDataStore, WKWebsiteDataTypeCookies, WKWebsiteDataTypeDiskCache,
+        WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeFileSystem,
+        WKWebsiteDataTypeIndexedDBDatabases, WKWebsiteDataTypeLocalStorage,
+        WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache,
+        WKWebsiteDataTypeServiceWorkerRegistrations, WKWebsiteDataTypeSessionStorage,
+        WKWebsiteDataTypeWebSQLDatabases,
+    };
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        push_site_result(SiteDataResult::Cleared {
+            window_id,
+            ok: true,
+        });
+        return;
+    };
+    let mut types: Vec<&'static NSString> = Vec::new();
+    if cookies {
+        types.extend(unsafe {
+            [
+                WKWebsiteDataTypeCookies,
+                WKWebsiteDataTypeSessionStorage,
+                WKWebsiteDataTypeLocalStorage,
+                WKWebsiteDataTypeWebSQLDatabases,
+                WKWebsiteDataTypeIndexedDBDatabases,
+                WKWebsiteDataTypeFileSystem,
+                WKWebsiteDataTypeServiceWorkerRegistrations,
+            ]
+        });
+    }
+    if cache {
+        types.extend(unsafe {
+            [
+                WKWebsiteDataTypeMemoryCache,
+                WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeOfflineWebApplicationCache,
+                WKWebsiteDataTypeFetchCache,
+            ]
+        });
+    }
+    if types.is_empty() {
+        push_site_result(SiteDataResult::Cleared {
+            window_id,
+            ok: true,
+        });
+        return;
+    }
+    let types = NSSet::from_slice(&types);
+    let date = NSDate::dateWithTimeIntervalSince1970(since_ms.map_or(0.0, |ms| ms as f64 / 1000.0));
+    let store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
+    let done = RcBlock::new(move || {
+        push_site_result(SiteDataResult::Cleared {
+            window_id: window_id.clone(),
+            ok: true,
+        });
+    });
+    unsafe {
+        store.removeDataOfTypes_modifiedSince_completionHandler(&types, &date, &done);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clear_site_data(window_id: String, _cookies: bool, _cache: bool, _since_ms: Option<i64>) {
+    push_site_result(SiteDataResult::Cleared {
+        window_id,
+        ok: true,
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn fetch_site_records(window_id: String) {
+    use block2::RcBlock;
+    use objc2_foundation::NSArray;
+    use objc2_web_kit::{WKWebsiteDataRecord, WKWebsiteDataStore};
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        push_site_result(SiteDataResult::Sites {
+            window_id,
+            items: Vec::new(),
+        });
+        return;
+    };
+    let store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
+    let types = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
+    let handler = RcBlock::new(
+        move |records: std::ptr::NonNull<NSArray<WKWebsiteDataRecord>>| {
+            let records = unsafe { records.as_ref() };
+            let mut items = Vec::new();
+            for record in records.iter() {
+                let name = unsafe { record.displayName() }.to_string();
+                if !name.is_empty() {
+                    items.push(name);
+                }
+            }
+            items.sort();
+            items.dedup();
+            push_site_result(SiteDataResult::Sites {
+                window_id: window_id.clone(),
+                items,
+            });
+        },
+    );
+    unsafe {
+        store.fetchDataRecordsOfTypes_completionHandler(&types, &handler);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fetch_site_records(window_id: String) {
+    push_site_result(SiteDataResult::Sites {
+        window_id,
+        items: Vec::new(),
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn delete_site_record(window_id: String, site: String) {
+    use block2::RcBlock;
+    use objc2_foundation::NSArray;
+    use objc2_web_kit::{WKWebsiteDataRecord, WKWebsiteDataStore};
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        push_site_result(SiteDataResult::Refresh { window_id });
+        return;
+    };
+    let store = unsafe { WKWebsiteDataStore::defaultDataStore(mtm) };
+    let all_types = unsafe { WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
+    let store_cb = store.clone();
+    let types_cb = all_types.clone();
+    let handler = RcBlock::new(
+        move |records: std::ptr::NonNull<NSArray<WKWebsiteDataRecord>>| {
+            let records = unsafe { records.as_ref() };
+            let matching = records
+                .iter()
+                .filter(|r| unsafe { r.displayName() }.to_string() == site)
+                .collect::<Vec<_>>();
+            if matching.is_empty() {
+                push_site_result(SiteDataResult::Refresh {
+                    window_id: window_id.clone(),
+                });
+                return;
+            }
+            let array =
+                NSArray::from_slice(&matching.iter().map(|r| r.as_ref()).collect::<Vec<_>>());
+            let w = window_id.clone();
+            let done = RcBlock::new(move || {
+                push_site_result(SiteDataResult::Refresh {
+                    window_id: w.clone(),
+                });
+            });
+            unsafe {
+                store_cb
+                    .removeDataOfTypes_forDataRecords_completionHandler(&types_cb, &array, &done);
+            }
+        },
+    );
+    unsafe {
+        store.fetchDataRecordsOfTypes_completionHandler(&all_types, &handler);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn delete_site_record(window_id: String, _site: String) {
+    push_site_result(SiteDataResult::Refresh { window_id });
+}
+
+fn save_app_settings(settings: &Settings) {
+    if let Some(path) = settings_file_path()
+        && let Err(e) = super::settings::save(&path, settings)
+    {
+        tracing::warn!("settings not saved: {e}");
+    }
+}
+
+struct AgentsCache {
+    values: Option<Vec<AgentItem>>,
+    rx: Option<std::sync::mpsc::Receiver<Vec<AgentItem>>>,
+}
+
+static AGENTS: Mutex<AgentsCache> = Mutex::new(AgentsCache {
+    values: None,
+    rx: None,
+});
+
+fn default_agent_items() -> Vec<AgentItem> {
+    crate::acp::agent::agent_registry()
+        .into_iter()
+        .map(|def| AgentItem {
+            id: def.id.to_string(),
+            name: def.display_name.to_string(),
+            found: false,
+        })
+        .collect()
+}
+
+/// Looked up off the main thread once; false until the lookup answers.
+fn agent_items() -> Vec<AgentItem> {
+    let mut cache = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(values) = &cache.values {
+        return values.clone();
+    }
+    if cache.rx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        cache.rx = Some(rx);
+        std::thread::spawn(move || {
+            let items = crate::acp::agent::agent_registry()
+                .into_iter()
+                .map(|def| AgentItem {
+                    found: crate::acp::agent::resolve_command(&def).is_ok(),
+                    id: def.id.to_string(),
+                    name: def.display_name.to_string(),
+                })
+                .collect::<Vec<_>>();
+            let _ = tx.send(items);
+            wake_loop();
+        });
+    }
+    default_agent_items()
+}
+
+fn agents_updated() -> bool {
+    let mut cache = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let received = cache.rx.as_ref().and_then(|rx| rx.try_recv().ok());
+    match received {
+        Some(values) => {
+            cache.values = Some(values);
+            cache.rx = None;
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn extension_items() -> Vec<ExtensionItem> {
+    super::extensions::KNOWN
+        .iter()
+        .map(|(id, name)| ExtensionItem {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            on: super::extensions::is_on(id),
+            busy: super::extensions::is_busy(id),
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn extension_items() -> Vec<ExtensionItem> {
+    Vec::new()
+}
+
+thread_local! {
+    static NORMAL_WINDOWS: std::cell::RefCell<Vec<std::sync::Weak<Mutex<State>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ALL_WINDOWS: std::cell::RefCell<Vec<std::sync::Weak<Mutex<State>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn all_windows() -> Vec<Shared> {
+    ALL_WINDOWS.with(|list| {
+        let mut list = list.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter_map(|w| w.upgrade())
+            .map(Shared)
+            .collect()
+    })
 }
 
 #[derive(Clone)]
@@ -1288,7 +1868,7 @@ fn summarize_reason_for(
 fn mention_tabs(tabs: &[super::tabs::TabState]) -> Vec<super::panel_ipc::MentionTab> {
     let mut out: Vec<super::panel_ipc::MentionTab> = Vec::new();
     for tab in tabs {
-        if tab.url.is_empty() || tab.url == "about:blank" || is_extension_url(&tab.url) {
+        if tab.url.is_empty() || tab.url == "about:blank" || !agent_sees_tab(tab) {
             continue;
         }
         let host = super::bridge::card_host(&tab.url);
@@ -1560,7 +2140,7 @@ impl Shared {
             audit_rx,
             acp_client: None,
             acp_client_agent: None,
-            agent_picker: AgentPickerState::new(),
+            connection: ConnectionState::new(&settings_snapshot().agent),
             models: HashMap::new(),
             picked_models,
             acp_runs: AcpRunTracker::default(),
@@ -1578,6 +2158,7 @@ impl Shared {
             model: TabModel::new(),
             pages: HashMap::new(),
             cheat_open: false,
+            suggest: super::suggest::SuggestState::new(),
             external_access: false,
             address_focused: false,
             close_requested: false,
@@ -1588,6 +2169,13 @@ impl Shared {
             blocker_sent: None,
             #[cfg(target_os = "macos")]
             downloads_sent: None,
+            lume_page: None,
+            bookmark_sent: None,
+            lume_ext_sig: None,
+            lume_downloads_sig: None,
+            lume_downloads_at: None,
+            lume_open: None,
+            lume_anchor: None,
             window_id: uuid::Uuid::new_v4().to_string(),
             writer_tx,
             debouncer: Debouncer::new(Duration::from_secs(1)),
@@ -1604,16 +2192,14 @@ impl Shared {
     /// Rows persisted to session restore: user tabs only — agent tabs
     /// are never persisted or restored (D-01, Pitfall 6).
     fn persisted_tabs(tabs: &[super::tabs::TabState]) -> Vec<&super::tabs::TabState> {
-        tabs.iter()
-            .filter(|t| t.owner.is_user() && !is_extension_url(&t.url))
-            .collect()
+        tabs.iter().filter(|t| session_tab_allowed(t)).collect()
     }
 
     fn build_snapshot(state: &State) -> SessionSnapshot {
         let active = state
             .model
             .active_tab()
-            .filter(|t| t.owner.is_user() && !is_extension_url(&t.url))
+            .filter(|t| session_tab_allowed(t))
             .map(|t| t.id);
         SessionSnapshot {
             window_id: state.window_id.clone(),
@@ -1681,9 +2267,24 @@ impl Shared {
         let Ok(json) = serde_json::to_string(event) else {
             return;
         };
-        let state = self.0.lock().unwrap();
-        if let Some(chrome) = &state.chrome {
-            let _ = chrome.evaluate_script(&format!("window.__lume_receive({json})"));
+        let script = format!("window.__lume_receive({json})");
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let wv = self.0.lock().unwrap().chrome.as_ref().map(|v| v.webview());
+            if let Some(wv) = wv {
+                use objc2_foundation::NSString;
+                unsafe {
+                    wv.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let state = self.0.lock().unwrap();
+            if let Some(chrome) = &state.chrome {
+                let _ = chrome.evaluate_script(&script);
+            }
         }
     }
 
@@ -1694,7 +2295,7 @@ impl Shared {
                 .model
                 .tabs()
                 .iter()
-                .filter(|t| !is_extension_url(&t.url))
+                .filter(|t| agent_sees_tab(t))
                 .map(super::bridge::bridge_tab_info)
                 .collect();
             let tabs = state
@@ -1789,6 +2390,7 @@ impl Shared {
         self.emit_chip();
         self.emit_summarize_state();
         self.sync_home();
+        self.emit_bookmark_state();
     }
 
     /// The chat fills a new tab and steps aside once a page is there.
@@ -1873,7 +2475,7 @@ impl Shared {
     fn record_chat(&self, event: &super::panel_ipc::PanelEvent, begin: bool) {
         let mut state = self.0.lock().unwrap();
         if begin && state.chat.is_none() {
-            let mut chat = super::chats::Chat::new(&state.agent_picker.active_id);
+            let mut chat = super::chats::Chat::new(&state.connection.active_id);
             // Already known when the agent was started to list its models.
             chat.session_id = state.acp_client.as_ref().and_then(|c| c.session_id.clone());
             state.chat = Some(chat);
@@ -1886,12 +2488,12 @@ impl Shared {
     /// Leave the current conversation: its agent process ends, its saved
     /// copy stays. The panel is told by the caller.
     fn end_conversation(&self) {
+        let setting_agent = settings_snapshot().agent;
         let client = {
             let mut state = self.0.lock().unwrap();
             state.acp_runs.reset();
             state.last_failed_prompt = None;
-            state.agent_picker.has_messages = false;
-            state.agent_picker.pending_id = None;
+            state.connection.reset(&setting_agent);
             state.acp_client_agent = None;
             state.chat = None;
             state.resume_chat = false;
@@ -1913,6 +2515,7 @@ impl Shared {
         self.emit_read_only_state(false);
         self.emit_agent_status_if_changed(false);
         self.emit_summarize_state();
+        self.emit_agent_list();
         self.emit_chats();
     }
 
@@ -1935,10 +2538,7 @@ impl Shared {
         {
             let mut state = self.0.lock().unwrap();
             let known = crate::acp::agent::agent_def_by_id(&chat.agent_id).is_some();
-            if known {
-                state.agent_picker.active_id = chat.agent_id.clone();
-            }
-            state.agent_picker.has_messages = true;
+            state.connection.open_chat(&chat.agent_id, known);
             state.resume_chat = known && chat.session_id.is_some();
             state.chat = Some(chat);
             // Stays beside the page when the user browses on from here.
@@ -2396,6 +2996,7 @@ impl Shared {
     /// `url` is only noted, not loaded: the webview of an extension page
     /// must know from the start.
     fn spawn_user_tab(&self, focus_address: bool, url: &str) -> Option<TabId> {
+        self.close_suggestions();
         let (window, size, id) = {
             let mut state = self.0.lock().unwrap();
             let id = state.model.open();
@@ -2664,6 +3265,15 @@ impl Shared {
                     config
                 }
             };
+            let block_autoplay = settings_snapshot().block_autoplay;
+            if block_autoplay {
+                use objc2_web_kit::WKAudiovisualMediaTypes;
+                unsafe {
+                    config.setMediaTypesRequiringUserActionForPlayback(
+                        WKAudiovisualMediaTypes::Audio,
+                    );
+                }
+            }
             // A tab that wakes up has no entry yet.
             self.0
                 .lock()
@@ -2672,7 +3282,10 @@ impl Shared {
                 .entry(id)
                 .or_default()
                 .extensions = unsafe { config.webExtensionController() }.is_some();
-            builder.with_webview_configuration(config)
+            // wry's own autoplay switch would reset the line above.
+            builder
+                .with_webview_configuration(config)
+                .with_autoplay(!block_autoplay)
         };
         let builder = if blank {
             builder.with_html(translate_page(
@@ -2780,6 +3393,892 @@ impl Shared {
         Ok(view)
     }
 
+    // ---- Lume page ----
+
+    fn lume_page_id(&self) -> Option<TabId> {
+        let state = self.0.lock().unwrap();
+        let (id, _) = state.lume_page?;
+        state.model.get(id).is_some_and(is_lume_tab).then_some(id)
+    }
+
+    fn eval_lume(&self, id: TabId, script: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                state
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.webview())
+            };
+            if let Some(wv) = wv {
+                use objc2_foundation::NSString;
+                unsafe {
+                    wv.evaluateJavaScript_completionHandler(&NSString::from_str(script), None);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let state = self.0.lock().unwrap();
+            if let Some(view) = state.pages.get(&id).and_then(|p| p.view.as_ref()) {
+                let _ = view.evaluate_script(script);
+            }
+        }
+    }
+
+    fn send_page_event_to(&self, id: TabId, event: &PageEvent) {
+        let valid = {
+            let state = self.0.lock().unwrap();
+            state.lume_page.map(|(tab, _)| tab) == Some(id)
+                && state.model.get(id).is_some_and(is_lume_tab)
+                && state.pages.get(&id).is_some_and(|p| p.view.is_some())
+        };
+        if !valid {
+            return;
+        }
+        let Ok(json) = serde_json::to_string(event) else {
+            return;
+        };
+        self.eval_lume(id, &format!("window.__lume_receive({json})"));
+    }
+
+    fn notify_lume_page(&self, event: &PageEvent) {
+        if let Some(id) = self.lume_page_id() {
+            self.send_page_event_to(id, event);
+        }
+    }
+
+    fn notify_history_changed(&self) {
+        self.notify_lume_page(&PageEvent::HistoryChanged);
+    }
+
+    fn send_page_settings_to_current(&self) {
+        let Some(id) = self.lume_page_id() else {
+            return;
+        };
+        let values = app_settings().clone();
+        let download_dir_shown = effective_download_dir();
+        let extensions = extension_items();
+        let ext_sig = serde_json::to_string(&extensions).unwrap_or_default();
+        let agents = agent_items();
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.lume_page.map(|(tab, _)| tab) == Some(id) {
+                state.lume_ext_sig = Some(ext_sig);
+            }
+        }
+        self.send_page_event_to(
+            id,
+            &PageEvent::Settings {
+                values,
+                download_dir_shown,
+                extensions,
+                agents,
+            },
+        );
+    }
+
+    fn send_page_bookmarks_to_current(&self) {
+        let Some(id) = self.lume_page_id() else {
+            return;
+        };
+        let items = super::library::shared()
+            .bookmarks()
+            .into_iter()
+            .map(|b| BookmarkItem {
+                id: b.id,
+                parent: b.parent,
+                title: b.title,
+                url: b.url,
+            })
+            .collect();
+        self.send_page_event_to(id, &PageEvent::Bookmarks { items });
+    }
+
+    fn refresh_bookmarks(&self) {
+        self.send_page_bookmarks_to_current();
+        self.emit_bookmark_state();
+    }
+
+    fn build_page_downloads(&self) -> Vec<pages_ipc::DownloadItem> {
+        super::library::shared()
+            .downloads(500)
+            .into_iter()
+            .map(|item| {
+                let mut state = item.state;
+                let mut received = item.received;
+                let mut total = item.total;
+                if state == "running"
+                    && let Some((live_state, got, size)) = live_download(item.id)
+                {
+                    state = live_state.to_string();
+                    received = got;
+                    total = size;
+                }
+                state = page_download_state(&state, std::path::Path::new(&item.path).exists());
+                pages_ipc::DownloadItem {
+                    id: item.id,
+                    name: item.name,
+                    url: item.url,
+                    state,
+                    received,
+                    total,
+                    at: item.at,
+                }
+            })
+            .collect()
+    }
+
+    fn send_page_downloads_event(&self, force: bool) {
+        let Some(id) = self.lume_page_id() else {
+            return;
+        };
+        let items = self.build_page_downloads();
+        let event = PageEvent::Downloads { items };
+        let sig = serde_json::to_string(&event).unwrap_or_default();
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.lume_page.map(|(tab, _)| tab) != Some(id) {
+                return;
+            }
+            state.lume_downloads_at = Some(Instant::now());
+            if !force && state.lume_downloads_sig.as_ref() == Some(&sig) {
+                return;
+            }
+            state.lume_downloads_sig = Some(sig);
+        }
+        self.send_page_event_to(id, &event);
+    }
+
+    fn open_page_section(&self, section: Section) {
+        self.open_page_section_anchor(section, None);
+    }
+
+    fn open_page_section_anchor(&self, section: Section, anchor: Option<String>) {
+        let private = self.0.lock().unwrap().kind == WindowKind::Private;
+        if private {
+            let target = NORMAL_WINDOWS.with(|list| {
+                let mut list = list.borrow_mut();
+                list.retain(|w| w.strong_count() > 0);
+                list.iter().find_map(|w| w.upgrade())
+            });
+            if let Some(arc) = target {
+                let normal = Shared(arc);
+                normal.open_page_section_anchor(section, anchor);
+                let window = normal.0.lock().unwrap().window.clone();
+                if let Some(window) = window {
+                    window.set_focus();
+                }
+            }
+            return;
+        }
+        self.open_page_section_normal(section, anchor);
+    }
+
+    fn open_settings_from_panel(&self, section: &str) {
+        match section {
+            "agent" | "new-tab" | "clear-data" => {
+                self.open_page_section_anchor(Section::Settings, Some(section.to_string()));
+            }
+            "history" | "bookmarks" | "downloads" | "settings" => {
+                if let Some(section) = Section::from_key(section) {
+                    self.open_page_section_anchor(section, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_page_section_normal(&self, section: Section, anchor: Option<String>) {
+        let existing = {
+            let state = self.0.lock().unwrap();
+            state
+                .lume_page
+                .map(|(id, _)| id)
+                .filter(|id| state.model.get(*id).is_some_and(is_lume_tab))
+        };
+        if let Some(id) = existing {
+            {
+                let mut state = self.0.lock().unwrap();
+                state.lume_page = Some((id, section));
+                state.lume_anchor = anchor.clone();
+                if let Some(tab) = state.model.get_mut(id) {
+                    tab.title = section_title(section);
+                }
+            }
+            if self.active_id() != Some(id) {
+                self.activate_tab(id);
+            } else {
+                self.emit_tabs();
+                self.emit_active();
+            }
+            self.send_page_event_to(
+                id,
+                &PageEvent::Section {
+                    name: section,
+                    anchor,
+                },
+            );
+            self.with_page(id, |view| {
+                let _ = view.focus();
+            });
+            return;
+        }
+        let Some(id) = self.spawn_lume_tab(section, anchor) else {
+            return;
+        };
+        self.with_page(id, |view| {
+            let _ = view.focus();
+        });
+    }
+
+    fn spawn_lume_tab(&self, section: Section, anchor: Option<String>) -> Option<TabId> {
+        let (window, size, id) = {
+            let mut state = self.0.lock().unwrap();
+            let id = state.model.open();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.lume_page = true;
+                tab.url = String::new();
+                tab.title = section_title(section);
+                tab.loading = false;
+            }
+            state.pages.insert(id, PageRuntime::default());
+            state.lume_page = Some((id, section));
+            state.lume_anchor = anchor;
+            state.lume_ext_sig = None;
+            state.lume_downloads_sig = None;
+            state.lume_downloads_at = None;
+            (state.window.clone(), state.size, id)
+        };
+        let window = window?;
+        match self.create_lume_page(&window, size, id, section) {
+            Ok(view) => {
+                let _ = view.set_visible(true);
+                self.attach_page_view(id, view);
+            }
+            Err(e) => {
+                self.log_create_error("failed to create Lume page webview", e);
+                let mut state = self.0.lock().unwrap();
+                state.pages.remove(&id);
+                state.model.close(id);
+                state.lume_page = None;
+                return None;
+            }
+        }
+        self.sync_visibility();
+        self.emit(&ChromeEvent::TabActivated { tab_id: id.0 });
+        self.emit_tabs();
+        self.emit_active();
+        self.mark_dirty();
+        Some(id)
+    }
+
+    fn create_lume_page(
+        &self,
+        window: &Window,
+        size: PhysicalSize<u32>,
+        id: TabId,
+        section: Section,
+    ) -> Result<WebView> {
+        let ipc = self.clone();
+        let (panel_open, panel_width, layout) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.panel_open,
+                state.panel_width,
+                state.effective_layout(),
+            )
+        };
+        let settings = settings_snapshot();
+        let (system_theme, kind) = {
+            let state = self.0.lock().unwrap();
+            (state.theme, state.kind)
+        };
+        let effective = effective_ui_theme(&settings.theme, system_theme);
+        let bg = if kind == WindowKind::Private {
+            FRAME_PRIVATE
+        } else {
+            content_dominant(&settings.color_theme, effective)
+        };
+        let view = build_child(
+            WebViewBuilder::new()
+                .with_custom_protocol("lume".into(), chrome_protocol)
+                .with_url(lume_page_url(section))
+                .with_background_color(bg)
+                .with_navigation_handler(|url| {
+                    url == "lume://chrome/pages.html"
+                        || url.starts_with("lume://chrome/pages.html#")
+                })
+                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                .with_ipc_handler(move |request: Request<String>| {
+                    if let Some(cmd) = pages_ipc::parse_command(request.body()) {
+                        ipc.handle_page_command(id, cmd);
+                    }
+                }),
+            window,
+            page_bounds_for(size, panel_open, panel_width, layout),
+        )?;
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let above = {
+                let state = self.0.lock().unwrap();
+                state
+                    .panel
+                    .as_ref()
+                    .or(state.chrome.as_ref())
+                    .map(|v| v.webview())
+            };
+            let page_wv = view.webview();
+            if let Some(above) = above
+                && let Some(parent) = unsafe { page_wv.superview() }
+            {
+                parent.addSubview_positioned_relativeTo(
+                    &page_wv,
+                    objc2_app_kit::NSWindowOrderingMode::Below,
+                    Some(&above),
+                );
+            }
+            let wv = view.webview();
+            set_webview_corner_radius(&wv, CARD_RADIUS);
+            suppress_page_focus(&wv, self.active_id() != Some(id));
+            apply_interface_appearance(&wv, &settings.theme);
+            set_webview_background(&wv, bg);
+        }
+        self.order_panel();
+        Ok(view)
+    }
+
+    fn replace_lume_tab(&self, id: TabId, url: String) {
+        let (window, size) = {
+            let mut state = self.0.lock().unwrap();
+            let is_lume = state.model.get(id).is_some_and(is_lume_tab);
+            if !is_lume {
+                return;
+            }
+            if state.lume_page.map(|(tab, _)| tab) == Some(id) {
+                state.lume_page = None;
+            }
+            state.lume_ext_sig = None;
+            state.lume_downloads_sig = None;
+            state.lume_downloads_at = None;
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.lume_page = false;
+                tab.url = url.clone();
+                tab.secure = is_secure(&url);
+                tab.loading = true;
+            }
+            (state.window.clone(), state.size)
+        };
+        let Some(window) = window else { return };
+        match self.create_page(&window, size, id, None) {
+            Ok(view) => {
+                let _ = view.set_visible(true);
+                self.attach_page_view(id, view);
+                self.load_into(id, url, false);
+            }
+            Err(e) => {
+                self.log_create_error("failed to replace Lume page tab", e);
+            }
+        }
+    }
+
+    fn record_visit_if_allowed(&self, id: TabId, consume_skip: bool) {
+        let info = {
+            let mut state = self.0.lock().unwrap();
+            let kind = state.kind;
+            let Some(tab) = state.model.get(id) else {
+                return;
+            };
+            let user_tab = tab.owner.is_user();
+            let lume = is_lume_tab(tab);
+            let extension = is_extension_url(&tab.url);
+            let url = tab.url.clone();
+            let mut title = tab.title.clone();
+            let Some(page) = state.pages.get_mut(&id) else {
+                return;
+            };
+            // The tab keeps the last title on a page without one.
+            #[cfg(target_os = "macos")]
+            if let Some(view) = page.view.as_ref() {
+                use wry::WebViewExtMacOS;
+                title =
+                    unsafe { view.webview().title() }.map_or_else(String::new, |t| t.to_string());
+            }
+            let skip = page.history_skip;
+            if consume_skip {
+                page.history_skip = false;
+            }
+            let error_page =
+                page.showing_error || page.failed_url.as_ref().is_some_and(|u| !u.is_empty());
+            let facts = VisitFacts {
+                private: kind == WindowKind::Private,
+                user_tab,
+                lume_page: lume,
+                extension,
+                error_page,
+                restored_or_woken: skip,
+            };
+            (facts, url, title)
+        };
+        if should_record_visit(info.0, &info.1) {
+            super::library::shared().visit(&info.1, &info.2);
+            self.notify_history_changed();
+        }
+    }
+
+    fn emit_bookmark_state(&self) {
+        let url = {
+            let state = self.0.lock().unwrap();
+            if state.kind == WindowKind::Private {
+                None
+            } else {
+                state
+                    .model
+                    .active_tab()
+                    .filter(|t| !is_lume_tab(t) && is_http_url(&t.url))
+                    .map(|t| t.url.clone())
+            }
+        };
+        let visible = url.is_some();
+        let bookmarked = url
+            .as_deref()
+            .is_some_and(|u| super::library::shared().bookmarked(u).is_some());
+        let next = (visible, bookmarked);
+        let should_send = {
+            let mut state = self.0.lock().unwrap();
+            if state.bookmark_sent == Some(next) {
+                false
+            } else {
+                state.bookmark_sent = Some(next);
+                true
+            }
+        };
+        if should_send {
+            self.emit(&ChromeEvent::BookmarkState {
+                visible,
+                bookmarked,
+            });
+        }
+    }
+
+    fn toggle_bookmark(&self) {
+        let info = {
+            let state = self.0.lock().unwrap();
+            if state.kind == WindowKind::Private {
+                return;
+            }
+            let Some(tab) = state.model.active_tab() else {
+                return;
+            };
+            if is_lume_tab(tab) || !is_http_url(&tab.url) {
+                return;
+            }
+            let title = if tab.title.trim().is_empty() {
+                tab.url.clone()
+            } else {
+                tab.title.clone()
+            };
+            (tab.url.clone(), title)
+        };
+        let (url, title) = info;
+        let library = super::library::shared();
+        if let Some(id) = library.bookmarked(&url) {
+            library.delete_bookmark(id);
+        } else {
+            library.save_bookmark(None, None, &title, Some(&url));
+        }
+        self.refresh_bookmarks();
+    }
+
+    fn handle_page_command(&self, id: TabId, cmd: PageCommand) {
+        let current = {
+            let state = self.0.lock().unwrap();
+            state.lume_page.map(|(tab, _)| tab) == Some(id)
+                && state.model.get(id).is_some_and(is_lume_tab)
+        };
+        if !current {
+            return;
+        }
+        match cmd {
+            PageCommand::Ready => {
+                let (section, anchor) = {
+                    let mut state = self.0.lock().unwrap();
+                    let section = state
+                        .lume_page
+                        .filter(|(tab, _)| *tab == id)
+                        .map(|(_, section)| section)
+                        .unwrap_or(Section::History);
+                    let anchor = state.lume_anchor.take();
+                    (section, anchor)
+                };
+                self.send_page_event_to(
+                    id,
+                    &PageEvent::Section {
+                        name: section,
+                        anchor,
+                    },
+                );
+                let settings = settings_snapshot();
+                self.emit_page_appearance(&settings);
+                self.send_page_settings_to_current();
+                self.send_page_bookmarks_to_current();
+                self.send_page_downloads_event(true);
+            }
+            PageCommand::Open { url, new_tab } => {
+                if !is_http_url(&url) {
+                    return;
+                }
+                let Ok(parsed) = url::Url::parse(&url) else {
+                    return;
+                };
+                let href = parsed.to_string();
+                if new_tab {
+                    if let Some(tab) = self.spawn_user_tab(false, "") {
+                        self.load_into(tab, href, false);
+                    }
+                } else {
+                    self.0.lock().unwrap().lume_open = Some((id, href));
+                    wake_loop();
+                }
+            }
+            PageCommand::HistoryQuery { query, before } => {
+                let rows = super::library::shared().history(&query, before, 101);
+                let more = rows.len() > 100;
+                let items = rows
+                    .into_iter()
+                    .take(100)
+                    .map(|h| pages_ipc::HistoryItem {
+                        id: h.id,
+                        url: h.url,
+                        title: h.title,
+                        at: h.at,
+                    })
+                    .collect();
+                self.send_page_event_to(
+                    id,
+                    &PageEvent::History {
+                        query,
+                        before,
+                        items,
+                        more,
+                    },
+                );
+            }
+            PageCommand::HistoryDelete { id: visit_id } => {
+                super::library::shared().delete_visit(visit_id);
+                self.notify_history_changed();
+            }
+            PageCommand::BookmarksGet => self.send_page_bookmarks_to_current(),
+            PageCommand::BookmarkSave {
+                id: bookmark_id,
+                parent,
+                title,
+                url,
+            } => {
+                super::library::shared().save_bookmark(bookmark_id, parent, &title, url.as_deref());
+                self.refresh_bookmarks();
+            }
+            PageCommand::BookmarkMove {
+                id: bookmark_id,
+                parent,
+                index,
+            } => {
+                super::library::shared().move_bookmark(bookmark_id, parent, index.max(0) as usize);
+                self.refresh_bookmarks();
+            }
+            PageCommand::BookmarkDelete { id: bookmark_id } => {
+                super::library::shared().delete_bookmark(bookmark_id);
+                self.refresh_bookmarks();
+            }
+            PageCommand::BookmarksImport => {
+                let path = dirs::home_dir()
+                    .map(|h| h.join("Library/Application Support/Comet/Default/Bookmarks"));
+                let event = match path {
+                    Some(path) if path.exists() => {
+                        match super::library::shared().import_chromium(&path) {
+                            Ok(added) => {
+                                self.refresh_bookmarks();
+                                PageEvent::ImportDone { added, error: None }
+                            }
+                            Err(e) => {
+                                tracing::warn!("bookmarks import: {e}");
+                                PageEvent::ImportDone {
+                                    added: 0,
+                                    error: Some(tr("Comet bookmarks file is not valid.").into()),
+                                }
+                            }
+                        }
+                    }
+                    _ => PageEvent::ImportDone {
+                        added: 0,
+                        error: Some(tr("Comet bookmarks file not found.").into()),
+                    },
+                };
+                self.send_page_event_to(id, &event);
+            }
+            PageCommand::DownloadAction { id: dl_id, action } => {
+                match action {
+                    DownloadAction::Open => {
+                        if let Some(path) = super::library::shared().download_path(dl_id) {
+                            let path = std::path::PathBuf::from(path);
+                            if path.exists() {
+                                open_download_path(&path);
+                            }
+                        }
+                    }
+                    DownloadAction::Reveal => {
+                        if let Some(path) = super::library::shared().download_path(dl_id) {
+                            let path = std::path::PathBuf::from(path);
+                            if path.exists() {
+                                reveal_download_path(&path);
+                            }
+                        }
+                    }
+                    DownloadAction::Cancel => cancel_download(dl_id),
+                    DownloadAction::Remove => super::library::shared().remove_download(dl_id),
+                }
+                self.send_page_downloads_event(true);
+            }
+            PageCommand::DownloadsClear => {
+                super::library::shared().clear_finished_downloads();
+                self.send_page_downloads_event(true);
+            }
+            PageCommand::SettingsSet { key, value } => {
+                let changed = update_settings(|settings| {
+                    settings.set(&key, value);
+                });
+                if !changed {
+                    self.send_page_settings_to_current();
+                }
+            }
+            PageCommand::ExtensionSet { id: ext_id, on } => {
+                #[cfg(target_os = "macos")]
+                if let Some((known, name)) = super::extensions::KNOWN
+                    .iter()
+                    .find(|(known, _)| *known == ext_id.as_str())
+                {
+                    if on {
+                        self.confirm_extension(known, name);
+                    } else {
+                        super::extensions::turn_off(known);
+                    }
+                    self.send_page_settings_to_current();
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = (ext_id, on);
+            }
+            PageCommand::ChooseDownloadDir => self.choose_download_dir(),
+            PageCommand::SitesGet => self.request_sites(),
+            PageCommand::SiteDelete { site } => self.delete_site(&site),
+            PageCommand::ClearData { what, period } => {
+                use super::pages_ipc::{ClearPeriod, ClearWhat};
+                let invalid = what.is_empty()
+                    || what.iter().any(|w| matches!(w, ClearWhat::Unknown))
+                    || matches!(period, ClearPeriod::Unknown);
+                if invalid {
+                    self.send_page_event_to(id, &PageEvent::DataCleared { ok: false });
+                    return;
+                }
+                let now = now_epoch_ms();
+                let since = match period {
+                    ClearPeriod::Hour => Some(now - 3_600_000),
+                    ClearPeriod::Day => Some(now - 86_400_000),
+                    ClearPeriod::Week => Some(now - 7 * 86_400_000),
+                    ClearPeriod::Month => Some(now - 30 * 86_400_000),
+                    ClearPeriod::All | ClearPeriod::Unknown => None,
+                };
+                let mut history = false;
+                let mut cookies = false;
+                let mut cache = false;
+                for item in &what {
+                    match item {
+                        ClearWhat::History => history = true,
+                        ClearWhat::Cookies => cookies = true,
+                        ClearWhat::Cache => cache = true,
+                        ClearWhat::Unknown => {}
+                    }
+                }
+                if history {
+                    super::library::shared().clear_history(since);
+                }
+                if cookies || cache {
+                    let window_id = self.0.lock().unwrap().window_id.clone();
+                    clear_site_data(window_id, cookies, cache, since);
+                } else {
+                    self.send_page_event_to(id, &PageEvent::DataCleared { ok: true });
+                    self.notify_history_changed();
+                    self.request_sites();
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn confirm_extension(&self, id: &'static str, name: &str) {
+        let window = self.0.lock().unwrap().window.clone();
+        let Some(window) = window else { return };
+        let name = [("name", name)];
+        sheet(
+            &window,
+            &trf("Turn on {name}?", &name),
+            &trf(
+                "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",
+                &name,
+            ),
+            &[tr("Turn on"), tr("Cancel")],
+            move |yes| {
+                if yes {
+                    super::extensions::turn_on(id);
+                }
+            },
+        );
+    }
+
+    fn request_sites(&self) {
+        let window_id = self.0.lock().unwrap().window_id.clone();
+        fetch_site_records(window_id);
+    }
+
+    fn delete_site(&self, site: &str) {
+        let window_id = self.0.lock().unwrap().window_id.clone();
+        delete_site_record(window_id, site.to_string());
+    }
+
+    fn choose_download_dir(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            use block2::RcBlock;
+            use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSWindow};
+            use tao::platform::macos::WindowExtMacOS;
+            let window = self.0.lock().unwrap().window.clone();
+            let Some(window) = window else { return };
+            let ns_ptr = window.ns_window() as *const NSWindow;
+            if ns_ptr.is_null() {
+                return;
+            }
+            let ns_window: &NSWindow = unsafe { &*ns_ptr };
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                return;
+            };
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setCanChooseDirectories(true);
+            panel.setCanChooseFiles(false);
+            panel.setAllowsMultipleSelection(false);
+            panel.setCanCreateDirectories(true);
+            let panel_keep = panel.clone();
+            let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+                if response != NSModalResponseOK {
+                    return;
+                }
+                let Some(url) = panel_keep.URL() else { return };
+                let Some(path) = url.path() else { return };
+                let path = path.to_string();
+                let changed = update_settings(|s| {
+                    s.set("download_dir", serde_json::json!(path));
+                });
+                if !changed {
+                    for w in all_windows() {
+                        if w.lume_page_id().is_some() {
+                            w.send_page_settings_to_current();
+                        }
+                    }
+                }
+            });
+            panel.beginSheetModalForWindow_completionHandler(ns_window, &handler);
+        }
+    }
+
+    /// The page's own side menu changes only the address after the `#`.
+    fn follow_page_section(&self, id: TabId) {
+        let changed = {
+            let mut state = self.0.lock().unwrap();
+            let live = state
+                .pages
+                .get(&id)
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.url().ok())
+                .and_then(|u| Section::from_key(u.split_once('#')?.1));
+            match (live, state.lume_page) {
+                (Some(live), Some((tab, shown))) if tab == id && live != shown => {
+                    state.lume_page = Some((id, live));
+                    state.lume_anchor = None;
+                    if let Some(tab) = state.model.get_mut(id) {
+                        tab.title = section_title(live);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.emit_tabs();
+        }
+    }
+
+    fn poll_lume_page(&self) {
+        let agents_changed = agents_updated();
+        let window_id = self.0.lock().unwrap().window_id.clone();
+        let results = take_site_results(&window_id);
+        let open = self.0.lock().unwrap().lume_open.take();
+        if let Some((id, url)) = open
+            && self.lume_page_id() == Some(id)
+        {
+            self.load_into(id, url, false);
+        }
+        let Some(id) = self.lume_page_id() else {
+            return;
+        };
+        for result in results {
+            match result {
+                SiteDataResult::Sites { items, .. } => {
+                    self.send_page_event_to(id, &PageEvent::Sites { items });
+                }
+                SiteDataResult::Cleared { ok, .. } => {
+                    self.send_page_event_to(id, &PageEvent::DataCleared { ok });
+                    self.notify_history_changed();
+                    self.request_sites();
+                }
+                SiteDataResult::Refresh { .. } => self.request_sites(),
+            }
+        }
+        if self.active_id() == Some(id) {
+            self.follow_page_section(id);
+        }
+        if agents_changed {
+            self.send_page_settings_to_current();
+        }
+        let extensions = extension_items();
+        let ext_sig = serde_json::to_string(&extensions).unwrap_or_default();
+        let ext_changed = {
+            let mut state = self.0.lock().unwrap();
+            if state.lume_page.map(|(tab, _)| tab) != Some(id) {
+                return;
+            }
+            if state.lume_ext_sig.as_ref() == Some(&ext_sig) {
+                false
+            } else {
+                state.lume_ext_sig = Some(ext_sig);
+                true
+            }
+        };
+        if ext_changed {
+            self.send_page_settings_to_current();
+        }
+        let due = self.active_id() == Some(id) && {
+            let state = self.0.lock().unwrap();
+            state
+                .lume_downloads_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        };
+        if due {
+            self.send_page_downloads_event(false);
+        }
+    }
+
     /// Store a newly built page webview and watch its HTML/video fullscreen state.
     fn attach_page_view(&self, id: TabId, view: WebView) {
         #[cfg(target_os = "macos")]
@@ -2792,14 +4291,17 @@ impl Shared {
             )
         };
         let mut state = self.0.lock().unwrap();
-        if let Some(page) = state.pages.get_mut(&id) {
+        let old = state.pages.get_mut(&id).and_then(|page| {
             #[cfg(target_os = "macos")]
             {
                 page.fullscreen_observer = observer;
             }
             page.html_fullscreen = false;
-            page.view = Some(view);
-        }
+            page.view.replace(view)
+        });
+        // Dropping a webview can call back into this window.
+        drop(state);
+        drop(old);
     }
 
     #[cfg(target_os = "macos")]
@@ -2857,18 +4359,33 @@ impl Shared {
     }
 
     fn toggle_tab_layout(&self) {
-        let (effective, save) = {
-            let mut state = self.0.lock().unwrap();
-            // From what is on screen: in a narrow window the button offers the
-            // side, so pressing it keeps that choice instead of dropping it.
+        let (kind, next) = {
+            let state = self.0.lock().unwrap();
             let next = match state.effective_layout() {
                 TabLayout::Top => TabLayout::Side,
                 TabLayout::Side => TabLayout::Top,
             };
-            state.tab_layout = next;
+            (state.kind, next)
+        };
+        if kind == WindowKind::Private {
+            // A private window never stores the layout choice.
+            self.apply_layout_state(next == TabLayout::Side);
+        } else {
+            update_settings(|s| s.tabs_side = next == TabLayout::Side);
+        }
+    }
+
+    fn apply_layout_state(&self, side: bool) {
+        let effective = {
+            let mut state = self.0.lock().unwrap();
+            state.tab_layout = if side {
+                TabLayout::Side
+            } else {
+                TabLayout::Top
+            };
             let layout = state.effective_layout();
             if let Some(chrome) = &state.chrome {
-                let bounds = if state.cheat_open {
+                let bounds = if state.chrome_expanded() {
                     full_bounds(state.size)
                 } else {
                     chrome_bounds(state.size, layout)
@@ -2886,33 +4403,161 @@ impl Shared {
             if let Some(panel) = &state.panel {
                 let _ = panel.set_bounds(state.panel_rect());
             }
-            let save = (state.kind == WindowKind::Normal).then_some(next);
-            (layout, save)
+            layout
         };
-        if let Some(choice) = save {
-            save_tab_layout(choice);
-        }
         self.emit(&ChromeEvent::LayoutChanged {
             side: effective == TabLayout::Side,
         });
         self.restack_agent_tabs();
     }
 
-    fn apply_theme(&self, theme: tao::window::Theme) {
-        let (rgba, window) = {
-            let mut state = self.0.lock().unwrap();
-            state.theme = theme;
-            let rgba = frame_color(state.kind, theme);
+    fn apply_interface_look(&self, settings: &Settings) {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let (system_theme, kind) = {
+                let state = self.0.lock().unwrap();
+                (state.theme, state.kind)
+            };
+            let effective = effective_ui_theme(&settings.theme, system_theme);
+            let frame = frame_color_for(kind, &settings.color_theme, effective);
+            let content = if kind == WindowKind::Private {
+                FRAME_PRIVATE
+            } else {
+                content_dominant(&settings.color_theme, effective)
+            };
+            let (window, chrome_wv, panel_wv, lume_wv) = {
+                let state = self.0.lock().unwrap();
+                let lume_wv = state
+                    .lume_page
+                    .and_then(|(id, _)| state.pages.get(&id))
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.webview());
+                (
+                    state.window.clone(),
+                    state.chrome.as_ref().map(|v| v.webview()),
+                    state.panel.as_ref().map(|v| v.webview()),
+                    lume_wv,
+                )
+            };
+            // The toolbar stays clear: the window behind it has the color.
+            if let Some(wv) = &chrome_wv {
+                apply_interface_appearance(wv, &settings.theme);
+            }
+            if let Some(wv) = &panel_wv {
+                apply_interface_appearance(wv, &settings.theme);
+                set_webview_background(wv, content);
+            }
+            if let Some(wv) = &lume_wv {
+                apply_interface_appearance(wv, &settings.theme);
+                set_webview_background(wv, content);
+            }
+            if let Some(window) = window {
+                apply_native_window_bg(&window, frame);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (system_theme, kind) = {
+                let state = self.0.lock().unwrap();
+                (state.theme, state.kind)
+            };
+            let effective = effective_ui_theme(&settings.theme, system_theme);
+            let frame = frame_color_for(kind, &settings.color_theme, effective);
+            let state = self.0.lock().unwrap();
             if let Some(chrome) = &state.chrome {
-                let _ = chrome.set_background_color(rgba);
+                let _ = chrome.set_background_color((0, 0, 0, 0));
             }
             if let Some(panel) = &state.panel {
-                let _ = panel.set_background_color(rgba);
+                let _ = panel.set_background_color(frame);
             }
-            (rgba, state.window.clone())
+        }
+    }
+
+    fn emit_chrome_appearance(&self, settings: &Settings) {
+        self.emit(&ChromeEvent::Appearance {
+            color_theme: settings.color_theme.clone(),
+            wallpaper: settings.wallpaper.clone(),
+        });
+    }
+
+    fn emit_panel_appearance(&self, settings: &Settings) {
+        self.emit_panel(&super::panel_ipc::PanelEvent::Appearance {
+            color_theme: settings.color_theme.clone(),
+            wallpaper: settings.wallpaper.clone(),
+        });
+    }
+
+    fn emit_page_appearance(&self, settings: &Settings) {
+        if let Some(id) = self.lume_page_id() {
+            self.send_page_event_to(
+                id,
+                &PageEvent::Appearance {
+                    color_theme: settings.color_theme.clone(),
+                    wallpaper: settings.wallpaper.clone(),
+                },
+            );
+        }
+    }
+
+    fn send_all_appearance(&self, settings: &Settings) {
+        self.emit_chrome_appearance(settings);
+        self.emit_panel_appearance(settings);
+        self.emit_page_appearance(settings);
+    }
+
+    fn on_agent_setting_changed(&self, agent: &str) {
+        let (changed, client) = {
+            let mut state = self.0.lock().unwrap();
+            if state.acp_runs.running() {
+                (false, None)
+            } else if state.connection.agent_setting_changed(agent) {
+                state.acp_client_agent = None;
+                state.last_failed_prompt = None;
+                (true, state.acp_client.take())
+            } else {
+                (false, None)
+            }
         };
-        if let Some(window) = window {
-            apply_native_window_bg(&window, rgba);
+        if let Some(client) = client {
+            client.shutdown();
+            drop(client);
+        }
+        if changed {
+            self.emit_agent_list();
+        }
+    }
+
+    fn apply_settings(&self, old: &Settings, new: &Settings, changes: SettingsChanges) {
+        if changes.layout {
+            self.apply_layout_state(new.tabs_side);
+        }
+        if changes.theme || old.color_theme != new.color_theme {
+            self.apply_interface_look(new);
+        }
+        if old.color_theme != new.color_theme || old.wallpaper != new.wallpaper {
+            self.send_all_appearance(new);
+        }
+        if changes.agent {
+            self.on_agent_setting_changed(&new.agent);
+        }
+        if changes.ads {
+            #[cfg(target_os = "macos")]
+            self.emit_blocker_state();
+        }
+        if self.lume_page_id().is_some() {
+            self.send_page_settings_to_current();
+        }
+    }
+
+    fn apply_theme(&self, theme: tao::window::Theme) {
+        {
+            let mut state = self.0.lock().unwrap();
+            state.theme = theme;
+        }
+        let settings = settings_snapshot();
+        if settings.theme == "system" {
+            self.apply_interface_look(&settings);
         }
     }
 
@@ -3038,6 +4683,12 @@ impl Shared {
             if state.model.get(id).is_none() {
                 return;
             }
+            if state.lume_page.map(|(tab, _)| tab) == Some(id) {
+                state.lume_page = None;
+                state.lume_ext_sig = None;
+                state.lume_downloads_sig = None;
+                state.lume_downloads_at = None;
+            }
             state.pages.remove(&id);
             state.model.close(id)
         };
@@ -3062,6 +4713,7 @@ impl Shared {
     }
 
     fn activate_tab(&self, id: TabId) {
+        self.close_suggestions();
         // Focus loss: capture the outgoing tab's scroll position (D-14).
         if let Some(prev) = self.active_id().filter(|p| *p != id) {
             self.with_page(prev, |view| {
@@ -3336,9 +4988,11 @@ impl Shared {
     }
 
     fn navigate(&self, input: &str) {
+        self.close_suggestions();
         let Some(id) = self.active_id() else { return };
         self.take_over(id);
-        let url = resolve_input(input);
+        let engine = settings_snapshot().search_engine;
+        let url = resolve_input_with(input, &engine);
         self.navigate_to(id, url);
     }
 
@@ -3349,6 +5003,17 @@ impl Shared {
     /// `from_cache`: wake path — reuse cached document and subresources so a
     /// slept tab paints without waiting on the network (busy links made it seconds).
     fn load_into(&self, id: TabId, url: String, from_cache: bool) {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .model
+            .get(id)
+            .is_some_and(is_lume_tab)
+        {
+            self.replace_lume_tab(id, url);
+            return;
+        }
         let is_active = self.active_id() == Some(id);
         if !self.mark_loading(id, &url) {
             return;
@@ -3506,8 +5171,12 @@ impl Shared {
     fn on_started(&self, id: TabId, url: &str) {
         {
             let mut state = self.0.lock().unwrap();
+            let lume = state.model.get(id).is_some_and(is_lume_tab);
             if let Some(page) = state.pages.get_mut(&id) {
                 page.committed = true;
+            }
+            if lume {
+                return;
             }
             // Page-initiated navigations reset host nav state here;
             // the error document never clears a failure (see js.rs).
@@ -3517,6 +5186,30 @@ impl Shared {
 
     fn on_finished(&self, id: TabId) {
         let is_active = self.active_id() == Some(id);
+        let lume = self
+            .0
+            .lock()
+            .unwrap()
+            .model
+            .get(id)
+            .is_some_and(is_lume_tab);
+        if lume {
+            {
+                let mut state = self.0.lock().unwrap();
+                let Some(tab) = state.model.get_mut(id) else {
+                    return;
+                };
+                tab.loading = false;
+                if let Some(page) = state.pages.get_mut(&id) {
+                    page.load_started = None;
+                }
+            }
+            self.emit_tabs();
+            if is_active {
+                self.emit_active();
+            }
+            return;
+        }
         {
             let mut state = self.0.lock().unwrap();
             let page = state.pages.get(&id);
@@ -3551,6 +5244,7 @@ impl Shared {
                 .driver_shared
                 .note_finished(id, &finished_url, back, forward);
         }
+        self.record_visit_if_allowed(id, true);
         self.emit_tabs();
         if is_active {
             self.emit_active();
@@ -3576,16 +5270,42 @@ impl Shared {
         if title.is_empty() {
             return;
         }
-        {
+        let title_url = {
             let mut state = self.0.lock().unwrap();
+            if state.model.get(id).is_some_and(is_lume_tab) {
+                return;
+            }
+            let normal = state.kind == WindowKind::Normal;
+            let page_ok = state.pages.get(&id).is_none_or(|p| {
+                !p.showing_error && p.failed_url.as_ref().is_none_or(|u| u.is_empty())
+            });
+            // A new title can arrive before the tab follows the new address.
+            let live = state
+                .pages
+                .get(&id)
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.url().ok());
             let Some(tab) = state.model.get_mut(id) else {
                 return;
             };
             tab.title = title.clone();
-        }
+            let record = normal
+                && tab.owner.is_user()
+                && !is_extension_url(&tab.url)
+                && live.as_deref() == Some(tab.url.as_str())
+                && is_http_url(&tab.url)
+                && page_ok;
+            record.then(|| tab.url.clone())
+        };
         self.emit_tabs();
         if self.active_id() == Some(id) {
-            self.emit(&ChromeEvent::TitleChanged { title });
+            self.emit(&ChromeEvent::TitleChanged {
+                title: title.clone(),
+            });
+        }
+        if let Some(url) = title_url {
+            super::library::shared().set_title(&url, &title);
+            self.notify_history_changed();
         }
         self.mark_dirty();
     }
@@ -3636,19 +5356,27 @@ impl Shared {
 
     fn on_probe_result(&self, id: TabId, probe: Option<super::sleep::SleepProbe>) {
         let now = Instant::now();
-        let eligible = {
+        let settings = settings_snapshot();
+        let env = std::env::var("LUME_SLEEP_AFTER_SECS").ok();
+        let threshold = sleep_threshold_for(
+            settings.sleep_minutes,
+            env.as_deref(),
+            cfg!(debug_assertions),
+        );
+        let eligible = threshold.is_some_and(|threshold| {
             let state = self.0.lock().unwrap();
             let Some(tab) = state.model.get(id) else {
-                return;
+                return false;
             };
             let probe = probe.as_ref();
             // Probe is advisory only; its scroll value is a hint (already
             // captured before any drop, order per reversibility gate 2).
             // D-14: a tab being driven is exempt while work is in flight.
-            is_sleep_eligible(tab, state.model.active_id(), probe, now)
+            is_sleep_eligible_with(tab, state.model.active_id(), probe, now, threshold)
+                && !never_sleeps(&tab.url, &settings.never_sleep)
                 && !super::driver::js::blocks_sleep(state.driver_shared.is_driven(id))
                 && !state.driver_pending.iter().any(|p| p.cmd.tab == id)
-        };
+        });
         if let Some(probe) = probe {
             let mut state = self.0.lock().unwrap();
             if let Some(tab) = state.model.get_mut(id) {
@@ -3671,7 +5399,7 @@ impl Shared {
         let Some(tab) = state.model.get_mut(id) else {
             return;
         };
-        if tab.sleeping {
+        if tab.sleeping || is_lume_tab(tab) {
             return;
         }
         tab.mark_sleeping();
@@ -3752,6 +5480,9 @@ impl Shared {
                 .get(id)
                 .map(|t| (t.title.clone(), t.favicon.clone()));
             self.load_into(id, url, true);
+            if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+                page.history_skip = true;
+            }
             if let Some((title, favicon)) = saved
                 && let Some(tab) = self.0.lock().unwrap().model.get_mut(id)
             {
@@ -3771,7 +5502,15 @@ impl Shared {
     /// clean eligible tabs sleep on the probe reply.
     fn sweep_sleep_eligible(&self) {
         let now = Instant::now();
-        let threshold = sleep_threshold();
+        let settings = settings_snapshot();
+        let env = std::env::var("LUME_SLEEP_AFTER_SECS").ok();
+        let Some(threshold) = sleep_threshold_for(
+            settings.sleep_minutes,
+            env.as_deref(),
+            cfg!(debug_assertions),
+        ) else {
+            return;
+        };
         let candidates: Vec<TabId> = {
             let state = self.0.lock().unwrap();
             let active = state.model.active_id();
@@ -3783,6 +5522,8 @@ impl Shared {
                     !t.sleeping
                         && t.live
                         && !is_extension_url(&t.url)
+                        && !is_lume_tab(t)
+                        && !never_sleeps(&t.url, &settings.never_sleep)
                         && Some(t.id) != active
                         && now.duration_since(t.last_active_at) >= threshold
                         // D-14: never probe-sleep a tab being driven.
@@ -3891,6 +5632,8 @@ impl Shared {
                 return;
             }
             state.cheat_open = true;
+            state.suggest.close();
+            state.suggest.set_open(false);
             state.size
         };
         {
@@ -3945,6 +5688,63 @@ impl Shared {
         self.focus_chrome_js("window.__lume_focus_address && window.__lume_focus_address()");
     }
 
+    // ---- address-bar suggestions ----
+
+    fn handle_suggest(&self, id: u64, text: String) {
+        let dispatched = {
+            let mut state = self.0.lock().unwrap();
+            if state.cheat_open {
+                state.suggest.close();
+                false
+            } else {
+                let private = state.kind == WindowKind::Private;
+                let active = state.model.active_tab().map(|t| t.id);
+                let tabs = super::suggest::tab_candidates(state.model.tabs(), active);
+                state
+                    .suggest
+                    .request(id, text, private, tabs, Arc::new(wake_loop))
+            }
+        };
+        if !dispatched {
+            self.set_suggest_open(false);
+        }
+    }
+
+    fn set_suggest_open(&self, open: bool) {
+        let mut state = self.0.lock().unwrap();
+        let next = open && !state.cheat_open;
+        if !state.suggest.set_open(next) {
+            return;
+        }
+        if !state.cheat_open
+            && let Some(chrome) = &state.chrome
+        {
+            let bounds = if next {
+                full_bounds(state.size)
+            } else {
+                chrome_bounds(state.size, state.effective_layout())
+            };
+            let _ = chrome.set_bounds(bounds);
+        }
+    }
+
+    fn close_suggestions(&self) {
+        self.0.lock().unwrap().suggest.close();
+        self.set_suggest_open(false);
+    }
+
+    fn poll_suggestions(&self) {
+        let ready = {
+            let mut state = self.0.lock().unwrap();
+            let allow = state.address_focused && !state.cheat_open;
+            state.suggest.take_ready(allow)
+        };
+        if let Some((id, items)) = ready {
+            self.set_suggest_open(!items.is_empty());
+            self.emit(&ChromeEvent::Suggestions { id, items });
+        }
+    }
+
     // ---- agent panel ----
 
     fn set_bridge(&self, hub: super::bridge::ConversationHub, socket: std::path::PathBuf) {
@@ -3985,7 +5785,7 @@ impl Shared {
         if let Some(agent) = state.acp_client_agent {
             return agent;
         }
-        let def = crate::acp::agent::agent_def_by_id(&state.agent_picker.active_id)
+        let def = crate::acp::agent::agent_def_by_id(&state.connection.active_id)
             .unwrap_or_else(crate::acp::agent::claude_code);
         (def.id, def.display_name)
     }
@@ -3993,12 +5793,12 @@ impl Shared {
     /// Definition to spawn next: the picked agent (fake-wrapped in
     /// debug when LUME_ACP_FAKE is set).
     fn active_agent_def(&self) -> crate::acp::agent::AgentDef {
-        let id = self.0.lock().unwrap().agent_picker.active_id.clone();
+        let id = self.0.lock().unwrap().connection.active_id.clone();
         agent_def_for_id(&id)
     }
 
     fn emit_agent_list(&self) {
-        let active_id = self.0.lock().unwrap().agent_picker.active_id.clone();
+        let active_id = self.0.lock().unwrap().connection.active_id.clone();
         let options = crate::acp::agent::agent_registry()
             .iter()
             .map(|def| super::panel_ipc::AgentOption {
@@ -4013,7 +5813,7 @@ impl Shared {
     fn emit_models(&self) {
         let event = {
             let state = self.0.lock().unwrap();
-            let id = &state.agent_picker.active_id;
+            let id = &state.connection.active_id;
             let known = state.models.get(id);
             let picked = state.picked_models.get(id);
             let current = known
@@ -4070,7 +5870,7 @@ impl Shared {
         {
             let mut state = self.0.lock().unwrap();
             let state = &mut *state;
-            let id = &state.agent_picker.active_id;
+            let id = &state.connection.active_id;
             if !state.acp_runs.running()
                 && let Some(models) = state.models.get_mut(id)
                 && let Some(item) = models.options.iter().find(|o| o.value == value)
@@ -4107,68 +5907,6 @@ impl Shared {
             state.models.insert(id.to_string(), models);
         }
         self.emit_models();
-    }
-
-    /// Picker change: host re-checks running state (the disabled
-    /// picker is UI only). Silent when the conversation is really
-    /// empty, warning bar otherwise; mid-turn picks are rejected.
-    fn pick_agent(&self, id: String, fresh: bool) {
-        let known = crate::acp::agent::agent_def_by_id(&id).is_some();
-        let outcome = {
-            let mut state = self.0.lock().unwrap();
-            let running = state.acp_runs.running();
-            state.agent_picker.pick(&id, known, running)
-        };
-        match outcome {
-            PickOutcome::Silent(_) => {
-                // The old agent may be up from listing its models.
-                self.end_conversation();
-                self.emit_agent_list();
-            }
-            PickOutcome::Warn { .. } if fresh => self.confirm_agent_switch(),
-            PickOutcome::Warn { from, to } => {
-                let name_of = |agent_id: &str| {
-                    crate::acp::agent::agent_def_by_id(agent_id)
-                        .map(|def| def.display_name.to_string())
-                        .unwrap_or_default()
-                };
-                self.emit_panel(&super::panel_ipc::PanelEvent::SwitchWarning {
-                    from_name: name_of(&from),
-                    to_name: name_of(&to),
-                    from_id: from,
-                    to_id: to,
-                });
-                self.emit_agent_list();
-            }
-            // Rejected/same/unknown: the list event reverts the select.
-            _ => self.emit_agent_list(),
-        }
-    }
-
-    /// Warning-bar confirmation: end the old process group (04-02
-    /// shutdown), clear the run tracker, the queued retry prompt and
-    /// D-03 answers (the client drop revokes its conversation), show
-    /// the new agent's empty state. No process starts until the
-    /// next message. The composer draft is panel-side and untouched.
-    fn confirm_agent_switch(&self) {
-        let confirmed = {
-            let mut state = self.0.lock().unwrap();
-            if state.acp_runs.running() {
-                state.agent_picker.cancel_pending();
-            }
-            state.agent_picker.confirm()
-        };
-        let Some(_to) = confirmed else {
-            self.emit_agent_list();
-            return;
-        };
-        self.new_conversation();
-        self.emit_agent_list();
-    }
-
-    fn cancel_agent_switch(&self) {
-        let _ = self.0.lock().unwrap().agent_picker.cancel_pending();
-        self.emit_agent_list();
     }
 
     fn emit_panel(&self, event: &super::panel_ipc::PanelEvent) {
@@ -4222,20 +5960,28 @@ impl Shared {
     }
 
     fn ensure_panel(&self) {
-        let (exists, window, open, bounds, bg) = {
+        let settings = settings_snapshot();
+        let (exists, window, open, bounds, system_theme, kind) = {
             let state = self.0.lock().unwrap();
             (
                 state.panel.is_some(),
                 state.window.clone(),
                 state.panel_shown(),
                 state.panel_rect(),
-                frame_color(state.kind, state.theme),
+                state.theme,
+                state.kind,
             )
         };
         if exists {
             return;
         }
         let Some(window) = window else { return };
+        let effective = effective_ui_theme(&settings.theme, system_theme);
+        let bg = if kind == WindowKind::Private {
+            FRAME_PRIVATE
+        } else {
+            content_dominant(&settings.color_theme, effective)
+        };
         let panel_ipc = self.clone();
         let built = build_child(
             WebViewBuilder::new()
@@ -4258,8 +6004,11 @@ impl Shared {
                 #[cfg(target_os = "macos")]
                 {
                     use wry::WebViewExtMacOS;
-                    set_webview_corner_radius(&view.webview(), CARD_RADIUS);
-                    suppress_page_focus(&view.webview(), !open);
+                    let wv = view.webview();
+                    set_webview_corner_radius(&wv, CARD_RADIUS);
+                    suppress_page_focus(&wv, !open);
+                    apply_interface_appearance(&wv, &settings.theme);
+                    set_webview_background(&wv, bg);
                 }
                 self.0.lock().unwrap().panel = Some(view);
                 self.order_panel();
@@ -4431,6 +6180,8 @@ impl Shared {
                 for script in early {
                     self.eval_panel(&script);
                 }
+                let settings = settings_snapshot();
+                self.emit_panel_appearance(&settings);
                 self.emit_chip();
                 self.emit_gate_state();
                 self.emit_agent_list();
@@ -4438,9 +6189,7 @@ impl Shared {
             }
             PanelCommand::OpenChat { id } => self.open_chat(id),
             PanelCommand::DeleteChat { id } => self.delete_chat(id),
-            PanelCommand::PickAgent { id, fresh } => self.pick_agent(id, fresh),
-            PanelCommand::ConfirmSwitch => self.confirm_agent_switch(),
-            PanelCommand::CancelSwitch => self.cancel_agent_switch(),
+            PanelCommand::OpenSettings { section } => self.open_settings_from_panel(&section),
             PanelCommand::ListModels => self.load_models(),
             PanelCommand::PickModel { value } => self.pick_model(value),
             PanelCommand::AnswerPermission {
@@ -4574,7 +6323,7 @@ impl Shared {
                     let state = self.0.lock().unwrap();
                     // Without messages the agent is only up from listing
                     // its models: the new conversation uses it.
-                    state.agent_picker.has_messages && !state.acp_runs.running()
+                    state.connection.has_messages && !state.acp_runs.running()
                 };
                 if fresh && old_conversation {
                     self.end_conversation();
@@ -4636,7 +6385,6 @@ impl Shared {
             state.acp_runs.reset();
             state.last_failed_prompt = None;
             // Transcript stays visible on restart: messages remain.
-            state.agent_picker.pending_id = None;
             state.acp_client_agent = None;
             // Read-only stays: the user never turned it off.
             state.acp_client.take()
@@ -4688,8 +6436,18 @@ impl Shared {
     ) -> Vec<crate::acp::client::MentionedTab> {
         mentions
             .into_iter()
-            .map(|m| {
+            .filter_map(|m| {
                 let id = TabId(m.id);
+                if self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .model
+                    .get(id)
+                    .is_some_and(is_lume_tab)
+                {
+                    return None;
+                }
                 self.wake_tab(id);
                 let mut state = self.0.lock().unwrap();
                 let page = state.model.get_mut(id).map(|tab| {
@@ -4697,11 +6455,11 @@ impl Shared {
                     tab.last_active_at = Instant::now();
                     (tab.title.clone(), tab.url.clone())
                 });
-                crate::acp::client::MentionedTab {
+                Some(crate::acp::client::MentionedTab {
                     label: m.label,
                     id,
                     page,
-                }
+                })
             })
             .collect()
     }
@@ -4711,7 +6469,7 @@ impl Shared {
         let (private, hub, socket, runtime, context) = {
             let state = self.0.lock().unwrap();
             let context = match state.model.active_tab() {
-                Some(tab) if tab.url.is_empty() || tab.url == "about:blank" => {
+                Some(tab) if tab.url.is_empty() || tab.url == "about:blank" || is_lume_tab(tab) => {
                     ActiveTabContext::NewTab
                 }
                 Some(tab) => ActiveTabContext::Normal {
@@ -4733,7 +6491,7 @@ impl Shared {
         }
         // The panel already shows the user bubble: from here on the
         // conversation has messages (even if this launch fails).
-        self.0.lock().unwrap().agent_picker.has_messages = true;
+        self.0.lock().unwrap().connection.mark_conversation();
         let (Some(hub), Some(socket), Some(runtime)) = (hub, socket, runtime) else {
             self.emit_error("bridge_unavailable", None);
             return;
@@ -4798,11 +6556,7 @@ impl Shared {
         // An ended client leaves here, with its events shown and its
         // unanswered prompts already on a new process.
         self.drain_acp_events();
-        let existing = {
-            let mut state = self.0.lock().unwrap();
-            state.agent_picker.cancel_pending();
-            state.acp_client.take()
-        };
+        let existing = self.0.lock().unwrap().acp_client.take();
         let mut client = existing.or_else(|| self.make_acp_client(hub, socket, runtime));
         if client
             .as_ref()
@@ -4850,7 +6604,7 @@ impl Shared {
     /// Why Summarize is disabled right now (None = enabled), host-side
     /// from tab kind/load/error + running state. Exact UI-SPEC copy.
     fn summarize_reason(&self) -> Option<String> {
-        let (private, url, loading, failed, running) = {
+        let (private, url, loading, failed, running, lume) = {
             let state = self.0.lock().unwrap();
             let tab = state.model.active_tab();
             (
@@ -4865,8 +6619,12 @@ impl Shared {
                         .is_some_and(|u| !u.is_empty())
                 }),
                 state.acp_runs.running(),
+                tab.is_some_and(is_lume_tab),
             )
         };
+        if lume {
+            return Some(tr("The Lume page is not shared with the agent").into());
+        }
         summarize_reason_for(private, url.as_deref(), loading, failed, running)
     }
 
@@ -4889,7 +6647,7 @@ impl Shared {
                 .model
                 .tabs()
                 .iter()
-                .filter(|t| t.owner.is_user())
+                .filter(|t| t.owner.is_user() && !is_lume_tab(t))
                 .filter_map(|t| {
                     let page = state.pages.get(&t.id)?;
                     let view = page.view.as_ref().filter(|_| page.extensions)?.webview();
@@ -5099,13 +6857,17 @@ impl Shared {
     /// a private window (no chip exists there).
     fn chip_label(&self) -> Option<String> {
         let state = self.0.lock().unwrap();
-        let owned = state.model.active_tab().map(|t| {
-            (
-                t.title.clone(),
-                t.url.clone(),
-                state.pages.get(&t.id).and_then(|p| p.failed_url.clone()),
-            )
-        });
+        let owned = state
+            .model
+            .active_tab()
+            .filter(|t| !is_lume_tab(t))
+            .map(|t| {
+                (
+                    t.title.clone(),
+                    t.url.clone(),
+                    state.pages.get(&t.id).and_then(|p| p.failed_url.clone()),
+                )
+            });
         chip_label_for(
             state.kind == WindowKind::Private,
             owned
@@ -5154,7 +6916,7 @@ impl Shared {
             return;
         };
         let chip_label = chip.unwrap_or_else(|| tr("No page attached").into());
-        self.0.lock().unwrap().agent_picker.has_messages = true;
+        self.0.lock().unwrap().connection.mark_conversation();
         let prompt_text = build_summary_prompt(tab, &context, &system_language());
         let was_open = self.0.lock().unwrap().panel_open;
         if !was_open {
@@ -5719,6 +7481,9 @@ impl Shared {
         match cmd {
             // Events emitted before chrome.js ran were dropped: resend all state.
             ChromeCommand::Ready => {
+                self.0.lock().unwrap().bookmark_sent = None;
+                let settings = settings_snapshot();
+                self.emit_chrome_appearance(&settings);
                 self.emit_tabs();
                 self.emit_active();
                 self.emit_external_access();
@@ -5845,18 +7610,49 @@ impl Shared {
                 #[cfg(target_os = "macos")]
                 if let Some(id) = self.active_id() {
                     let private = self.0.lock().unwrap().kind == WindowKind::Private;
-                    super::adblock::toggle(&self.tab_url(id), private);
-                    self.reload_tab(id);
+                    let url = self.tab_url(id);
+                    if private {
+                        super::adblock::toggle_private(&url);
+                        self.reload_tab(id);
+                    } else if let Some(site) = super::adblock::site_of(&url)
+                        && let Some(blocked) = super::adblock::status(&url, false)
+                    {
+                        let settings = settings_snapshot();
+                        let mut list = settings.ads_allowed_sites.clone();
+                        if blocked {
+                            list.push(site);
+                            list.sort();
+                            list.dedup();
+                        } else {
+                            list.retain(|s| !super::sleep::site_matches(&site, s));
+                        }
+                        let turn_on = !settings.block_ads && !blocked;
+                        update_settings(|s| {
+                            if turn_on {
+                                s.block_ads = true;
+                            }
+                            s.set("ads_allowed_sites", serde_json::json!(list));
+                        });
+                        self.reload_tab(id);
+                    }
                 }
             }
             ChromeCommand::ToggleShortcuts => self.toggle_cheat_sheet(),
             ChromeCommand::CloseShortcuts => self.close_cheat_sheet(),
             ChromeCommand::AddressFocusChanged { focused } => {
                 self.0.lock().unwrap().address_focused = focused;
+                if !focused {
+                    self.close_suggestions();
+                }
             }
             ChromeCommand::DragWindow => self.drag_window(),
             ChromeCommand::TitlebarDoubleClick => self.titlebar_double_click(),
             ChromeCommand::ToggleTabLayout => self.toggle_tab_layout(),
+            ChromeCommand::ToggleBookmark => self.toggle_bookmark(),
+            ChromeCommand::OpenHistory => self.open_page_section(Section::History),
+            ChromeCommand::OpenDownloads => self.open_page_section(Section::Downloads),
+            ChromeCommand::OpenSettings => self.open_page_section(Section::Settings),
+            ChromeCommand::Suggest { id, text } => self.handle_suggest(id, text),
         }
     }
 
@@ -5910,6 +7706,10 @@ impl Shared {
             ShortcutAction::SummarizeThisPage => self.request_summary(true),
             ShortcutAction::ToggleAgentChat => self.toggle_panel_from(None, PanelOpener::Shortcut),
             ShortcutAction::ToggleTabLayout => self.toggle_tab_layout(),
+            ShortcutAction::ToggleBookmark => self.toggle_bookmark(),
+            ShortcutAction::OpenHistory => self.open_page_section(Section::History),
+            ShortcutAction::OpenDownloads => self.open_page_section(Section::Downloads),
+            ShortcutAction::OpenSettings => self.open_page_section(Section::Settings),
         }
     }
 
@@ -6151,6 +7951,9 @@ impl Shared {
                     } else {
                         match state.model.get(p.cmd.tab) {
                             None => Some(super::driver::DriverError::TabNotFound),
+                            Some(t) if !agent_may_drive(t) => {
+                                Some(super::driver::DriverError::TabNotFound)
+                            }
                             Some(t) if ctx.no_wake && t.owner.is_user() && t.sleeping => {
                                 Some(super::driver::DriverError::TabAsleep)
                             }
@@ -6188,6 +7991,7 @@ impl Shared {
                 let state = self.0.lock().unwrap();
                 match state.model.get(tab) {
                     None => (false, false, false, false),
+                    Some(t) if !agent_may_drive(t) => (false, false, false, false),
                     Some(t) => (
                         true,
                         t.sleeping,
@@ -6279,8 +8083,19 @@ impl Shared {
                     }
                 }
                 Some(super::driver::js::TabCmd::CloseTab { tab }) => {
-                    self.close_tab(*tab);
-                    Ok("ok".to_string())
+                    let allowed = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .model
+                        .get(*tab)
+                        .is_some_and(agent_may_drive);
+                    if allowed {
+                        self.close_tab(*tab);
+                        Ok("ok".to_string())
+                    } else {
+                        Err(super::driver::DriverError::TabNotFound)
+                    }
                 }
                 #[cfg(debug_assertions)]
                 Some(super::driver::js::TabCmd::Open) => {
@@ -6297,8 +8112,19 @@ impl Shared {
                 }
                 #[cfg(debug_assertions)]
                 Some(super::driver::js::TabCmd::Activate(id)) => {
-                    self.activate_tab(*id);
-                    Ok("ok".to_string())
+                    let allowed = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .model
+                        .get(*id)
+                        .is_some_and(agent_may_drive);
+                    if allowed {
+                        self.activate_tab(*id);
+                        Ok("ok".to_string())
+                    } else {
+                        Err(super::driver::DriverError::TabNotFound)
+                    }
                 }
                 None => Err(super::driver::DriverError::TabNotFound),
             };
@@ -6420,6 +8246,8 @@ impl Shared {
             self.close_page_closed_tabs();
             self.run_downloads();
         }
+        self.poll_lume_page();
+        self.poll_suggestions();
         self.run_driver_commands();
         #[cfg(debug_assertions)]
         if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {
@@ -6441,14 +8269,19 @@ impl Shared {
         self.sweep_sleep_eligible();
         let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
         for id in tab_ids {
-            let (failed, moved) = {
+            let (failed, moved, moved_url) = {
                 let mut s = self.0.lock().unwrap();
                 let loading = s.model.get(id).is_some_and(|t| t.loading);
+                let lume = s.model.get(id).is_some_and(is_lume_tab);
+                let old_url = s.model.get(id).map(|t| t.url.clone());
                 let Some(page) = s.pages.get_mut(&id) else {
                     continue;
                 };
-                let failed =
-                    loading && !page.committed && page.load_started.is_some() && load_ended(page);
+                let failed = !lume
+                    && loading
+                    && !page.committed
+                    && page.load_started.is_some()
+                    && load_ended(page);
                 // TOOL-04: keep driver history bounds fresh across
                 // same-document moves (no Finished event fires there).
                 let bounds = page.view.as_ref().map(|view| {
@@ -6461,26 +8294,35 @@ impl Shared {
                 let live_url = page
                     .view
                     .as_ref()
-                    .filter(|_| !page.showing_error)
+                    .filter(|_| !page.showing_error && !lume)
                     .and_then(settled_url);
                 if let Some((back, forward)) = bounds {
                     s.driver_shared.note_history_bounds(id, back, forward);
                 }
                 // Sites like YouTube change page without a load, so the
                 // Back button and address follow the live view here.
+                let mut moved_url = false;
                 let moved = !failed
                     && live_url.is_some_and(|url| {
+                        let changed_url = old_url.as_deref() != Some(url.as_str());
                         s.model.get_mut(id).is_some_and(|tab| {
                             let (back, forward) = bounds.unwrap_or_default();
-                            tab.follow_live(url, back, forward)
+                            let changed = tab.follow_live(url, back, forward);
+                            if changed {
+                                moved_url = changed_url;
+                            }
+                            changed
                         })
                     });
-                (failed, moved)
+                (failed, moved, moved_url)
             };
             if failed {
                 self.fail(id);
             }
             if moved {
+                if moved_url {
+                    self.record_visit_if_allowed(id, false);
+                }
                 self.emit_tabs();
                 if self.active_id() == Some(id) {
                     self.emit_active();
@@ -6531,6 +8373,52 @@ impl Shared {
         let mut state = self.0.lock().unwrap();
         std::mem::replace(&mut state.close_requested, false)
     }
+}
+
+fn effective_download_dir() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        super::downloads::effective_download_folder()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        settings_snapshot().download_dir
+    }
+}
+
+fn live_download(id: i64) -> Option<(&'static str, i64, Option<i64>)> {
+    #[cfg(target_os = "macos")]
+    {
+        super::downloads::live(id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+fn open_download_path(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    super::downloads::open_path(path);
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+fn reveal_download_path(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    super::downloads::reveal_path(path);
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+fn cancel_download(id: i64) {
+    #[cfg(target_os = "macos")]
+    super::downloads::cancel_download(id);
+    #[cfg(not(target_os = "macos"))]
+    let _ = id;
 }
 
 #[cfg(target_os = "macos")]
@@ -6629,6 +8517,14 @@ fn chrome_protocol(_id: wry::WebViewId, request: Request<Vec<u8>>) -> Response<C
         (PANEL_JS, "text/javascript")
     } else if path.ends_with("panel.html") {
         (PANEL_HTML, "text/html")
+    } else if path.ends_with("pages.css") {
+        (PAGES_CSS, "text/css")
+    } else if path.ends_with("pages.js") {
+        (PAGES_JS, "text/javascript")
+    } else if path.ends_with("pages.html") {
+        (PAGES_HTML, "text/html")
+    } else if path.ends_with("themes.css") {
+        (THEMES_CSS, "text/css")
     } else if path.ends_with("chrome.css") {
         (CHROME_CSS, "text/css")
     } else if path.ends_with("chrome.js") {
@@ -6914,11 +8810,13 @@ impl BrowserWindow {
             WindowKind::Normal => "Lume",
             WindowKind::Private => tr("Lume — Private"),
         };
+        let settings = settings_snapshot();
         #[cfg(target_os = "macos")]
         let initial_theme = initial_macos_theme();
         #[cfg(not(target_os = "macos"))]
         let initial_theme = tao::window::Theme::Light;
-        let initial_bg = frame_color(kind, initial_theme);
+        let effective_initial = effective_ui_theme(&settings.theme, initial_theme);
+        let initial_bg = frame_color_for(kind, &settings.color_theme, effective_initial);
         #[allow(unused_mut)]
         let mut builder = WindowBuilder::new()
             .with_title(title)
@@ -6937,7 +8835,11 @@ impl BrowserWindow {
         }
         let window = Arc::new(builder.build(target)?);
         let theme = window.theme();
-        let bg = frame_color(kind, theme);
+        let bg = frame_color_for(
+            kind,
+            &settings.color_theme,
+            effective_ui_theme(&settings.theme, theme),
+        );
         apply_native_window_bg(&window, bg);
         let size = window.inner_size();
         // Writer thread spawn + launch restore are NORMAL-window only
@@ -6952,7 +8854,11 @@ impl BrowserWindow {
             WindowKind::Private => (None, None),
         };
         let writer_tx = writer.as_ref().and_then(|w| w.sender());
-        let tab_layout = load_tab_layout();
+        let tab_layout = if settings.tabs_side {
+            TabLayout::Side
+        } else {
+            TabLayout::Top
+        };
         let initial_layout = effective_layout(tab_layout, size);
         let shared = Shared::new(
             window.clone(),
@@ -6963,13 +8869,25 @@ impl BrowserWindow {
             writer_tx,
             runtime,
         );
+        ALL_WINDOWS.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|w| w.strong_count() > 0);
+            list.push(Arc::downgrade(&shared.0));
+        });
+        if kind == WindowKind::Normal {
+            NORMAL_WINDOWS.with(|list| {
+                let mut list = list.borrow_mut();
+                list.retain(|w| w.strong_count() > 0);
+                list.push(Arc::downgrade(&shared.0));
+            });
+        }
 
         let ipc = shared.clone();
         let chrome = build_child(
             WebViewBuilder::new()
                 .with_custom_protocol("lume".into(), chrome_protocol)
                 .with_url(chrome_url(kind, initial_layout))
-                .with_background_color(bg)
+                .with_transparent(true)
                 .with_ipc_handler(move |request: Request<String>| {
                     if let Some(cmd) = parse_command(request.body()) {
                         ipc.handle_command(cmd);
@@ -6978,6 +8896,12 @@ impl BrowserWindow {
             &window,
             chrome_bounds(size, initial_layout),
         )?;
+        let _ = chrome.set_background_color((0, 0, 0, 0));
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            apply_interface_appearance(&chrome.webview(), &settings.theme);
+        }
         shared.0.lock().unwrap().chrome = Some(chrome);
         shared.emit(&ChromeEvent::WindowKindChanged {
             private: kind == WindowKind::Private,
@@ -7004,10 +8928,14 @@ impl BrowserWindow {
             win.shared.open_tab(false);
             return Ok(win);
         }
-        let restored = db_path
-            .as_deref()
-            .and_then(load_snapshot_from)
-            .filter(|s| !s.tabs.is_empty());
+        let restored = if settings.reopen_tabs {
+            db_path
+                .as_deref()
+                .and_then(load_snapshot_from)
+                .filter(|s| !s.tabs.is_empty())
+        } else {
+            None
+        };
         match restored {
             Some(snapshot) => win.shared.restore_session(snapshot),
             None => win.shared.open_tab(false),
@@ -7076,7 +9004,7 @@ impl BrowserWindow {
             state.size = size;
             let layout = state.effective_layout();
             if let Some(chrome) = &state.chrome {
-                let bounds = if state.cheat_open {
+                let bounds = if state.chrome_expanded() {
                     full_bounds(size)
                 } else {
                     chrome_bounds(size, layout)
@@ -7183,7 +9111,8 @@ impl BrowserWindow {
     /// answer arrives on `tx`; the caller applies it on the main loop.
     pub fn confirm_external_access(&self, tx: std::sync::mpsc::Sender<bool>) {
         #[cfg(target_os = "macos")]
-        self.sheet(
+        sheet(
+            &self.window,
             tr("Allow external agents to control tabs?"),
             tr(
                 "An external agent (for example Claude Code in a terminal) will act \
@@ -7207,59 +9136,53 @@ impl BrowserWindow {
     /// Ask before an extension is downloaded and turned on.
     #[cfg(target_os = "macos")]
     pub fn confirm_extension(&self, id: &'static str, name: &str) {
-        let name = [("name", name)];
-        self.sheet(
-            &trf("Turn on {name}?", &name),
-            &trf(
-                "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",
-                &name,
-            ),
-            &[tr("Turn on"), tr("Cancel")],
-            move |yes| {
-                if yes {
-                    super::extensions::turn_on(id);
-                }
-            },
-        );
+        self.shared.confirm_extension(id, name);
     }
 
     #[cfg(target_os = "macos")]
     pub fn report_extension_failure(&self, name: &str) {
-        self.sheet(
+        sheet(
+            &self.window,
             &trf("Couldn't turn on {name}", &[("name", name)]),
             tr("Check your connection and try again."),
             &["OK"],
             |_| {},
         );
     }
+}
 
-    /// An alert attached to this window; `answer` gets whether the first
-    /// button was pressed.
-    #[cfg(target_os = "macos")]
-    fn sheet(&self, title: &str, text: &str, buttons: &[&str], answer: impl Fn(bool) + 'static) {
-        use block2::RcBlock;
-        use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
-        use objc2_foundation::NSString;
-        use tao::platform::macos::WindowExtMacOS;
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            answer(false);
-            return;
-        };
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str(title));
-        alert.setInformativeText(&NSString::from_str(text));
-        for button in buttons {
-            alert.addButtonWithTitle(&NSString::from_str(button));
-        }
-        let ns_window: &NSWindow = unsafe { &*(self.window.ns_window() as *const NSWindow) };
-        // The block keeps the alert alive until it is answered.
-        let shown = alert.clone();
-        let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
-            let _ = &shown;
-            answer(response == NSAlertFirstButtonReturn);
-        });
-        alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
+/// An alert attached to a window; `answer` gets whether the first button
+/// was pressed.
+#[cfg(target_os = "macos")]
+fn sheet(
+    window: &Window,
+    title: &str,
+    text: &str,
+    buttons: &[&str],
+    answer: impl Fn(bool) + 'static,
+) {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
+    use objc2_foundation::NSString;
+    use tao::platform::macos::WindowExtMacOS;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        answer(false);
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    for button in buttons {
+        alert.addButtonWithTitle(&NSString::from_str(button));
     }
+    let ns_window: &NSWindow = unsafe { &*(window.ns_window() as *const NSWindow) };
+    // The block keeps the alert alive until it is answered.
+    let shown = alert.clone();
+    let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+        let _ = &shown;
+        answer(response == NSAlertFirstButtonReturn);
+    });
+    alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
 }
 
 #[cfg(test)]
@@ -7482,27 +9405,6 @@ mod tests {
     }
 
     #[test]
-    fn stored_tab_layout_handles_missing_valid_and_garbage() {
-        let dir = std::env::temp_dir().join(format!("lume-layout-test-{}", uuid::Uuid::new_v4()));
-        let path = dir.join("layout.txt");
-        // Missing file -> Top.
-        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
-        // Valid write & read -> Side, then Top.
-        write_tab_layout_to(&path, TabLayout::Side);
-        assert_eq!(read_tab_layout_from(&path), TabLayout::Side);
-        write_tab_layout_to(&path, TabLayout::Top);
-        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
-        // Garbage or empty -> Top.
-        std::fs::write(&path, "left\n").unwrap();
-        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
-        std::fs::write(&path, "").unwrap();
-        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
-        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
-        assert_eq!(read_tab_layout_from(&path), TabLayout::Top);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn acp_run_tracker_suppresses_stale_terminal_and_keeps_leftovers() {
         let mut tracker = AcpRunTracker::default();
         tracker.on_send("one".into(), crate::browser::bridge::TurnKind::Message);
@@ -7535,51 +9437,6 @@ mod tests {
         assert!(tracker.new_line_pending, "caller keeps the fresh-line flag");
         // Idle terminal (no outstanding prompt) is never suppressed.
         assert!(!tracker.on_terminal());
-    }
-
-    #[test]
-    fn picker_silent_warn_cancel_confirm_and_running_reject() {
-        let mut picker = AgentPickerState::new();
-        assert_eq!(picker.active_id, "claude");
-        // Unknown id and same-id never switch.
-        assert_eq!(picker.pick("agy", false, false), PickOutcome::Unknown);
-        assert_eq!(picker.pick("claude", true, false), PickOutcome::Same);
-        // Silent: empty conversation.
-        assert_eq!(
-            picker.pick("codex", true, false),
-            PickOutcome::Silent("codex".into())
-        );
-        assert_eq!(picker.active_id, "codex");
-        assert_eq!(picker.confirm(), None, "nothing pending after silent");
-        // With messages: warning, active unchanged until confirm.
-        picker.has_messages = true;
-        assert_eq!(
-            picker.pick("opencode", true, false),
-            PickOutcome::Warn {
-                from: "codex".into(),
-                to: "opencode".into()
-            }
-        );
-        assert_eq!(picker.active_id, "codex");
-        // Cancel keeps the session and drops the pending switch.
-        assert!(picker.cancel_pending());
-        assert_eq!(picker.active_id, "codex");
-        assert!(picker.has_messages);
-        assert!(matches!(
-            picker.pick("opencode", true, false),
-            PickOutcome::Warn { .. }
-        ));
-        assert_eq!(picker.confirm(), Some("opencode".to_string()));
-        assert_eq!(picker.active_id, "opencode");
-        assert!(!picker.has_messages, "confirm clears the old conversation");
-        // Mid-turn picks are rejected host-side and clear any pending.
-        picker.has_messages = true;
-        assert_eq!(
-            picker.pick("claude", true, true),
-            PickOutcome::RejectRunning
-        );
-        assert_eq!(picker.active_id, "opencode");
-        assert_eq!(picker.pending_id, None);
     }
 
     #[test]
@@ -8023,5 +9880,190 @@ mod tests {
                 "case '{name}' failed"
             );
         }
+    }
+
+    #[test]
+    fn visit_rule_matrix_and_private_window_never_records() {
+        let normal = VisitFacts {
+            private: false,
+            user_tab: true,
+            lume_page: false,
+            extension: false,
+            error_page: false,
+            restored_or_woken: false,
+        };
+        assert!(should_record_visit(normal, "https://example.com/a"));
+        assert!(should_record_visit(normal, "http://example.com/a"));
+        for url in [
+            "file:///tmp/x",
+            "about:blank",
+            "javascript:void(0)",
+            "lume://chrome/pages.html",
+            "",
+        ] {
+            assert!(!should_record_visit(normal, url), "url={url}");
+        }
+        let blocked = [
+            VisitFacts {
+                private: true,
+                ..normal
+            },
+            VisitFacts {
+                user_tab: false,
+                ..normal
+            },
+            VisitFacts {
+                lume_page: true,
+                ..normal
+            },
+            VisitFacts {
+                extension: true,
+                ..normal
+            },
+            VisitFacts {
+                error_page: true,
+                ..normal
+            },
+            VisitFacts {
+                restored_or_woken: true,
+                ..normal
+            },
+        ];
+        for facts in blocked {
+            assert!(
+                !should_record_visit(facts, "https://example.com/a"),
+                "{facts:?}"
+            );
+        }
+        // The private window rule alone keeps every address out.
+        assert!(!should_record_visit(
+            VisitFacts {
+                private: true,
+                ..normal
+            },
+            "https://private.example/"
+        ));
+    }
+
+    #[test]
+    fn lume_page_tab_record_is_authoritative_and_hidden_from_agent_and_session() {
+        use super::super::tabs::{TabOwner, TabState};
+        let mut lume = TabState::new(TabId(7));
+        lume.lume_page = true;
+        lume.title = "History".into();
+        assert!(is_lume_tab(&lume));
+        assert!(!agent_sees_tab(&lume));
+        assert!(!agent_may_drive(&lume));
+        assert!(!session_tab_allowed(&lume));
+        assert!(mention_tabs(&[lume.clone()]).is_empty());
+        let mut user = TabState::new(TabId(8));
+        user.url = "https://example.com/".into();
+        assert!(agent_sees_tab(&user));
+        assert!(agent_may_drive(&user));
+        assert!(session_tab_allowed(&user));
+        // A URL that merely looks like the Lume page is not the record.
+        let mut fake = TabState::new(TabId(9));
+        fake.url = "lume://chrome/pages.html#history".into();
+        assert!(!is_lume_tab(&fake));
+        // A real record with a blank address still wins.
+        let mut blank_lume = TabState::new(TabId(10));
+        blank_lume.lume_page = true;
+        blank_lume.url = String::new();
+        assert!(is_lume_tab(&blank_lume));
+        assert!(!agent_may_drive(&blank_lume));
+
+        let mut agent = TabState::new(TabId(11));
+        agent.owner = TabOwner::Agent(3);
+        agent.url = "https://agent.example/".into();
+        let tabs = vec![user.clone(), lume.clone(), agent];
+        let kept: Vec<u64> = Shared::persisted_tabs(&tabs)
+            .iter()
+            .map(|t| t.id.0)
+            .collect();
+        assert_eq!(kept, vec![8]);
+    }
+
+    #[test]
+    fn missing_state_only_for_finished_files_that_are_gone() {
+        assert_eq!(page_download_state("done", true), "done");
+        assert_eq!(page_download_state("done", false), "missing");
+        assert_eq!(page_download_state("failed", false), "failed");
+        assert_eq!(page_download_state("cancelled", false), "cancelled");
+        assert_eq!(page_download_state("running", false), "running");
+    }
+    #[test]
+    fn settings_change_diff_marks_only_changed_fields() {
+        let base = Settings::default();
+        assert!(!diff_settings(&base, &base.clone()).any());
+        type Change = fn(&mut Settings);
+        let cases: Vec<(&str, Change)> = vec![
+            ("theme", |s| s.theme = "dark".into()),
+            ("colors", |s| s.color_theme = "forest".into()),
+            ("colors", |s| s.wallpaper = "mist".into()),
+            ("layout", |s| s.tabs_side = true),
+            ("agent", |s| s.agent = "codex".into()),
+            ("ads", |s| s.block_ads = false),
+            ("ads", |s| s.ads_allowed_sites = vec!["example.com".into()]),
+            ("cookies", |s| {
+                s.cookies_blocked_sites = vec!["example.com".into()]
+            }),
+            ("search", |s| s.search_engine = "bing".into()),
+            ("sleep", |s| s.sleep_minutes = 0),
+            ("sleep", |s| s.never_sleep = vec!["example.com".into()]),
+            ("downloads", |s| s.ask_where_to_save = true),
+            ("downloads", |s| s.download_dir = "/tmp".into()),
+            ("reopen", |s| s.reopen_tabs = false),
+            ("autoplay", |s| s.block_autoplay = true),
+        ];
+        for (field, change) in cases {
+            let mut next = base.clone();
+            change(&mut next);
+            let diff = diff_settings(&base, &next);
+            let flags = [
+                ("theme", diff.theme),
+                ("colors", diff.colors),
+                ("layout", diff.layout),
+                ("agent", diff.agent),
+                ("ads", diff.ads),
+                ("cookies", diff.cookies),
+                ("search", diff.search),
+                ("sleep", diff.sleep),
+                ("downloads", diff.downloads),
+                ("reopen", diff.reopen),
+                ("autoplay", diff.autoplay),
+            ];
+            for (name, set) in flags {
+                assert_eq!(set, name == field, "field {field} changed; {name} flag");
+            }
+        }
+    }
+
+    #[test]
+    fn connection_rule_empty_open_and_old_chat() {
+        let mut conn = ConnectionState::new("claude");
+        assert_eq!(conn.active_id, "claude");
+        // Empty conversation follows the setting at once.
+        assert!(conn.agent_setting_changed("codex"));
+        assert_eq!(conn.active_id, "codex");
+        assert!(!conn.agent_setting_changed("codex"));
+        // Open conversation keeps its agent.
+        conn.mark_conversation();
+        assert!(!conn.agent_setting_changed("opencode"));
+        assert_eq!(conn.active_id, "codex");
+        // Ending it starts the next conversation with the setting.
+        conn.reset("opencode");
+        assert_eq!(conn.active_id, "opencode");
+        assert!(!conn.has_messages);
+        // An old chat opens with its own agent, then the setting wins again.
+        conn.open_chat("claude", true);
+        assert_eq!(conn.active_id, "claude");
+        assert!(conn.has_messages);
+        assert!(!conn.agent_setting_changed("opencode"));
+        conn.reset("opencode");
+        assert_eq!(conn.active_id, "opencode");
+        // Unknown chat agent does not replace the current one.
+        conn.open_chat("ghost", false);
+        assert_eq!(conn.active_id, "opencode");
+        assert!(conn.has_messages);
     }
 }

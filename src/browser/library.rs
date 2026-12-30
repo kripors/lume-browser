@@ -113,6 +113,7 @@ pub struct DownloadItem {
     pub id: i64,
     pub name: String,
     pub url: String,
+    pub path: String,
     pub state: String,
     pub received: i64,
     pub total: Option<i64>,
@@ -180,6 +181,10 @@ enum Job {
     Downloads {
         limit: usize,
         reply: mpsc::Sender<Vec<DownloadItem>>,
+    },
+    DownloadPath {
+        id: i64,
+        reply: mpsc::Sender<Option<String>>,
     },
     RemoveDownload(i64),
     ClearFinished,
@@ -392,6 +397,11 @@ impl LibraryStore {
         self.ask(|reply| Job::Downloads { limit, reply }, Vec::new())
     }
 
+    /// Path kept for a download row; never shown to the page.
+    pub fn download_path(&self, id: i64) -> Option<String> {
+        self.ask(|reply| Job::DownloadPath { id, reply }, None)
+    }
+
     pub fn remove_download(&self, id: i64) {
         self.send(Job::RemoveDownload(id));
     }
@@ -526,6 +536,14 @@ fn run(conn: &Connection, job: Job) -> Result<()> {
         Job::Downloads { limit, reply } => {
             let _ = reply.send(downloads(conn, limit)?);
         }
+        Job::DownloadPath { id, reply } => {
+            let path = conn
+                .query_row("SELECT path FROM downloads WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let _ = reply.send(path);
+        }
         Job::RemoveDownload(id) => {
             conn.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
         }
@@ -553,7 +571,7 @@ fn fold_latin(c: char) -> char {
 }
 
 /// Lower-case and strip Latin accents so search ignores both.
-fn fold_text(s: &str) -> String {
+pub(super) fn fold_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         if ('\u{0300}'..='\u{036f}').contains(&ch) {
@@ -570,7 +588,7 @@ fn fold_text(s: &str) -> String {
     out
 }
 
-fn fold_words(s: &str) -> String {
+pub(super) fn fold_words(s: &str) -> String {
     let folded = fold_text(s);
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -587,7 +605,7 @@ fn fold_words(s: &str) -> String {
     words.join(" ")
 }
 
-fn url_key(url: &str) -> String {
+pub(super) fn url_key(url: &str) -> String {
     let folded = fold_text(url.trim());
     let rest = folded
         .strip_prefix("https://")
@@ -596,7 +614,7 @@ fn url_key(url: &str) -> String {
     rest.strip_prefix("www.").unwrap_or(rest).to_string()
 }
 
-fn fold_query(text: &str) -> String {
+pub(super) fn fold_query(text: &str) -> String {
     url_key(text.trim())
 }
 
@@ -1355,7 +1373,7 @@ fn suggest_bookmarks(conn: &Connection, text: &str, limit: usize) -> Result<Vec<
 
 fn downloads(conn: &Connection, limit: usize) -> Result<Vec<DownloadItem>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, url, state, received, total, at FROM downloads \
+        "SELECT id, name, url, path, state, received, total, at FROM downloads \
          ORDER BY at DESC, id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit as i64], |r| {
@@ -1363,10 +1381,11 @@ fn downloads(conn: &Connection, limit: usize) -> Result<Vec<DownloadItem>> {
             id: r.get(0)?,
             name: r.get(1)?,
             url: r.get(2)?,
-            state: r.get(3)?,
-            received: r.get(4)?,
-            total: r.get(5)?,
-            at: r.get(6)?,
+            path: r.get(3)?,
+            state: r.get(4)?,
+            received: r.get(5)?,
+            total: r.get(6)?,
+            at: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1536,8 +1555,11 @@ mod tests {
         let base = now_ms();
         let (lib, dir, path) = store("purge");
         lib.visit("https://a.com/", "A");
+        std::thread::sleep(Duration::from_millis(2));
         lib.visit("https://b.com/", "B");
+        std::thread::sleep(Duration::from_millis(2));
         lib.visit("https://c.com/", "C");
+        std::thread::sleep(Duration::from_millis(2));
         let rows = lib.history("", None, 10);
         assert_eq!(rows.len(), 3);
         let deleted = rows[1].id;
@@ -1886,6 +1908,11 @@ mod tests {
         assert_eq!(rows[0].total, None);
         assert_eq!(rows[0].name, "b.bin");
         assert_eq!(rows[0].url, "https://b.com/b");
+        assert_eq!(rows[0].path, "/tmp/b");
+        assert_eq!(
+            lib.download_path(first),
+            Some(file.to_string_lossy().into_owned())
+        );
         lib.finish_download(first, "done", 50, Some(100));
         let rows = lib.downloads(10);
         let done = rows.iter().find(|r| r.id == first).unwrap();

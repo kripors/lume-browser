@@ -128,6 +128,10 @@ const PT: &[(&str, &str)] = &[
     ("Not secure", "Não seguro"),
     ("Search or enter address", "Pesquise ou digite um endereço"),
     ("Address and search bar", "Barra de endereço e pesquisa"),
+    ("Suggestions", "Sugestões"),
+    ("Switch to tab", "Ir para a aba"),
+    ("Open tab", "Aba aberta"),
+    ("Bookmark", "Favorito"),
     ("Reset zoom to actual size", "Voltar ao tamanho real"),
     ("Summarize this page", "Resumir esta página"),
     ("Summarize this page (⌘⇧S)", "Resumir esta página (⌘⇧S)"),
@@ -276,21 +280,11 @@ const PT: &[(&str, &str)] = &[
         "Modelo rápido antigo para tarefas simples.",
     ),
     (
-        "Stop the current reply before switching agent",
-        "Pare a resposta atual antes de trocar de agente",
-    ),
-    (
         "New conversation — wait for the current reply to finish",
         "Nova conversa: espere a resposta atual terminar",
     ),
     ("Close agent chat", "Fechar chat com o agente"),
     ("Close agent chat (Esc)", "Fechar chat com o agente (Esc)"),
-    (
-        "Start a new conversation with {agent}? The current conversation will end.",
-        "Começar uma nova conversa com {agent}? A conversa atual será encerrada.",
-    ),
-    ("Start new conversation", "Começar nova conversa"),
-    ("Keep {agent}", "Continuar com {agent}"),
     // Chat: messages
     ("Conversation", "Conversa"),
     ("Chat with {agent}", "Converse com {agent}"),
@@ -647,8 +641,8 @@ const PT: &[(&str, &str)] = &[
         "Escolha o que limpar primeiro.",
     ),
     (
-        "Clear {what} for {period}? This cannot be undone.",
-        "Limpar {what} de {period}? Não dá para desfazer.",
+        "Clear {what}? Period: {period}. This cannot be undone.",
+        "Limpar {what}? Período: {period}. Não dá para desfazer.",
     ),
     ("Clear", "Limpar"),
     ("browsing history", "histórico de navegação"),
@@ -732,6 +726,48 @@ const PT: &[(&str, &str)] = &[
         "Não foi possível importar do Comet: {error}",
     ),
     ("Remove site", "Remover site"),
+    (
+        "Changes the next new conversation.",
+        "Vale para a próxima conversa nova.",
+    ),
+    (
+        "Applies to pages opened after the change.",
+        "Vale para páginas abertas depois da mudança.",
+    ),
+    (
+        "Extensions use their own data. Clearing site data does not sign you out of them.",
+        "As extensões usam dados próprios. Limpar dados de sites não desconecta você delas.",
+    ),
+    ("Bookmark This Page", "Favoritar Esta Página"),
+    ("Bookmark this page", "Favoritar esta página"),
+    ("Bookmark this page (⌘D)", "Favoritar esta página (⌘D)"),
+    ("Remove bookmark", "Remover favorito"),
+    ("Remove bookmark (⌘D)", "Remover favorito (⌘D)"),
+    (
+        "The Lume page is not shared with the agent",
+        "A página do Lume não é compartilhada com o agente",
+    ),
+    ("Show All Downloads", "Mostrar Todos os Downloads"),
+    (
+        "Comet bookmarks file not found.",
+        "Arquivo de favoritos do Comet não encontrado.",
+    ),
+    (
+        "Comet bookmarks file is not valid.",
+        "Arquivo de favoritos do Comet inválido.",
+    ),
+    // Appearance and model menu
+    ("Change connection…", "Mudar conexão…"),
+    ("Color theme", "Tema de cor"),
+    ("Wallpaper", "Papel de parede"),
+    ("Graphite", "Grafite"),
+    ("Forest", "Floresta"),
+    ("Sunset", "Pôr do sol"),
+    ("Rose", "Rosa"),
+    ("None", "Nenhum"),
+    ("Dunes", "Dunas"),
+    ("Mist", "Névoa"),
+    ("Night", "Noite"),
 ];
 
 #[cfg(test)]

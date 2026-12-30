@@ -4,7 +4,24 @@
 // through textContent. Messages are the ones fixed in 06-CONTRACT.md.
 const $ = (id) => document.getElementById(id);
 const SECTIONS = ["history", "bookmarks", "downloads", "settings"];
+const COLOR_THEMES = new Set(["lume", "graphite", "forest", "sunset", "rose"]);
+const WALLPAPERS = new Set(["", "aurora", "dunes", "mist", "night"]);
+const SETTINGS_ANCHORS = {
+  agent: "settings-agent",
+  "new-tab": "settings-new-tab",
+  "clear-data": "clear-data",
+};
 const PAGE_LANG = document.documentElement.lang || undefined;
+
+function normalizeColorTheme(value) {
+  return typeof value === "string" && COLOR_THEMES.has(value) ? value : "lume";
+}
+function normalizeWallpaper(value) {
+  return typeof value === "string" && WALLPAPERS.has(value) ? value : "";
+}
+function applyAppearance(event) {
+  document.documentElement.dataset.color = normalizeColorTheme(event.color_theme);
+}
 
 function send(msg) {
   window.ipc.postMessage(JSON.stringify(msg));
@@ -141,7 +158,7 @@ function normalizeSite(raw) {
 
 let currentSection = null;
 
-function setSection(name, syncHash = true) {
+function setSection(name, syncHash = true, anchor = null) {
   if (!SECTIONS.includes(name)) name = "history";
   const changed = currentSection !== name;
   currentSection = name;
@@ -159,6 +176,14 @@ function setSection(name, syncHash = true) {
   if (name === "settings" && (changed || !sitesRequested)) {
     sitesRequested = true;
     send({ type: "sites_get" });
+  }
+  if (name === "settings" && anchor && Object.hasOwn(SETTINGS_ANCHORS, anchor)) {
+    const target = $(SETTINGS_ANCHORS[anchor]);
+    if (target) {
+      target.scrollIntoView({ block: "start" });
+      const focusEl = target.querySelector('input:checked:not(:disabled), input:not(:disabled), [tabindex="-1"]');
+      if (focusEl && typeof focusEl.focus === "function") focusEl.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -855,6 +880,10 @@ $("clear-downloads").addEventListener("click", () => send({ type: "downloads_cle
 
 let lastSettings = {};
 let sitesRequested = false;
+// Other tabs store data while this one is in the back.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && currentSection === "settings") send({ type: "sites_get" });
+});
 let sitesItems = [];
 let agentSig = null;
 let extSig = null;
@@ -1009,6 +1038,14 @@ function revertSetting(key, el) {
   else el.value = String(value);
 }
 
+function syncSwatchGroup(key, value) {
+  const group = document.querySelector(`[data-swatch-group="${key}"]`);
+  if (!group) return;
+  for (const input of group.querySelectorAll('input[type="radio"]')) {
+    input.checked = input.value === value;
+  }
+}
+
 function onSettings(event) {
   lastSettings = event.values && typeof event.values === "object" ? event.values : {};
   const values = lastSettings;
@@ -1018,6 +1055,8 @@ function onSettings(event) {
     if (el.type === "checkbox") el.checked = !!values[key];
     else el.value = String(values[key]);
   }
+  syncSwatchGroup("color_theme", normalizeColorTheme(values.color_theme));
+  syncSwatchGroup("wallpaper", normalizeWallpaper(values.wallpaper));
   const shownDir = typeof event.download_dir_shown === "string" ? event.download_dir_shown : "";
   $("download-dir-shown").textContent = shownDir || tr("Default folder");
   renderAgents(event.agents || [], values.agent);
@@ -1076,6 +1115,15 @@ for (const input of document.querySelectorAll("[data-site-input]")) {
   });
 }
 
+for (const group of document.querySelectorAll("[data-swatch-group]")) {
+  const key = group.dataset.swatchGroup;
+  group.addEventListener("change", (e) => {
+    const input = e.target.closest('input[type="radio"]');
+    if (!input || input.disabled) return;
+    send({ type: "settings_set", key, value: input.value });
+  });
+}
+
 $("agent-options").addEventListener("change", (e) => {
   const input = e.target.closest('input[type="radio"]');
   if (!input || input.disabled) return;
@@ -1104,7 +1152,7 @@ $("clear-data-btn").addEventListener("click", (e) => {
   const periodLabel = opt ? opt.textContent : period;
   askConfirm({
     title: tr("Clear data"),
-    message: tr("Clear {what} for {period}? This cannot be undone.", {
+    message: tr("Clear {what}? Period: {period}. This cannot be undone.", {
       what: labels.join(", "),
       period: periodLabel,
     }),
@@ -1123,7 +1171,14 @@ window.__lume_receive = (event) => {
   if (!event || typeof event !== "object") return;
   switch (event.type) {
     case "section":
-      setSection(typeof event.name === "string" ? event.name : "history", true);
+      setSection(
+        typeof event.name === "string" ? event.name : "history",
+        true,
+        typeof event.anchor === "string" ? event.anchor : null
+      );
+      break;
+    case "appearance":
+      applyAppearance(event);
       break;
     case "history":
       onHistory(event);

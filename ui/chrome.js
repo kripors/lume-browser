@@ -17,6 +17,7 @@ const searchIcon = $("search-icon");
 const lockIcon = $("lock-icon");
 const notSecure = $("not-secure-label");
 const zoomBtn = $("zoom-indicator");
+const bookmarkBtn = $("bookmark-btn");
 const privatePill = $("private-pill");
 const externalPill = $("external-pill");
 const chatBtn = $("chat-btn");
@@ -30,6 +31,7 @@ const waitingDot = $("waiting-dot");
 let panelOpen = false;
 let panelWaiting = false;
 let sideMode = false;
+let suggestOpen = false; // applyLayout reads it while this script starts
 function applyLayout(isSide) {
   sideMode = !!isSide;
   document.body.classList.toggle("side", sideMode);
@@ -52,6 +54,10 @@ function applyLayout(isSide) {
   insertEl.style.top = "";
   const activeEl = tabsEl.querySelector(".tab.active");
   if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (suggestOpen) {
+    positionSuggestions();
+    requestAnimationFrame(positionSuggestions);
+  }
 }
 function applySummarizeState(enabled, reason) {
   if (!summarizeBtn) return;
@@ -71,6 +77,13 @@ function applyPanelWaiting() {
     chatBtn.setAttribute("aria-label", tr(panelWaiting ? "Agent chat: waiting for your answer" : "Agent chat"));
     chatBtn.title = tr(panelWaiting ? "Agent chat: waiting for your answer (⌘⇧A)" : "Agent chat (⌘⇧A)");
   }
+}
+const COLOR_THEMES = new Set(["lume", "graphite", "forest", "sunset", "rose"]);
+function applyAppearance(event) {
+  const color = typeof event.color_theme === "string" && COLOR_THEMES.has(event.color_theme)
+    ? event.color_theme
+    : "lume";
+  document.documentElement.dataset.color = color;
 }
 function applyPrivate(isPrivate) {
   document.body.classList.toggle("private", !!isPrivate);
@@ -104,6 +117,19 @@ applyPrivate(initParams.has("private"));
 applyLayout(initParams.has("side"));
 const cheatEl = $("cheat-sheet");
 const cheatRowsEl = $("cheat-rows");
+const suggestionsEl = $("suggestions");
+
+const SUGGEST_INTERVAL_MS = 60;
+let suggestItems = [];
+let suggestIndex = -1;
+let suggestTyped = "";
+let suggestReqId = 0;
+let suggestTimer = null;
+let suggestPendingText = null;
+let suggestLastSentAt = 0;
+let suggestHostActive = false;
+let suggestComposing = false;
+let suggestJustEndedComp = false;
 
 let tabs = new Map(); // id -> TabInfo snapshot from host
 let activeId = null;
@@ -335,7 +361,217 @@ function renderTabs() {
 window.addEventListener("resize", () => {
   const el = tabsEl.querySelector(".tab.active");
   if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (suggestOpen) positionSuggestions();
 });
+window.addEventListener("blur", () => closeSuggestions());
+
+function suggestIcon(kind) {
+  const wrap = document.createElement("span");
+  wrap.className = "suggest-icon";
+  wrap.setAttribute("aria-hidden", "true");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  if (kind === "tab") {
+    const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    r.setAttribute("x", "2.5"); r.setAttribute("y", "3.5");
+    r.setAttribute("width", "11"); r.setAttribute("height", "9"); r.setAttribute("rx", "1.8");
+    r.setAttribute("fill", "none"); r.setAttribute("stroke", "currentColor"); r.setAttribute("stroke-width", "1.4");
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("d", "M2.5 6.5h11M6.5 3.5v3");
+    p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor");
+    p.setAttribute("stroke-width", "1.4"); p.setAttribute("stroke-linecap", "round");
+    svg.append(r, p);
+  } else if (kind === "bookmark") {
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("d", "M8 2.2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.4l-3.6 1.9.7-4L2.2 6.5l4-.6z");
+    p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor");
+    p.setAttribute("stroke-width", "1.4"); p.setAttribute("stroke-linejoin", "round");
+    svg.append(p);
+  } else {
+    const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c.setAttribute("cx", "8"); c.setAttribute("cy", "8"); c.setAttribute("r", "5.5");
+    c.setAttribute("fill", "none"); c.setAttribute("stroke", "currentColor"); c.setAttribute("stroke-width", "1.4");
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("d", "M8 5v3.2l2.2 1.4");
+    p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor");
+    p.setAttribute("stroke-width", "1.4"); p.setAttribute("stroke-linecap", "round");
+    p.setAttribute("stroke-linejoin", "round");
+    svg.append(c, p);
+  }
+  wrap.appendChild(svg);
+  return wrap;
+}
+
+function positionSuggestions() {
+  if (!suggestOpen) return;
+  const wrap = addressEl.closest("#address-wrap");
+  if (!wrap) return;
+  const r = wrap.getBoundingClientRect();
+  const top = Math.round(r.bottom + 6);
+  const left = Math.round(r.left);
+  suggestionsEl.style.top = top + "px";
+  suggestionsEl.style.left = left + "px";
+  suggestionsEl.style.width = sideMode ? "" : Math.max(200, Math.round(r.width)) + "px";
+  suggestionsEl.style.maxHeight = Math.max(80, window.innerHeight - top - 12) + "px";
+}
+
+function updateSuggestSelection(nextIndex) {
+  suggestIndex = nextIndex;
+  const rows = suggestionsEl.children;
+  for (let i = 0; i < rows.length; i++) {
+    const selected = i === suggestIndex;
+    rows[i].classList.toggle("selected", selected);
+    rows[i].setAttribute("aria-selected", selected ? "true" : "false");
+  }
+  if (suggestIndex >= 0 && suggestIndex < suggestItems.length) {
+    addressEl.setAttribute("aria-activedescendant", "suggest-opt-" + suggestIndex);
+    addressEl.value = suggestItems[suggestIndex].url;
+    if (rows[suggestIndex]) rows[suggestIndex].scrollIntoView({ block: "nearest" });
+  } else {
+    addressEl.removeAttribute("aria-activedescendant");
+    addressEl.value = suggestTyped;
+  }
+}
+
+function closeSuggestions(notifyHost = true) {
+  if (suggestTimer != null) {
+    clearTimeout(suggestTimer);
+    suggestTimer = null;
+  }
+  suggestPendingText = null;
+  suggestReqId += 1;
+  const wasHostActive = suggestHostActive;
+  suggestHostActive = false;
+  suggestOpen = false;
+  suggestItems = [];
+  suggestIndex = -1;
+  suggestionsEl.hidden = true;
+  suggestionsEl.textContent = "";
+  document.body.classList.remove("suggest-open");
+  addressEl.setAttribute("aria-expanded", "false");
+  addressEl.removeAttribute("aria-activedescendant");
+  if (notifyHost && wasHostActive) {
+    send({ type: "suggest", id: suggestReqId, text: "" });
+  }
+}
+
+function sendSuggestNow(text) {
+  suggestLastSentAt = performance.now();
+  suggestReqId += 1;
+  suggestHostActive = true;
+  send({ type: "suggest", id: suggestReqId, text });
+}
+
+function scheduleSuggest(text) {
+  if (!text.trim()) {
+    closeSuggestions();
+    return;
+  }
+  suggestTyped = text;
+  suggestPendingText = text;
+  const elapsed = performance.now() - suggestLastSentAt;
+  if (elapsed >= SUGGEST_INTERVAL_MS && suggestTimer == null) {
+    suggestPendingText = null;
+    sendSuggestNow(text);
+    return;
+  }
+  if (suggestTimer == null) {
+    const wait = Math.max(0, SUGGEST_INTERVAL_MS - elapsed);
+    suggestTimer = setTimeout(() => {
+      suggestTimer = null;
+      if (suggestPendingText != null && !suggestComposing && document.activeElement === addressEl) {
+        const next = suggestPendingText;
+        suggestPendingText = null;
+        if (next.trim()) sendSuggestNow(next);
+      } else {
+        suggestPendingText = null;
+      }
+    }, wait);
+  }
+}
+
+function activateSuggestion(item) {
+  closeSuggestions();
+  if (activeId != null) drafts.delete(activeId);
+  if (item.kind === "tab" && item.tab != null) {
+    send({ type: "activate_tab", tab_id: item.tab });
+  } else {
+    send({ type: "navigate", input: item.url });
+  }
+  addressEl.blur();
+}
+
+function renderSuggestions(items) {
+  suggestItems = items.slice(0, 6);
+  suggestIndex = -1;
+  addressEl.removeAttribute("aria-activedescendant");
+  suggestionsEl.textContent = "";
+  if (!suggestItems.length) {
+    suggestHostActive = false;
+    suggestOpen = false;
+    suggestionsEl.hidden = true;
+    document.body.classList.remove("suggest-open");
+    addressEl.setAttribute("aria-expanded", "false");
+    return;
+  }
+  suggestItems.forEach((item, i) => {
+    const row = document.createElement("div");
+    row.className = "suggest-row";
+    row.id = "suggest-opt-" + i;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "false");
+
+    row.appendChild(suggestIcon(item.kind));
+
+    const srKind = document.createElement("span");
+    srKind.className = "visually-hidden";
+    srKind.textContent = tr(
+      item.kind === "tab" ? "Open tab"
+        : item.kind === "bookmark" ? "Bookmark"
+        : "History"
+    ) + ": ";
+    row.appendChild(srKind);
+
+    const shownUrl = displayOf(item.url);
+    const titleText = (item.title || "").trim();
+    if (titleText && titleText !== shownUrl) {
+      const title = document.createElement("span");
+      title.className = "suggest-title";
+      title.textContent = titleText;
+      row.appendChild(title);
+    }
+
+    const urlSpan = document.createElement("span");
+    urlSpan.className = "suggest-url" + (!titleText || titleText === shownUrl ? " only" : "");
+    urlSpan.textContent = shownUrl;
+    row.appendChild(urlSpan);
+
+    if (item.kind === "tab") {
+      const badge = document.createElement("span");
+      badge.className = "suggest-badge";
+      badge.setAttribute("aria-hidden", "true");
+      badge.textContent = tr("Switch to tab");
+      row.appendChild(badge);
+    }
+
+    row.addEventListener("mousedown", (e) => e.preventDefault());
+    row.addEventListener("click", (e) => {
+      e.preventDefault();
+      activateSuggestion(item);
+    });
+    suggestionsEl.appendChild(row);
+  });
+  suggestOpen = true;
+  suggestionsEl.hidden = false;
+  document.body.classList.add("suggest-open");
+  addressEl.setAttribute("aria-expanded", "true");
+  positionSuggestions();
+  requestAnimationFrame(positionSuggestions);
+}
+
+suggestionsEl.addEventListener("mousedown", (e) => e.preventDefault());
 
 function renderNav() {
   const tab = activeTab();
@@ -354,8 +590,10 @@ window.__lume_receive = (event) => {
         if (prevUrls.has(t.id) && prevUrls.get(t.id) !== t.url) drafts.delete(t.id);
       }
       for (const id of [...drafts.keys()]) if (!next.has(id)) drafts.delete(id);
+      const nextActive = event.active_id == null ? null : event.active_id;
+      if (nextActive !== activeId) closeSuggestions();
       tabs = next;
-      activeId = event.active_id == null ? null : event.active_id;
+      activeId = nextActive;
       loading = !!(activeTab() && activeTab().loading);
       renderTabs();
       renderAddress();
@@ -363,6 +601,7 @@ window.__lume_receive = (event) => {
       break;
     }
     case "tab_activated":
+      closeSuggestions();
       activeId = event.tab_id;
       renderTabs();
       renderAddress();
@@ -373,6 +612,7 @@ window.__lume_receive = (event) => {
       break;
     case "window_fullscreen_changed":
       document.body.classList.toggle("fullscreen", !!event.fullscreen);
+      if (suggestOpen) requestAnimationFrame(positionSuggestions);
       break;
     case "layout_changed":
       applyLayout(!!event.side);
@@ -415,6 +655,7 @@ window.__lume_receive = (event) => {
       break;
     }
     case "cheat_sheet_opened": {
+      closeSuggestions(false);
       cheatRowsEl.textContent = "";
       for (const row of event.rows || []) {
         const line = document.createElement("div");
@@ -447,6 +688,16 @@ window.__lume_receive = (event) => {
       panelWaiting = !!event.waiting;
       applyPanelWaiting();
       break;
+    case "bookmark_state": {
+      if (bookmarkBtn) {
+        bookmarkBtn.hidden = !event.visible;
+        const on = !!event.bookmarked;
+        bookmarkBtn.setAttribute("aria-pressed", on ? "true" : "false");
+        bookmarkBtn.setAttribute("aria-label", tr(on ? "Remove bookmark" : "Bookmark this page"));
+        bookmarkBtn.title = tr(on ? "Remove bookmark (⌘D)" : "Bookmark this page (⌘D)");
+      }
+      break;
+    }
     case "downloads_state": {
       const percent = event.progress == null ? null : Math.floor(event.progress * 100);
       const text = !event.running ? tr("Downloads")
@@ -475,6 +726,14 @@ window.__lume_receive = (event) => {
     }
     case "summarize_state":
       applySummarizeState(!!event.enabled, event.reason || null);
+      break;
+    case "appearance":
+      applyAppearance(event);
+      break;
+    case "suggestions":
+      if (event.id !== suggestReqId) break;
+      if (document.activeElement !== addressEl || suggestComposing || !cheatEl.hidden) break;
+      renderSuggestions(event.items || []);
       break;
   }
 };
@@ -516,6 +775,7 @@ window.__lume_focus_chat = () => {
 };
 
 window.__lume_focus_address = () => {
+  closeSuggestions();
   addressEl.focus();
   // Focus shows full URL (or preserved draft) with all text selected (D-11).
   const tab = activeTab();
@@ -532,19 +792,68 @@ addressEl.addEventListener("focus", () => {
   addressEl.select();
 });
 addressEl.addEventListener("blur", () => {
+  closeSuggestions();
   send({ type: "address_focus_changed", focused: false });
   renderAddress();
 });
-addressEl.addEventListener("input", () => {
+addressEl.addEventListener("compositionstart", () => {
+  suggestComposing = true;
+  closeSuggestions();
+});
+addressEl.addEventListener("compositionend", () => {
+  suggestComposing = false;
+  suggestJustEndedComp = true;
+  setTimeout(() => { suggestJustEndedComp = false; }, 0);
   if (activeId != null) drafts.set(activeId, addressEl.value);
+  if (document.activeElement === addressEl) scheduleSuggest(addressEl.value);
+});
+addressEl.addEventListener("input", (e) => {
+  if (activeId != null) drafts.set(activeId, addressEl.value);
+  if (e.isComposing || suggestComposing) {
+    closeSuggestions();
+    return;
+  }
+  scheduleSuggest(addressEl.value);
 });
 addressEl.addEventListener("keydown", (e) => {
+  if (e.isComposing || suggestComposing || e.keyCode === 229) return;
+  if (e.key === "Enter" && suggestJustEndedComp) return;
+  if (e.key === "ArrowDown" && suggestOpen && suggestItems.length > 0) {
+    e.preventDefault();
+    const next = suggestIndex >= suggestItems.length - 1 ? -1 : suggestIndex + 1;
+    updateSuggestSelection(next);
+    return;
+  }
+  if (e.key === "ArrowUp" && suggestOpen && suggestItems.length > 0) {
+    e.preventDefault();
+    const next = suggestIndex <= -1 ? suggestItems.length - 1 : suggestIndex - 1;
+    updateSuggestSelection(next);
+    return;
+  }
+  if (e.key === "Tab") {
+    closeSuggestions();
+    return;
+  }
   if (e.key === "Enter") {
+    if (suggestOpen && suggestIndex >= 0 && suggestItems[suggestIndex]) {
+      e.preventDefault();
+      activateSuggestion(suggestItems[suggestIndex]);
+      return;
+    }
+    closeSuggestions();
     const input = addressEl.value;
     if (activeId != null) drafts.delete(activeId);
     if (input.trim()) send({ type: "navigate", input });
     addressEl.blur();
   } else if (e.key === "Escape") {
+    if (suggestOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (activeId != null) drafts.set(activeId, addressEl.value);
+      closeSuggestions();
+      return;
+    }
+    closeSuggestions();
     if (activeId != null) drafts.delete(activeId);
     const tab = activeTab();
     addressEl.value = displayOf(tab ? tab.url : "");
@@ -561,9 +870,10 @@ if (summarizeBtn) {
   });
 }
 // The address bar keeps its focus, so closing the panel or switching layout can stay there.
-for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, downloadsBtn]) {
+for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, downloadsBtn, bookmarkBtn]) {
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
+if (bookmarkBtn) bookmarkBtn.addEventListener("click", () => send({ type: "toggle_bookmark" }));
 if (layoutBtn) layoutBtn.addEventListener("click", () => send({ type: "toggle_tab_layout" }));
 extensionsBtn.addEventListener("click", () => {
   if (extensionsBtn.getAttribute("aria-disabled") === "true") return;
@@ -592,10 +902,15 @@ tabsEl.addEventListener("dragover", (e) => { if (dragId != null) e.preventDefaul
 function isDragSurface(target) {
   if (!target || !target.closest) return false;
   if (document.body.classList.contains("cheat-open")) return false;
+  if (suggestOpen) return false;
   if (!target.closest("#tab-strip, #toolbar, body")) return false;
-  return !target.closest("button, input, a, .tab, #address-wrap, #private-pill, #external-pill, #cheat-sheet");
+  return !target.closest("button, input, a, .tab, #address-wrap, #private-pill, #external-pill, #cheat-sheet, #suggestions");
 }
 document.addEventListener("mousedown", (e) => {
+  if (suggestOpen && (!e.target || !e.target.closest || !e.target.closest("#address, #suggestions"))) {
+    closeSuggestions();
+    return;
+  }
   if (e.button === 0 && e.detail === 1 && isDragSurface(e.target)) {
     send({ type: "drag_window" });
   }
@@ -631,6 +946,10 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "+" || e.key === "=") { e.preventDefault(); send({ type: "zoom_in" }); }
   else if (e.key === "-" || e.key === "_") { e.preventDefault(); send({ type: "zoom_out" }); }
   else if (k === "0") { e.preventDefault(); send({ type: "set_zoom", percent: 100 }); }
+  else if (k === "d" && !e.shiftKey) { e.preventDefault(); send({ type: "toggle_bookmark" }); }
+  else if (k === "y" && !e.shiftKey) { e.preventDefault(); send({ type: "open_history" }); }
+  else if (k === "j" && e.shiftKey) { e.preventDefault(); send({ type: "open_downloads" }); }
+  else if (e.key === ",") { e.preventDefault(); send({ type: "open_settings" }); }
   else if (e.key === "/") { e.preventDefault(); send({ type: "toggle_shortcuts" }); }
   else if (k === "s" && e.shiftKey) { e.preventDefault(); if (summarizeBtn && summarizeBtn.getAttribute("aria-disabled") !== "true") send({ type: "summarize_clicked" }); }
   else if (k === "a" && e.shiftKey) { e.preventDefault(); send({ type: "toggle_panel" }); }

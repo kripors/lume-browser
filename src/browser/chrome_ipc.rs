@@ -66,6 +66,16 @@ pub enum ChromeCommand {
     TitlebarDoubleClick,
     /// Switch between tabs on top and tabs in the side column.
     ToggleTabLayout,
+    /// Star button click or ⌘D: add or remove the active page's bookmark.
+    ToggleBookmark,
+    OpenHistory,
+    OpenDownloads,
+    OpenSettings,
+    /// Address-bar suggestions request (empty text closes the overlay).
+    Suggest {
+        id: u64,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +185,22 @@ pub enum ChromeEvent {
         running: usize,
         progress: Option<f64>,
     },
+    /// Address-bar star: hidden when the tab has no http/https page or in
+    /// a private window; sent only when the state changes.
+    BookmarkState {
+        visible: bool,
+        bookmarked: bool,
+    },
+    /// Interface color theme and new-tab wallpaper (panel/chrome/page).
+    Appearance {
+        color_theme: String,
+        wallpaper: String,
+    },
+    /// Address-bar suggestions answer; ignored if `id` is not the latest.
+    Suggestions {
+        id: u64,
+        items: Vec<super::suggest::SuggestionItem>,
+    },
     /// Buttons of the extensions that are on.
     #[cfg(target_os = "macos")]
     ExtensionsChanged {
@@ -237,6 +263,13 @@ mod tests {
             parse_command(r#"{"type":"toggle_tab_layout"}"#),
             Some(ChromeCommand::ToggleTabLayout)
         );
+        assert_eq!(
+            parse_command(r#"{"type":"suggest","id":7,"text":"rust"}"#),
+            Some(ChromeCommand::Suggest {
+                id: 7,
+                text: "rust".into()
+            })
+        );
     }
 
     #[test]
@@ -244,6 +277,8 @@ mod tests {
         assert_eq!(parse_command(r#"{"type":"__pwned"}"#), None);
         assert_eq!(parse_command(r#"{"type":"navigate"}"#), None);
         assert_eq!(parse_command(r#"{"type":"close_tab"}"#), None);
+        assert_eq!(parse_command(r#"{"type":"suggest","id":1}"#), None);
+        assert_eq!(parse_command(r#"{"type":"suggest","text":"a"}"#), None);
         assert_eq!(parse_command("not json"), None);
         assert_eq!(parse_command(""), None);
     }
@@ -266,5 +301,28 @@ mod tests {
         );
         let json = serde_json::to_string(&ChromeEvent::LayoutChanged { side: true }).unwrap();
         assert_eq!(json, r#"{"type":"layout_changed","side":true}"#);
+        let json = serde_json::to_string(&ChromeEvent::BookmarkState {
+            visible: true,
+            bookmarked: false,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"bookmark_state","visible":true,"bookmarked":false}"#
+        );
+        let json = serde_json::to_string(&ChromeEvent::Suggestions {
+            id: 4,
+            items: vec![super::super::suggest::SuggestionItem {
+                kind: super::super::suggest::SuggestionKind::Tab,
+                title: "Rust".into(),
+                url: "https://rust-lang.org/".into(),
+                tab: Some(2),
+            }],
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"suggestions","id":4,"items":[{"kind":"tab","title":"Rust","url":"https://rust-lang.org/","tab":2}]}"#
+        );
     }
 }

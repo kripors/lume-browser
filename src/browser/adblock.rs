@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -36,15 +36,35 @@ const RULES: u32 = 1;
 /// The lists ask to be refreshed every four days.
 const MAX_AGE: Duration = Duration::from_secs(4 * 24 * 3600);
 
-#[derive(Default)]
 struct Blocker {
-    dir: PathBuf,
     store: Option<Retained<WKContentRuleListStore>>,
     lists: [Option<Retained<WKContentRuleList>>; LISTS.len()],
-    off: HashSet<String>,
+    block_ads: bool,
+    /// Sites where ads are allowed (from `Settings::ads_allowed_sites`).
+    allowed: HashSet<String>,
     /// Choices made in private windows: never written, and only for them.
+    /// `true` means the blocker is off for the site.
     private: HashMap<String, bool>,
+    cookie_list: Option<Retained<WKContentRuleList>>,
+    cookie_json: String,
+    cookie_gen: u64,
     pages: Vec<Weak<WKWebView>>,
+}
+
+impl Default for Blocker {
+    fn default() -> Self {
+        Self {
+            store: None,
+            lists: [None, None, None],
+            block_ads: true,
+            allowed: HashSet::new(),
+            private: HashMap::new(),
+            cookie_list: None,
+            cookie_json: "[]".into(),
+            cookie_gen: 0,
+            pages: Vec::new(),
+        }
+    }
 }
 
 thread_local! {
@@ -66,11 +86,7 @@ pub fn start() {
     }
     let url = NSURL::fileURLWithPath(&NSString::from_str(&compiled.to_string_lossy()));
     let store = unsafe { WKContentRuleListStore::storeWithURL(Some(&url), mtm) };
-    BLOCKER.with_borrow_mut(|b| {
-        b.off = read_sites(&dir);
-        b.dir = dir.clone();
-        b.store = store.clone();
-    });
+    BLOCKER.with_borrow_mut(|b| b.store = store.clone());
     let Some(store) = store else { return };
     for index in 0..LISTS.len() {
         let dir = dir.clone();
@@ -107,53 +123,191 @@ pub fn install(webview: &WKWebView) {
 pub fn status(url: &str, private: bool) -> Option<bool> {
     let site = site_of(url)?;
     BLOCKER.with_borrow(|b| {
-        b.lists
+        if !b.block_ads {
+            return Some(false);
+        }
+        if let Some(off) = private.then(|| b.private.get(&site)).flatten() {
+            return Some(!*off);
+        }
+        if b.allowed
             .iter()
-            .any(Option::is_some)
-            .then(|| !b.is_off(&site, private))
+            .any(|s| super::sleep::site_matches(&site, s))
+        {
+            return Some(false);
+        }
+        b.lists.iter().any(Option::is_some).then_some(true)
     })
 }
 
-/// Turn the blocker on or off for the site of `url`. Open pages of that
-/// site change at once, but what they already loaded stays until a reload.
-pub fn toggle(url: &str, private: bool) {
+/// Take the blocker policy from the settings. Open pages update at once.
+pub fn configure(block_ads: bool, allowed_sites: &[String]) {
+    let allowed = allowed_sites
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect::<HashSet<_>>();
+    let changed = BLOCKER.with_borrow_mut(|b| {
+        let changed = b.block_ads != block_ads || b.allowed != allowed;
+        b.block_ads = block_ads;
+        b.allowed = allowed;
+        if changed {
+            b.apply_all();
+        }
+        changed
+    });
+    if changed {
+        wake();
+    }
+}
+
+/// Turn the blocker on or off for the site of `url` in a private window.
+/// That choice stays in memory only.
+pub fn toggle_private(url: &str) {
     let Some(site) = site_of(url) else { return };
     BLOCKER.with_borrow_mut(|b| {
-        let off = !b.is_off(&site, private);
-        if private {
-            b.private.insert(site, off);
-        } else {
-            if off {
-                b.off.insert(site);
-            } else {
-                b.off.remove(&site);
-            }
-            if let Err(e) = write_sites(&b.dir, &b.off) {
-                tracing::warn!("ad blocker choice not saved: {e}");
-            }
-        }
+        let off = !b.is_off(&site, true);
+        b.private.insert(site, off);
         b.apply_all();
     });
 }
 
 /// Forget the choices of private windows.
 pub fn forget_private() {
-    BLOCKER.with_borrow_mut(|b| b.private.clear());
+    BLOCKER.with_borrow_mut(|b| {
+        b.private.clear();
+        b.apply_all();
+    });
+}
+
+/// JSON content rule blocking cookies for each valid site. Bad entries are
+/// skipped without affecting the others.
+pub fn cookie_rule_json(sites: &[String]) -> String {
+    let mut seen = HashSet::new();
+    let mut rules = Vec::new();
+    for raw in sites {
+        let Some(site) = super::settings::site(raw) else {
+            continue;
+        };
+        let labels_ok = site.len() <= 253
+            && site.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+        if !labels_ok || !seen.insert(site.clone()) {
+            continue;
+        }
+        rules.push(serde_json::json!({
+            "trigger": {
+                "url-filter": ".*",
+                "if-domain": [format!("*{site}")]
+            },
+            "action": { "type": "block-cookies" }
+        }));
+    }
+    serde_json::to_string(&rules).unwrap_or_else(|_| "[]".into())
+}
+
+/// Compile and apply the cookie rule for `cookies_blocked_sites`.
+pub fn set_cookie_sites(sites: &[String]) {
+    let json = cookie_rule_json(sites);
+    let action = BLOCKER.with_borrow_mut(|b| {
+        if b.cookie_json == json {
+            return None;
+        }
+        b.cookie_json = json.clone();
+        b.cookie_gen += 1;
+        if json == "[]" {
+            let old = b.cookie_list.take();
+            if let Some(old) = old {
+                for page in b.pages.iter().filter_map(Weak::load) {
+                    unsafe {
+                        page.configuration()
+                            .userContentController()
+                            .removeContentRuleList(&old);
+                    }
+                }
+            }
+            return None;
+        }
+        Some((b.cookie_gen, json))
+    });
+    let Some((generation, json)) = action else {
+        return;
+    };
+    let task = RcBlock::new(move || {
+        let json = json.clone();
+        let done = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
+            let new = unsafe { Retained::retain(list) };
+            BLOCKER.with_borrow_mut(|b| {
+                if b.cookie_gen != generation {
+                    return;
+                }
+                if let Some(old) = b.cookie_list.take() {
+                    for page in b.pages.iter().filter_map(Weak::load) {
+                        unsafe {
+                            page.configuration()
+                                .userContentController()
+                                .removeContentRuleList(&old);
+                        }
+                    }
+                }
+                if let Some(list) = new {
+                    for page in b.pages.iter().filter_map(Weak::load) {
+                        unsafe {
+                            page.configuration()
+                                .userContentController()
+                                .addContentRuleList(&list);
+                        }
+                    }
+                    b.cookie_list = Some(list);
+                } else {
+                    tracing::warn!("cookie rule not compiled: {:?}", unsafe { error.as_ref() });
+                }
+            });
+        });
+        let store = BLOCKER.with_borrow(|b| b.store.clone());
+        if let Some(store) = store {
+            unsafe {
+                store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+                    Some(&NSString::from_str(&format!("lume-cookies-{generation}"))),
+                    Some(&NSString::from_str(&json)),
+                    Some(&done),
+                )
+            };
+        }
+    });
+    unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&task) };
+}
+
+fn wake() {
+    if let Some(proxy) = super::window::LOOP_PROXY.get() {
+        let _ = proxy.send_event(());
+    }
 }
 
 impl Blocker {
     fn is_off(&self, site: &str, private: bool) -> bool {
-        let choice = private.then(|| self.private.get(site)).flatten();
-        choice.copied().unwrap_or_else(|| self.off.contains(site))
+        if let Some(off) = private.then(|| self.private.get(site)).flatten() {
+            return *off;
+        }
+        !self.block_ads
+            || self
+                .allowed
+                .iter()
+                .any(|s| super::sleep::site_matches(site, s))
     }
 
     fn apply(&self, webview: &WKWebView) {
         let (url, config) = unsafe { (webview.URL(), webview.configuration()) };
         let private = !unsafe { config.websiteDataStore().isPersistent() };
-        let off = url
-            .and_then(|u| u.absoluteString())
-            .and_then(|u| site_of(&u.to_string()))
-            .is_some_and(|site| self.is_off(&site, private));
+        let off = !self.block_ads
+            || url
+                .and_then(|u| u.absoluteString())
+                .and_then(|u| site_of(&u.to_string()))
+                .is_some_and(|site| self.is_off(&site, private));
         let controller = unsafe { config.userContentController() };
         // Not all lists: extensions may have added theirs.
         for list in self.lists.iter().flatten() {
@@ -162,6 +316,12 @@ impl Blocker {
                 if !off {
                     controller.addContentRuleList(list);
                 }
+            }
+        }
+        if let Some(list) = &self.cookie_list {
+            unsafe {
+                controller.removeContentRuleList(list);
+                controller.addContentRuleList(list);
             }
         }
     }
@@ -192,7 +352,7 @@ fn use_list(index: usize, list: Retained<WKContentRuleList>) {
 }
 
 /// The site a choice applies to: the host, with "www." left out.
-fn site_of(url: &str) -> Option<String> {
+pub fn site_of(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -384,19 +544,6 @@ fn spare_top_page(trigger: &mut serde_json::Value) {
     }
 }
 
-fn read_sites(dir: &Path) -> HashSet<String> {
-    let text = std::fs::read_to_string(dir.join("off.txt")).unwrap_or_default();
-    text.lines().map(str::to_owned).collect()
-}
-
-fn write_sites(dir: &Path, sites: &HashSet<String>) -> std::io::Result<()> {
-    let mut lines: Vec<&str> = sites.iter().map(String::as_str).collect();
-    lines.sort_unstable();
-    let partial = dir.join("off.part");
-    std::fs::write(&partial, lines.join("\n"))?;
-    std::fs::rename(partial, dir.join("off.txt"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,29 +575,38 @@ mod tests {
     }
 
     #[test]
-    fn site_choice_survives_a_restart_and_private_choice_does_not() {
-        let dir = std::env::temp_dir().join(format!("lume-adblock-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        BLOCKER.with_borrow_mut(|b| b.dir = dir.clone());
+    fn cookie_rule_keeps_good_sites_and_skips_bad_entries() {
+        let json = cookie_rule_json(&[
+            "example.com".into(),
+            "bad site".into(),
+            "https://www.other.example/x".into(),
+            "bad\"quote.com".into(),
+            "not a host".into(),
+            "example.com".into(),
+        ]);
+        let rules: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(rules.len(), 2, "{json}");
+        assert!(rules.iter().all(|r| r["action"]["type"] == "block-cookies"));
+        assert_eq!(rules[0]["trigger"]["if-domain"][0], "*example.com");
+        assert_eq!(rules[1]["trigger"]["if-domain"][0], "*other.example");
+        assert_eq!(cookie_rule_json(&["bad site".into()]), "[]");
+    }
 
-        toggle("https://www.example.com/news", false);
-        toggle("https://secret.example/", true);
-        toggle("lume://chrome/", false);
-        assert_eq!(read_sites(&dir), HashSet::from(["example.com".to_owned()]));
-        BLOCKER.with_borrow(|b| {
-            assert!(b.is_off("example.com", false) && b.is_off("example.com", true));
-            assert!(b.is_off("secret.example", true) && !b.is_off("secret.example", false));
-        });
-        // A private window can turn it back on without touching the saved choice.
-        toggle("https://example.com/", true);
-        BLOCKER.with_borrow(|b| {
-            assert!(!b.is_off("example.com", true) && b.is_off("example.com", false));
-        });
-        forget_private();
-        BLOCKER.with_borrow(|b| assert!(!b.is_off("secret.example", true)));
-
-        toggle("https://example.com/", false);
-        assert!(read_sites(&dir).is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+    #[test]
+    fn policy_uses_settings_list_and_private_overrides_stay_in_memory() {
+        let mut b = Blocker {
+            allowed: HashSet::from(["example.com".to_owned()]),
+            ..Blocker::default()
+        };
+        assert!(b.is_off("example.com", false));
+        assert!(b.is_off("sub.example.com", false));
+        assert!(!b.is_off("notexample.com", false));
+        assert!(!b.is_off("other.com", false));
+        b.block_ads = false;
+        assert!(b.is_off("other.com", false));
+        b.block_ads = true;
+        b.private.insert("secret.example".into(), true);
+        assert!(b.is_off("secret.example", true));
+        assert!(!b.is_off("secret.example", false));
     }
 }

@@ -8,26 +8,37 @@ use std::time::{Duration, Instant};
 
 use super::tabs::{TabId, TabState};
 
-/// D-05: fixed 10-minute inactivity timeout. Not configurable (D-08).
-pub const SLEEP_AFTER: Duration = Duration::from_secs(600);
-
-/// Single threshold accessor the sweep uses. Debug builds only: a valid
-/// `LUME_SLEEP_AFTER_SECS` shortens it for manual UAT. Release builds ignore
-/// the env var entirely — no settings file/UI (D-08 preserved).
-pub fn sleep_threshold() -> Duration {
-    threshold_from_env(
-        std::env::var("LUME_SLEEP_AFTER_SECS").ok().as_deref(),
-        cfg!(debug_assertions),
-    )
+/// Threshold from the `sleep_minutes` setting. 0 means never (`None`). The
+/// debug-only env variable still wins when it holds a valid number.
+pub fn sleep_threshold_for(minutes: i64, raw_env: Option<&str>, debug: bool) -> Option<Duration> {
+    if debug && let Some(secs) = raw_env.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return Some(Duration::from_secs(secs));
+    }
+    if minutes <= 0 {
+        None
+    } else {
+        Some(Duration::from_secs(minutes as u64 * 60))
+    }
 }
 
-fn threshold_from_env(raw: Option<&str>, debug: bool) -> Duration {
-    if !debug {
-        return SLEEP_AFTER;
-    }
-    raw.and_then(|s| s.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(SLEEP_AFTER)
+/// A site in `never_sleep` covers its subdomains, never a child of a
+/// look-alike suffix (`notexample.com` is not `example.com`).
+pub fn site_matches(host: &str, site: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let site = site.to_ascii_lowercase();
+    let site = site.strip_prefix("www.").unwrap_or(&site);
+    host == site || host.ends_with(&format!(".{site}"))
+}
+
+pub fn never_sleeps(url: &str, sites: &[String]) -> bool {
+    let Some(host) = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+    else {
+        return false;
+    };
+    sites.iter().any(|site| site_matches(&host, site))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -37,18 +48,29 @@ pub struct SleepProbe {
     pub scroll_y: f64,
 }
 
-/// Pure predicate with injected clock: inactive >= threshold, not the active
-/// tab, and a clean probe. Probe absent/failed (None) => ineligible.
-pub fn is_sleep_eligible(
+#[cfg(test)]
+fn is_sleep_eligible(
     tab: &TabState,
     active: Option<TabId>,
     probe: Option<&SleepProbe>,
     now: Instant,
 ) -> bool {
+    is_sleep_eligible_with(tab, active, probe, now, Duration::from_secs(600))
+}
+
+/// Pure predicate with injected clock: inactive >= threshold, not the active
+/// tab, and a clean probe. Probe absent/failed (None) => ineligible.
+pub fn is_sleep_eligible_with(
+    tab: &TabState,
+    active: Option<TabId>,
+    probe: Option<&SleepProbe>,
+    now: Instant,
+    threshold: Duration,
+) -> bool {
     if tab.sleeping || !tab.live || active == Some(tab.id) {
         return false;
     }
-    if now.duration_since(tab.last_active_at) < sleep_threshold() {
+    if now.duration_since(tab.last_active_at) < threshold {
         return false;
     }
     match probe {
@@ -156,15 +178,6 @@ mod tests {
     }
 
     #[test]
-    fn threshold_env_debug_only() {
-        assert_eq!(threshold_from_env(Some("5"), true), Duration::from_secs(5));
-        assert_eq!(threshold_from_env(Some("5"), false), SLEEP_AFTER);
-        assert_eq!(threshold_from_env(Some("junk"), true), SLEEP_AFTER);
-        assert_eq!(threshold_from_env(None, true), SLEEP_AFTER);
-        assert_eq!(SLEEP_AFTER, Duration::from_secs(600));
-    }
-
-    #[test]
     fn decode_probe_envelopes() {
         let ok = r#"{"type":"sleep_probe","ok":true,"value":{"playing_media":true,"dirty_form":false,"scroll_y":12.5}}"#;
         assert_eq!(
@@ -199,5 +212,32 @@ mod tests {
         assert!(!tab.live && tab.sleeping);
         tab.mark_awake();
         assert!(tab.live && !tab.sleeping);
+    }
+    #[test]
+    fn settings_minutes_and_never_sleep_cover_subdomains_not_lookalikes() {
+        assert_eq!(
+            sleep_threshold_for(10, None, false),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(sleep_threshold_for(0, None, false), None);
+        assert_eq!(
+            sleep_threshold_for(0, Some("5"), true),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(sleep_threshold_for(0, Some("5"), false), None);
+        assert_eq!(
+            sleep_threshold_for(1, Some("junk"), true),
+            Some(Duration::from_secs(60))
+        );
+        let sites = vec!["example.com".to_string(), "localhost".to_string()];
+        assert!(never_sleeps("https://example.com/a", &sites));
+        assert!(never_sleeps("https://www.example.com/a", &sites));
+        assert!(never_sleeps("https://mail.example.com/a", &sites));
+        assert!(!never_sleeps("https://notexample.com/a", &sites));
+        assert!(!never_sleeps("https://example.com.evil.test/a", &sites));
+        assert!(never_sleeps("http://localhost:3000/", &sites));
+        assert!(!never_sleeps("file:///tmp/x", &sites));
+        assert!(site_matches("deep.sub.example.com", "example.com"));
+        assert!(!site_matches("badexample.com", "example.com"));
     }
 }
