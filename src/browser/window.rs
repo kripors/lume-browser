@@ -11196,7 +11196,7 @@ impl BrowserWindow {
         );
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = tx.send(true);
+            let _ = tx.send(false);
         }
     }
 

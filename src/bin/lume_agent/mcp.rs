@@ -59,6 +59,8 @@ impl McpSet {
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
             let transport = TokioChildProcess::builder(cmd.configure(|_| {}))
                 .stderr(Stdio::null())
                 .max_line_length(1_048_576)

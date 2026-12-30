@@ -47,13 +47,44 @@ fn prefers_portuguese() -> bool {
         let language = NSLocale::preferredLanguages()
             .firstObject()
             .map(|l| l.to_string());
-        language.is_some_and(|l| l.starts_with("pt"))
+        language.is_some_and(|l| l.to_ascii_lowercase().starts_with("pt"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+        use windows::core::PWSTR;
+
+        let mut num_languages = 0u32;
+        let mut buf_len = 0u32;
+        let ok = unsafe {
+            GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut num_languages, None, &mut buf_len)
+                .is_ok()
+        };
+        if !ok || buf_len == 0 {
+            return false;
+        }
+        let mut buf = vec![0u16; buf_len as usize];
+        let ok = unsafe {
+            GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &mut num_languages,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut buf_len,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return false;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let language = String::from_utf16_lossy(&buf[..end]);
+        language.to_ascii_lowercase().starts_with("pt")
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         std::env::var("LANG")
             .ok()
-            .is_some_and(|l| l.starts_with("pt"))
+            .is_some_and(|l| l.to_ascii_lowercase().starts_with("pt"))
     }
 }
 

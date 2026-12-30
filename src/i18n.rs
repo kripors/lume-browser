@@ -19,9 +19,42 @@ fn prefers_portuguese() -> bool {
     let language = objc2_foundation::NSLocale::preferredLanguages()
         .firstObject()
         .map(|l| l.to_string());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let language = windows_preferred_ui_language();
+    #[cfg(not(any(target_os = "macos", windows)))]
     let language = std::env::var("LANG").ok();
-    language.is_some_and(|l| l.starts_with("pt"))
+    language.is_some_and(|l| l.to_ascii_lowercase().starts_with("pt"))
+}
+
+#[cfg(windows)]
+fn windows_preferred_ui_language() -> Option<String> {
+    use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    use windows::core::PWSTR;
+
+    let mut num_languages = 0u32;
+    let mut buf_len = 0u32;
+    let ok = unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut num_languages, None, &mut buf_len)
+            .is_ok()
+    };
+    if !ok || buf_len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; buf_len as usize];
+    let ok = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut num_languages,
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut buf_len,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 /// `text` in the interface language; text without a translation is kept.

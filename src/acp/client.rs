@@ -483,6 +483,212 @@ struct GuardState {
     /// Graceful shutdown in progress on the client task: kill_now()
     /// must not pre-empt the stdin-close/TERM/KILL sequence.
     graceful: bool,
+    #[cfg(windows)]
+    job: Option<Arc<WinJob>>,
+}
+
+#[cfg(windows)]
+struct WinJob {
+    handle: isize,
+}
+
+#[cfg(windows)]
+impl WinJob {
+    fn raw(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(self.handle as *mut std::ffi::c_void)
+    }
+
+    fn terminate(&self) -> bool {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        unsafe { TerminateJobObject(self.raw(), 1).is_ok() }
+    }
+
+    fn has_active_processes(&self) -> bool {
+        use windows::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let ok = unsafe {
+            QueryInformationJobObject(
+                Some(self.raw()),
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                None,
+            )
+            .is_ok()
+        };
+        ok && info.ActiveProcesses > 0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        if self.handle != 0 {
+            let _ = unsafe { CloseHandle(self.raw()) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<WinJob>>> {
+    static JOBS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<i32, Arc<WinJob>>>,
+    > = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(windows)]
+fn win_jobs_insert(pid: i32, job: Arc<WinJob>) {
+    win_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pid, job);
+}
+
+#[cfg(windows)]
+fn win_jobs_get(pid: i32) -> Option<Arc<WinJob>> {
+    win_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pid)
+        .cloned()
+}
+
+#[cfg(windows)]
+fn win_jobs_remove(pid: i32) -> Option<Arc<WinJob>> {
+    win_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&pid)
+}
+
+#[cfg(windows)]
+fn win_create_and_assign_job(
+    process_handle: *mut std::ffi::c_void,
+) -> std::io::Result<Arc<WinJob>> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let job_handle =
+        unsafe { CreateJobObjectW(None, None) }.map_err(|_| std::io::Error::last_os_error())?;
+    let job = Arc::new(WinJob {
+        handle: job_handle.0 as isize,
+    });
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    }
+    .map_err(|_| std::io::Error::last_os_error())?;
+    unsafe { AssignProcessToJobObject(job.raw(), HANDLE(process_handle)) }
+        .map_err(|_| std::io::Error::last_os_error())?;
+    Ok(job)
+}
+
+/// Resumes the suspended primary thread of a process created with
+/// `CREATE_SUSPENDED`. Because the child has not executed a single instruction
+/// yet, it has exactly one thread and cannot have spawned any children before
+/// being assigned to the Job Object.
+#[cfg(windows)]
+fn win_resume_primary_thread(pid: u32) -> std::io::Result<()> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }
+        .map_err(|_| std::io::Error::last_os_error())?;
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut resumed = false;
+    let mut err: Option<std::io::Error> = None;
+    if unsafe { Thread32First(snap, &mut entry) }.is_ok() {
+        loop {
+            if entry.th32OwnerProcessID == pid {
+                match unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) } {
+                    Ok(thread) => {
+                        let prev = unsafe { ResumeThread(thread) };
+                        let _ = unsafe { CloseHandle(thread) };
+                        if prev == u32::MAX {
+                            err = Some(std::io::Error::last_os_error());
+                            break;
+                        }
+                        resumed = true;
+                    }
+                    Err(_) => {
+                        err = Some(std::io::Error::last_os_error());
+                        break;
+                    }
+                }
+            }
+            if unsafe { Thread32Next(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(snap) };
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if !resumed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no thread found to resume",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn win_terminate_pid(pid: i32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    if let Some(job) = win_jobs_get(pid) {
+        return job.terminate();
+    }
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, pid as u32) }) else {
+        return false;
+    };
+    let ok = unsafe { TerminateProcess(proc_handle, 1).is_ok() };
+    let _ = unsafe { CloseHandle(proc_handle) };
+    ok
+}
+
+#[cfg(windows)]
+fn win_pid_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(proc_handle, &mut code).is_ok() };
+    let _ = unsafe { CloseHandle(proc_handle) };
+    ok && code == STILL_ACTIVE.0 as u32
 }
 
 /// The client's pgid guard, shared between the host handle and the task.
@@ -532,12 +738,50 @@ impl ProcessGroupGuard {
     /// The shutdown sequence finished (or quit path signalled sync):
     /// Drop must not re-signal.
     pub fn disarm(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        state.fired = true;
-        state.graceful = false;
+        #[cfg(windows)]
+        let drop_job = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.fired = true;
+            state.graceful = false;
+            win_jobs_remove(state.pgid);
+            state.job.take()
+        };
+        #[cfg(windows)]
+        drop(drop_job);
+        #[cfg(not(windows))]
+        {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.fired = true;
+            state.graceful = false;
+        }
     }
 
+    #[cfg(windows)]
+    fn set_win_job(&self, pid: i32, job: Arc<WinJob>) -> bool {
+        let kill_immediately = {
+            let mut state = self.state.lock().unwrap();
+            state.pgid = pid;
+            if state.closed && !state.fired && !state.graceful {
+                state.fired = true;
+                true
+            } else {
+                win_jobs_insert(pid, job.clone());
+                state.job = Some(job.clone());
+                false
+            }
+        };
+        if kill_immediately {
+            job.terminate();
+            drop(job);
+            false
+        } else {
+            true
+        }
+    }
+
+    #[cfg_attr(windows, allow(dead_code))] // Unix production path + cross-platform unit test seam
     pub fn set_pgid(&self, pgid: i32) {
         let target = {
             let mut state = self.state.lock().unwrap();
@@ -553,23 +797,57 @@ impl ProcessGroupGuard {
     }
 
     pub fn kill_now(&self) {
-        let target = {
+        #[cfg(windows)]
+        let (target, job) = {
             let mut state = self.state.lock().unwrap();
             state.closed = true;
             if state.graceful {
                 return;
             }
             if !state.fired {
-                // Only consume the one shot when a real group is
-                // signalled; with pgid still 0 the later set_pgid kills.
-                let target = kill_target_for(state.pgid);
-                state.fired = target.is_some();
-                target
+                let job = state.job.take();
+                if job.is_some() {
+                    win_jobs_remove(state.pgid);
+                    state.fired = true;
+                    (None, job)
+                } else {
+                    let target = kill_target_for(state.pgid);
+                    state.fired = target.is_some();
+                    (target, None)
+                }
             } else {
-                None
+                (None, None)
             }
         };
-        signal_group(target);
+        #[cfg(windows)]
+        {
+            if let Some(job) = job {
+                job.terminate();
+                drop(job);
+                return;
+            }
+            signal_group(target);
+        }
+        #[cfg(not(windows))]
+        {
+            let target = {
+                let mut state = self.state.lock().unwrap();
+                state.closed = true;
+                if state.graceful {
+                    return;
+                }
+                if !state.fired {
+                    // Only consume the one shot when a real group is
+                    // signalled; with pgid still 0 the later set_pgid kills.
+                    let target = kill_target_for(state.pgid);
+                    state.fired = target.is_some();
+                    target
+                } else {
+                    None
+                }
+            };
+            signal_group(target);
+        }
     }
 }
 
@@ -579,7 +857,12 @@ fn kill_target_for(pgid: i32) -> Option<i32> {
         let own = unsafe { libc::getpgrp() };
         kill_target(pgid, own)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let own = std::process::id() as i32;
+        kill_target(pgid, own)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pgid;
         None
@@ -593,12 +876,17 @@ fn signal_group(target: Option<i32>) {
             libc::kill(target, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(target) = target {
+        let pid = -target;
+        let _ = win_terminate_pid(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = target;
 }
 
 /// Signal a recorded pgid with `sig`, through the same sanity guard
-/// (never 0, 1, or Lume's own group). True = signal delivered signal.
+/// (never 0, 1, or Lume's own group). True = signal delivered.
 fn signal_pgid(pgid: i32, sig: i32) -> bool {
     #[cfg(unix)]
     {
@@ -607,7 +895,15 @@ fn signal_pgid(pgid: i32, sig: i32) -> bool {
         };
         unsafe { libc::kill(target, sig) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = sig;
+        if kill_target_for(pgid).is_none() {
+            return false;
+        }
+        win_terminate_pid(pgid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pgid, sig);
         false
@@ -691,7 +987,17 @@ fn group_alive(pgid: i32) -> bool {
         let rc = unsafe { libc::kill(-pgid, 0) };
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if kill_target_for(pgid).is_none() {
+            return false;
+        }
+        if let Some(job) = win_jobs_get(pgid) {
+            return job.has_active_processes();
+        }
+        win_pid_alive(pgid as u32)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pgid;
         false
@@ -726,7 +1032,11 @@ fn leader_exited_no_reap(pid: u32) -> bool {
             std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        !win_pid_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
@@ -811,7 +1121,25 @@ pub fn terminate_groups_sync(pgids: &[i32], budget: Duration) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let targets: Vec<i32> = pgids
+            .iter()
+            .filter_map(|&p| kill_target_for(p))
+            .map(|t| -t)
+            .collect();
+        for &pid in &targets {
+            let _ = win_terminate_pid(pid);
+        }
+        let deadline = std::time::Instant::now() + budget;
+        while std::time::Instant::now() < deadline && targets.iter().any(|&p| group_alive(p)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for &pid in &targets {
+            win_jobs_remove(pid);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pgids, budget);
     }
@@ -1445,7 +1773,13 @@ async fn run_client_inner(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(
+        windows::Win32::System::Threading::CREATE_NO_WINDOW.0
+            | windows::Win32::System::Threading::CREATE_SUSPENDED.0,
+    );
     if guard.is_closed() {
         return;
     }
@@ -1457,8 +1791,40 @@ async fn run_client_inner(
         }
     };
     let pid = child.id().unwrap_or(0);
-    pid_shared.store(pid, Ordering::SeqCst);
-    guard.set_pgid(pid as i32);
+    #[cfg(windows)]
+    {
+        let Some(raw_handle) = child.raw_handle() else {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            emit_error(AcpError::SpawnFailed);
+            return;
+        };
+        let job = match win_create_and_assign_job(raw_handle) {
+            Ok(job) => job,
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                emit_error(AcpError::SpawnFailed);
+                return;
+            }
+        };
+        pid_shared.store(pid, Ordering::SeqCst);
+        if !guard.set_win_job(pid as i32, job) {
+            let _ = child.wait().await;
+            return;
+        }
+        if win_resume_primary_thread(pid).is_err() {
+            guard.kill_now();
+            let _ = child.wait().await;
+            emit_error(AcpError::SpawnFailed);
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        pid_shared.store(pid, Ordering::SeqCst);
+        guard.set_pgid(pid as i32);
+    }
     let Some(stdin) = child.stdin.take() else {
         emit_error(AcpError::SpawnFailed);
         return;

@@ -192,6 +192,9 @@ pub fn codex_config_json() -> String {
 pub fn prepare_codex_home(home: &Path, user_auth: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     let link = home.join("auth.json");
+    if link == user_auth {
+        return Ok(());
+    }
     if std::fs::read_link(&link).is_ok_and(|target| target == user_auth) {
         return Ok(());
     }
@@ -199,7 +202,32 @@ pub fn prepare_codex_home(home: &Path, user_auth: &Path) -> std::io::Result<()> 
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    std::os::unix::fs::symlink(user_auth, &link)
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(user_auth, &link)
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(user_auth, &link).is_ok() {
+            return Ok(());
+        }
+        // Standard Windows accounts without Developer Mode cannot create
+        // symlinks. When the user is already signed in, a hard link shares the
+        // same NTFS file; cross-volume falls back to a copy.
+        if user_auth.is_file() {
+            std::fs::hard_link(user_auth, &link)
+                .or_else(|_| std::fs::copy(user_auth, &link).map(|_| ()))
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot link codex auth.json on this platform",
+        ))
+    }
 }
 
 fn codex_env(params: &SessionParams) -> Vec<(String, String)> {
@@ -281,14 +309,14 @@ pub fn lume_agent_path() -> Result<PathBuf, AcpError> {
     let dir = exe
         .parent()
         .ok_or_else(|| AcpError::MissingBinary("lume-agent".to_string()))?;
-    Ok(dir.join("lume-agent"))
+    Ok(dir.join(format!("lume-agent{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Agent definition for a saved OpenAI-compatible API connection.
 pub fn api_agent_def(conn: &ApiConnection) -> AgentDef {
     let cmd = lume_agent_path()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "lume-agent".to_string());
+        .unwrap_or_else(|_| format!("lume-agent{}", std::env::consts::EXE_SUFFIX));
     AgentDef {
         id: conn.id.clone(),
         display_name: conn.name.clone(),
@@ -381,7 +409,7 @@ fn session_options_with_meta(
 pub fn lume_mcp_path() -> Result<PathBuf, AcpError> {
     let exe = std::env::current_exe().map_err(|_| AcpError::MissingMcpServer)?;
     let dir = exe.parent().ok_or(AcpError::MissingMcpServer)?;
-    Ok(dir.join("lume-mcp"))
+    Ok(dir.join(format!("lume-mcp{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Lume-owned workdir under the app data dir; never the user's home.
@@ -394,6 +422,7 @@ pub fn lume_workdir() -> Result<PathBuf, AcpError> {
     Ok(dir)
 }
 
+#[cfg(not(windows))]
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -409,10 +438,171 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+#[cfg(any(windows, test))]
+fn parse_pathext(raw: Option<&str>) -> Vec<String> {
+    let src = raw
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_PATHEXT);
+    let mut exts = Vec::new();
+    for part in src.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let ext = if part.starts_with('.') {
+            part.to_ascii_lowercase()
+        } else {
+            format!(".{}", part.to_ascii_lowercase())
+        };
+        if !exts.contains(&ext) {
+            exts.push(ext);
+        }
+    }
+    if exts.is_empty() {
+        DEFAULT_PATHEXT
+            .split(';')
+            .map(|s| s.to_ascii_lowercase())
+            .collect()
+    } else {
+        exts
+    }
+}
+
+#[cfg(any(windows, test))]
+fn has_pathext(name: &str, exts: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    exts.iter().any(|ext| lower.ends_with(ext))
+}
+
+#[cfg(any(windows, test))]
+fn match_file_case_tolerant(dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let exact = dir.join(file_name);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    #[cfg(not(windows))]
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if fname.to_string_lossy().eq_ignore_ascii_case(file_name) && entry.path().is_file() {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+/// Windows command lookup honouring `PATHEXT` (e.g. `npx.cmd`, `claude.exe`,
+/// `opencode.cmd`). Bare names never match extensionless files (such as npm's
+/// POSIX shell shims placed next to `.cmd` wrappers).
+#[cfg(any(windows, test))]
+pub(crate) fn find_in_dirs_windows(
+    name: &str,
+    dirs: &[PathBuf],
+    pathext_raw: Option<&str>,
+) -> Option<PathBuf> {
+    let exts = parse_pathext(pathext_raw);
+    let path = Path::new(name);
+    if path.is_absolute() || name.contains('/') || name.contains('\\') {
+        if has_pathext(name, &exts) {
+            return path.is_file().then(|| path.to_path_buf());
+        }
+        if let (Some(parent), Some(stem)) = (path.parent(), path.file_name()) {
+            let stem = stem.to_string_lossy();
+            for ext in &exts {
+                if let Some(found) = match_file_case_tolerant(parent, &format!("{stem}{ext}")) {
+                    return Some(found);
+                }
+            }
+        }
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let already_has_ext = has_pathext(name, &exts);
+    for dir in dirs {
+        if already_has_ext {
+            if let Some(found) = match_file_case_tolerant(dir, name) {
+                return Some(found);
+            }
+        } else {
+            for ext in &exts {
+                if let Some(found) = match_file_case_tolerant(dir, &format!("{name}{ext}")) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_install_dirs(
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+    user_profile: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    nvm_symlink: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        if !out
+            .iter()
+            .any(|existing: &PathBuf| existing.to_string_lossy().to_ascii_lowercase() == lower)
+        {
+            out.push(p);
+        }
+    };
+    if let Some(appdata) = appdata {
+        push(appdata.join("npm"));
+    }
+    if let Some(local) = local_appdata {
+        push(local.join("Programs"));
+    }
+    if let Some(home) = user_profile {
+        for rel in [
+            ".local/bin",
+            ".opencode/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".cargo/bin",
+        ] {
+            let mut p = home.to_path_buf();
+            for part in rel.split('/') {
+                p.push(part);
+            }
+            push(p);
+        }
+    }
+    if let Some(pf) = program_files {
+        push(pf.join("nodejs"));
+    } else {
+        push(PathBuf::from(r"C:\Program Files\nodejs"));
+    }
+    if let Some(pf86) = program_files_x86 {
+        push(pf86.join("nodejs"));
+    }
+    if let Some(nvm) = nvm_symlink {
+        push(nvm.to_path_buf());
+    }
+    out
+}
+
 fn search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
-        if !dirs.contains(&p) {
+        #[cfg(windows)]
+        let dup = {
+            let lower = p.to_string_lossy().to_ascii_lowercase();
+            dirs.iter()
+                .any(|e| e.to_string_lossy().to_ascii_lowercase() == lower)
+        };
+        #[cfg(not(windows))]
+        let dup = dirs.contains(&p);
+        if !dup {
             dirs.push(p);
         }
     };
@@ -423,23 +613,50 @@ fn search_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/sbin"] {
-        push(PathBuf::from(fixed));
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for rel in [
-            ".local/bin",
-            ".opencode/bin",
-            ".bun/bin",
-            ".volta/bin",
-            ".asdf/shims",
-            ".local/share/mise/shims",
-            ".local/share/fnm/aliases/default/bin",
-            ".cargo/bin",
-        ] {
-            push(home.join(rel));
+    #[cfg(not(windows))]
+    {
+        for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/sbin"] {
+            push(PathBuf::from(fixed));
         }
-        for dir in nvm_bin_dirs(&home) {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for rel in [
+                ".local/bin",
+                ".opencode/bin",
+                ".bun/bin",
+                ".volta/bin",
+                ".asdf/shims",
+                ".local/share/mise/shims",
+                ".local/share/fnm/aliases/default/bin",
+                ".cargo/bin",
+            ] {
+                push(home.join(rel));
+            }
+            for dir in nvm_bin_dirs(&home) {
+                push(dir);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let env_path = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let appdata = env_path("APPDATA");
+        let local_appdata = env_path("LOCALAPPDATA");
+        let user_profile = env_path("USERPROFILE").or_else(dirs::home_dir);
+        let program_files = env_path("ProgramFiles");
+        let program_files_x86 = env_path("ProgramFiles(x86)");
+        let nvm_symlink = env_path("NVM_SYMLINK");
+        for dir in windows_install_dirs(
+            appdata.as_deref(),
+            local_appdata.as_deref(),
+            user_profile.as_deref(),
+            program_files.as_deref(),
+            program_files_x86.as_deref(),
+            nvm_symlink.as_deref(),
+        ) {
             push(dir);
         }
     }
@@ -448,6 +665,7 @@ fn search_dirs() -> Vec<PathBuf> {
 
 /// Numeric version key for an nvm directory name (`v24.22.1` -> [24,22,1]);
 /// a trailing `-suffix` is ignored. None for non-version names.
+#[cfg(any(not(windows), test))]
 fn version_key(dirname: &str) -> Option<Vec<u64>> {
     let body = dirname.strip_prefix('v').unwrap_or(dirname);
     let body = body.split('-').next()?;
@@ -461,6 +679,7 @@ fn version_key(dirname: &str) -> Option<Vec<u64>> {
 /// (exact dir, then newest dir matching a partial version, else the
 /// newest installed), then the newest installed as fallback. Versions
 /// compare numerically, so v24 beats v9.
+#[cfg(any(not(windows), test))]
 pub(crate) fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
     let root = home.join(".nvm/versions/node");
     let mut versions: Vec<(Vec<u64>, String)> = std::fs::read_dir(&root)
@@ -508,13 +727,21 @@ pub(crate) fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 fn find_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    let path = Path::new(name);
-    if path.is_absolute() || name.contains('/') {
-        return is_executable(path).then(|| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let pathext = std::env::var("PATHEXT").ok();
+        find_in_dirs_windows(name, dirs, pathext.as_deref())
     }
-    dirs.iter()
-        .map(|d| d.join(name))
-        .find(|candidate| is_executable(candidate))
+    #[cfg(not(windows))]
+    {
+        let path = Path::new(name);
+        if path.is_absolute() || name.contains('/') {
+            return is_executable(path).then(|| path.to_path_buf());
+        }
+        dirs.iter()
+            .map(|d| d.join(name))
+            .find(|candidate| is_executable(candidate))
+    }
 }
 
 /// Resolve argv[0] and required binaries, and build the child PATH with the
