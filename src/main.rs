@@ -877,3 +877,38 @@ fn main() -> Result<()> {
         }
     });
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod menu_id_tests {
+    use super::*;
+
+    /// A right-click menu prefix that also matches a menu-bar id swallows that item.
+    #[test]
+    fn menu_prefixes_never_match_another_menu_id() {
+        let ids = [
+            MENU_CHEAT_SHEET,
+            MENU_TAB_LAYOUT,
+            MENU_BOOKMARK_PAGE,
+            MENU_BOOKMARKS_BAR,
+            MENU_MANAGE_BOOKMARKS,
+            MENU_EXTERNAL_ACCESS,
+        ];
+        let prefixes = [
+            browser::tab_menu::MENU_PREFIX,
+            browser::bookmarks_menu::MENU_PREFIX,
+            browser::downloads::MENU_PREFIX,
+            MENU_EXTENSION_PREFIX,
+            MENU_SHORTCUT_PREFIX,
+        ];
+        for (i, prefix) in prefixes.iter().enumerate() {
+            assert!(ids.iter().all(|id| !id.starts_with(prefix)), "{prefix}");
+            assert!(
+                prefixes
+                    .iter()
+                    .enumerate()
+                    .all(|(j, other)| i == j || !other.starts_with(prefix)),
+                "{prefix}"
+            );
+        }
+    }
+}

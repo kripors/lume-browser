@@ -652,8 +652,8 @@ function buildTabNode(tab) {
       faviconNode({
         loading: tab.loading,
         favicon: tab.pin.favicon || null,
-        url: tab.pin.host ? "https://" + tab.pin.host : tab.url,
         title: pinLabel,
+        isBookmark: true,
       })
     );
     if (tab.pin.away) {

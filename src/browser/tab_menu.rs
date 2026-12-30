@@ -5,7 +5,7 @@
 use super::tabs::GroupColor;
 use crate::i18n::{tr, trf};
 
-pub const MENU_PREFIX: &str = "lume-tab-";
+pub const MENU_PREFIX: &str = "lume-tabs-ctx-";
 const MAX_TITLE_CHARS: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
