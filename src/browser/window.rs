@@ -5345,6 +5345,12 @@ impl Shared {
             client.shutdown();
             drop(client);
         }
+        let active = self.0.lock().unwrap().connection.active_id.clone();
+        if invalidated.contains(&active) && !new.iter().any(|c| c.id == active) {
+            // Its connection is gone: never go on with another agent unseen.
+            self.new_conversation();
+            return;
+        }
         self.emit_agent_list();
         if at_home {
             self.emit_chats();
@@ -8085,6 +8091,13 @@ impl Shared {
             }
             if let AcpEvent::AgentError { code, reason, .. } = &ev {
                 self.emit_error(code, reason.clone());
+                if code == "lume_api:auth" {
+                    // The process holds the refused key. End it: the next
+                    // message starts with the saved key and resumes the chat.
+                    saw_exit = true;
+                    let mut state = self.0.lock().unwrap();
+                    state.resume_chat = state.chat.as_ref().is_some_and(|c| c.session_id.is_some());
+                }
                 continue;
             }
             if let AcpEvent::AgentExited { .. } = &ev {
