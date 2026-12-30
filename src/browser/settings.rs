@@ -555,4 +555,20 @@ mod tests {
         assert_eq!(s.sleep_minutes, 10);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn review_proof_www_dot_tld_must_not_collapse_to_bare_tld() {
+        let parsed = site("www.com");
+        assert_ne!(
+            parsed.as_deref(),
+            Some("com"),
+            "www.com collapsed to bare TLD 'com', which matches every .com domain"
+        );
+        if let Some(s) = parsed {
+            assert!(
+                !crate::browser::sleep::never_sleeps("https://google.com", &[s]),
+                "www.com must not exempt google.com from sleeping"
+            );
+        }
+    }
 }

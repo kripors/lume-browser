@@ -2008,4 +2008,58 @@ mod tests {
         drop(lib);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn review_proof_corrupt_library_db_recovers_instead_of_returning_zero_ids() {
+        let (dir, path) = temp_path("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"not a valid sqlite database").unwrap();
+        let lib = LibraryStore::spawn(path.clone());
+        let dl_id = lib.add_download("file.bin", "https://example.com/file.bin", "/tmp/file.bin", 1);
+        let bm_id = lib.save_bookmark(None, None, "Example", Some("https://example.com"));
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            dl_id > 0,
+            "corrupt library.db caused add_download to return 0 (collides with all other downloads)"
+        );
+        assert!(
+            bm_id.is_some(),
+            "corrupt library.db left bookmarks permanently unwritable"
+        );
+    }
+
+    #[test]
+    fn review_proof_cyclic_bookmarks_do_not_hang_delete_bookmark() {
+        let (dir, path) = temp_path("cycle");
+        let conn = open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO bookmarks (id, parent, title, url, position) VALUES (1, 2, 'A', NULL, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bookmarks (id, parent, title, url, position) VALUES (2, 1, 'B', NULL, 0)",
+            [],
+        )
+        .unwrap();
+        let interrupt = conn.get_interrupt_handle();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_flag = done.clone();
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            if !done_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                interrupt.interrupt();
+            }
+        });
+        let result = delete_bookmark(&conn, 1);
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = watchdog.join();
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            result.is_ok(),
+            "delete_bookmark hung on cyclic bookmarks and had to be interrupted: {result:?}"
+        );
+    }
 }
