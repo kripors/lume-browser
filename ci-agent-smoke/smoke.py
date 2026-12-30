@@ -498,16 +498,36 @@ def run_smoke(lume_exe, out_dir):
     def start_fresh_turn(hwnd, driver, label):
         prev = driver.turn_count()
         win32.focus_window(hwnd)
-        # The first tab is the New Tab page: there this key puts the cursor in the chat.
-        win32.press_combo(win32.VK_CONTROL, 0x31)
-        time.sleep(1.0)
-        win32.press_combo(win32.VK_CONTROL, win32.VK_SHIFT, win32.VK_A)
-        time.sleep(1.0)
+        # Click the chat composer directly via UIA if the panel is already open;
+        # only press Ctrl+Shift+A when the composer is not found (avoids toggling
+        # an open panel closed).
+        composer = win32.uia_click_button(
+            hwnd,
+            ("Message the agent", "Mensagem para o agente", "Enviar mensagem ao agente"),
+            timeout=2.5,
+            control_types=("Edit", "Document"),
+        )
+        if not composer:
+            win32.press_combo(win32.VK_CONTROL, 0x31)
+            time.sleep(0.5)
+            win32.press_combo(win32.VK_CONTROL, win32.VK_SHIFT, win32.VK_A)
+            time.sleep(0.6)
+            composer = win32.uia_click_button(
+                hwnd,
+                ("Message the agent", "Mensagem para o agente", "Enviar mensagem ao agente"),
+                timeout=2.5,
+                control_types=("Edit", "Document"),
+            )
+        time.sleep(0.15)
         win32.send_unicode_text(f"turn {label}")
         win32.press_combo(win32.VK_RETURN)
         ok = driver.wait_for_turn(prev + 1, timeout=20.0)
         if not ok:
-            check(f"{label}_turn_start", False, f"turn count stayed {driver.turn_count()}")
+            check(
+                f"{label}_turn_start",
+                False,
+                f"turn count stayed {driver.turn_count()} composer={composer}",
+            )
             shot(f"fail_{label}_turn", hwnd)
         return ok
 
@@ -572,6 +592,7 @@ def run_smoke(lume_exe, out_dir):
     env["LUME_ACP_FAKE"] = shim
     env["FAKE_ACP_MODE"] = "remote"
     env["FAKE_REMOTE"] = remote_base
+    env["RUST_LOG"] = "lume=warn"
 
     global LUME_STDERR
     LUME_STDERR = os.path.join(out_dir, "lume-stderr.log")
