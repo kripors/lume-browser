@@ -149,7 +149,7 @@ function normalizeSite(raw) {
   site = site.replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
   site = site.split("/")[0].split("?")[0].split("#")[0];
   site = site.replace(/:\d+$/, "");
-  if (site.startsWith("www.")) site = site.slice(4);
+  if (site.startsWith("www.") && site.slice(4).includes(".")) site = site.slice(4);
   if (!site || /\s/.test(site)) return "";
   return site;
 }
@@ -951,7 +951,12 @@ function renderAgents(agents, selected) {
   const container = $("agent-options");
   const list = Array.isArray(agents) ? agents : [];
   const sig = JSON.stringify(list.map((a) => [a.id, a.name, !!a.found])) + "|" + String(selected);
-  if (agentSig === sig) return;
+  if (agentSig === sig) {
+    for (const input of container.querySelectorAll('input[type="radio"]')) {
+      input.checked = input.value === selected;
+    }
+    return;
+  }
   agentSig = sig;
   preserveFocus(container, () => {
     container.textContent = "";

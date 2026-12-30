@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -196,6 +197,7 @@ enum Job {
 pub struct LibraryStore {
     tx: Option<mpsc::Sender<Job>>,
     handle: Option<JoinHandle<()>>,
+    downloads_version: AtomicU64,
 }
 
 /// The one store of the app. It is never dropped: `flush` before quitting.
@@ -213,7 +215,7 @@ impl LibraryStore {
         let handle = std::thread::Builder::new()
             .name("lume-library".into())
             .spawn(move || {
-                let conn = match open(&path) {
+                let conn = match open_or_recover(&path) {
                     Ok(conn) => conn,
                     Err(e) => {
                         tracing::error!("library: cannot open {path:?}: {e}");
@@ -241,7 +243,12 @@ impl LibraryStore {
         Self {
             tx: Some(tx),
             handle: Some(handle),
+            downloads_version: AtomicU64::new(0),
         }
+    }
+
+    pub fn downloads_version(&self) -> u64 {
+        self.downloads_version.load(Ordering::Relaxed)
     }
 
     fn send(&self, job: Job) {
@@ -372,7 +379,7 @@ impl LibraryStore {
     }
 
     pub fn add_download(&self, name: &str, url: &str, path: &str, at: i64) -> i64 {
-        self.ask(
+        let id = self.ask(
             |reply| Job::AddDownload {
                 name: name.into(),
                 url: url.into(),
@@ -381,10 +388,15 @@ impl LibraryStore {
                 reply,
             },
             0,
-        )
+        );
+        if id > 0 {
+            self.downloads_version.fetch_add(1, Ordering::Relaxed);
+        }
+        id
     }
 
     pub fn finish_download(&self, id: i64, state: &str, received: i64, total: Option<i64>) {
+        self.downloads_version.fetch_add(1, Ordering::Relaxed);
         self.send(Job::FinishDownload {
             id,
             state: state.into(),
@@ -403,10 +415,12 @@ impl LibraryStore {
     }
 
     pub fn remove_download(&self, id: i64) {
+        self.downloads_version.fetch_add(1, Ordering::Relaxed);
         self.send(Job::RemoveDownload(id));
     }
 
     pub fn clear_finished_downloads(&self) {
+        self.downloads_version.fetch_add(1, Ordering::Relaxed);
         self.send(Job::ClearFinished);
     }
 }
@@ -424,6 +438,94 @@ fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn is_corrupt_sqlite_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+        matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        )
+    })
+}
+
+fn path_absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err()
+}
+
+/// Move a corrupt database and its `-wal`/`-shm` sidecars to an unused
+/// `.corrupt` name without deleting anything or overwriting earlier backups.
+fn quarantine_corrupt_db(path: &Path) -> std::io::Result<PathBuf> {
+    let mut backup = None;
+    for n in 0u64..10_000 {
+        let candidate = if n == 0 {
+            append_suffix(path, ".corrupt")
+        } else {
+            append_suffix(path, &format!(".corrupt.{n}"))
+        };
+        if path_absent(&candidate)
+            && path_absent(&append_suffix(&candidate, "-wal"))
+            && path_absent(&append_suffix(&candidate, "-shm"))
+        {
+            backup = Some(candidate);
+            break;
+        }
+    }
+    let backup = backup
+        .unwrap_or_else(|| append_suffix(path, &format!(".corrupt.{}", uuid::Uuid::new_v4())));
+    for suffix in ["", "-wal", "-shm"] {
+        let src = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            append_suffix(path, suffix)
+        };
+        let dst = if suffix.is_empty() {
+            backup.clone()
+        } else {
+            append_suffix(&backup, suffix)
+        };
+        match std::fs::rename(&src, &dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(backup)
+}
+
+/// Probe an existing database read-only first so SQLite never checkpoints or
+/// unlinks a corrupt database's `-wal`/`-shm` sidecars before we rename them.
+fn probe_existing_db(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+    Ok(())
+}
+
+fn open_or_recover(path: &Path) -> Result<Connection> {
+    let attempt = probe_existing_db(path).and_then(|()| open(path));
+    match attempt {
+        Ok(conn) => Ok(conn),
+        Err(err) if is_corrupt_sqlite_error(&err) => {
+            let backup = quarantine_corrupt_db(path)?;
+            tracing::warn!(
+                "library: corrupt database moved to {backup:?}; creating fresh database ({err})"
+            );
+            open(path)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn open(path: &Path) -> Result<Connection> {
@@ -1008,7 +1110,7 @@ fn delete_bookmark(conn: &Connection, id: i64) -> Result<()> {
     tx.execute(
         "WITH RECURSIVE sub(id) AS ( \
              SELECT id FROM bookmarks WHERE id = ?1 \
-             UNION ALL \
+             UNION \
              SELECT b.id FROM bookmarks b JOIN sub s ON b.parent = s.id \
          ) DELETE FROM bookmarks WHERE id IN (SELECT id FROM sub)",
         [id],
@@ -1142,7 +1244,7 @@ fn import_chromium(conn: &Connection, path: &Path) -> Result<usize> {
             let mut stmt = tx.prepare(
                 "WITH RECURSIVE sub(id) AS ( \
                      SELECT ?1 \
-                     UNION ALL \
+                     UNION \
                      SELECT b.id FROM bookmarks b JOIN sub s ON b.parent = s.id \
                  ) SELECT url FROM bookmarks WHERE url IS NOT NULL AND id IN (SELECT id FROM sub)",
             )?;
@@ -2015,7 +2117,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, b"not a valid sqlite database").unwrap();
         let lib = LibraryStore::spawn(path.clone());
-        let dl_id = lib.add_download("file.bin", "https://example.com/file.bin", "/tmp/file.bin", 1);
+        let dl_id = lib.add_download(
+            "file.bin",
+            "https://example.com/file.bin",
+            "/tmp/file.bin",
+            1,
+        );
         let bm_id = lib.save_bookmark(None, None, "Example", Some("https://example.com"));
         drop(lib);
         let _ = std::fs::remove_dir_all(dir);
@@ -2061,5 +2168,94 @@ mod tests {
             result.is_ok(),
             "delete_bookmark hung on cyclic bookmarks and had to be interrupted: {result:?}"
         );
+    }
+
+    #[test]
+    fn corrupt_db_is_renamed_with_wal_and_shm_and_never_overwrites_earlier_backup() {
+        let (dir, path) = temp_path("corrupt-rename");
+        let wal = append_suffix(&path, "-wal");
+        let shm = append_suffix(&path, "-shm");
+        // Full-page corrupt files so SQLite does not treat a <1-page file as empty.
+        let mut first_db = b"first corrupt db".to_vec();
+        first_db.resize(8192, b'1');
+        let mut second_db = b"second corrupt db".to_vec();
+        second_db.resize(8192, b'2');
+        std::fs::write(&path, &first_db).unwrap();
+        std::fs::write(&wal, b"first wal").unwrap();
+        std::fs::write(&shm, b"first shm").unwrap();
+
+        let lib = LibraryStore::spawn(path.clone());
+        assert!(
+            lib.save_bookmark(None, None, "First", Some("https://a.example/"))
+                .is_some()
+        );
+        drop(lib);
+
+        let first_backup = append_suffix(&path, ".corrupt");
+        assert_eq!(std::fs::read(&first_backup).unwrap(), first_db);
+        assert_eq!(
+            std::fs::read(append_suffix(&first_backup, "-wal")).unwrap(),
+            b"first wal"
+        );
+        assert!(append_suffix(&first_backup, "-shm").exists());
+
+        // Corrupt a second time: earlier backup must stay intact.
+        std::fs::write(&path, &second_db).unwrap();
+        std::fs::write(&wal, b"second wal").unwrap();
+        std::fs::write(&shm, b"second shm").unwrap();
+        let lib = LibraryStore::spawn(path.clone());
+        assert!(
+            lib.save_bookmark(None, None, "Second", Some("https://b.example/"))
+                .is_some()
+        );
+        drop(lib);
+
+        let second_backup = append_suffix(&path, ".corrupt.1");
+        assert_eq!(std::fs::read(&first_backup).unwrap(), first_db);
+        assert_eq!(
+            std::fs::read(append_suffix(&first_backup, "-wal")).unwrap(),
+            b"first wal"
+        );
+        assert_eq!(std::fs::read(&second_backup).unwrap(), second_db);
+        assert_eq!(
+            std::fs::read(append_suffix(&second_backup, "-wal")).unwrap(),
+            b"second wal"
+        );
+        assert!(append_suffix(&second_backup, "-shm").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn locked_db_is_not_renamed_or_replaced() {
+        let (dir, path) = temp_path("locked-no-rename");
+        let conn = open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO bookmarks (parent, title, url, position) VALUES (NULL, 'Keep', 'https://keep.example/', 0)",
+            [],
+        )
+        .unwrap();
+        // Hold an exclusive lock so opening fails with SQLITE_BUSY.
+        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+
+        let lib = LibraryStore::spawn(path.clone());
+        // Flush waits until the worker thread exits on the open error.
+        lib.flush();
+        drop(lib);
+
+        assert!(path_absent(&append_suffix(&path, ".corrupt")));
+        assert!(path_absent(&append_suffix(&path, ".corrupt.1")));
+
+        conn.execute_batch("COMMIT; PRAGMA locking_mode = NORMAL;")
+            .unwrap();
+        drop(conn);
+
+        // Original database and its bookmark are completely intact.
+        let lib = LibraryStore::spawn(path.clone());
+        let bms = lib.bookmarks();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].title, "Keep");
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

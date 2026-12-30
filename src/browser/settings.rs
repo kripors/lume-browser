@@ -163,6 +163,15 @@ fn set_sites(slot: &mut Vec<String>, value: serde_json::Value) -> bool {
     true
 }
 
+/// Strip a leading `www.` only when the remainder still contains a dot,
+/// so `www.com` stays `www.com` instead of collapsing to the bare TLD `com`.
+pub(crate) fn strip_www(host: &str) -> &str {
+    match host.strip_prefix("www.") {
+        Some(rest) if rest.contains('.') => rest,
+        _ => host,
+    }
+}
+
 /// A site is a lower-case host without scheme, port, path or leading `www.`.
 pub fn site(input: &str) -> Option<String> {
     let s = input.trim();
@@ -227,7 +236,7 @@ pub fn site(input: &str) -> Option<String> {
         }
         Host::Ipv4(_) | Host::Ipv6(_) => url.host_str()?.to_ascii_lowercase(),
     };
-    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let host = strip_www(&host).to_string();
     if host.is_empty() {
         return None;
     }
@@ -570,5 +579,23 @@ mod tests {
                 "www.com must not exempt google.com from sleeping"
             );
         }
+    }
+
+    #[test]
+    fn strip_www_requires_dot_in_remainder() {
+        assert_eq!(site("www.com").as_deref(), Some("www.com"));
+        assert_eq!(site("https://www.com/path").as_deref(), Some("www.com"));
+        assert_eq!(site("www.localhost").as_deref(), Some("www.localhost"));
+        assert_eq!(site("www.example.com").as_deref(), Some("example.com"));
+        assert_eq!(site("www.co.uk").as_deref(), Some("co.uk"));
+        assert!(!crate::browser::sleep::site_matches(
+            "google.com",
+            "www.com"
+        ));
+        assert!(crate::browser::sleep::site_matches("www.com", "www.com"));
+        assert!(crate::browser::sleep::site_matches(
+            "sub.www.com",
+            "www.com"
+        ));
     }
 }
