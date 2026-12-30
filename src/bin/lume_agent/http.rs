@@ -75,7 +75,7 @@ impl ChatMessage {
         }
     }
 
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         match self {
             Self::System(text) => json!({"role": "system", "content": text}),
             Self::User(text) => json!({"role": "user", "content": text}),
@@ -625,14 +625,13 @@ pub async fn stream_chat<F: FnMut(&str) + Send>(
     cfg: &ApiConfig,
     session_id: &str,
     model: &str,
-    messages: &[ChatMessage],
+    messages: Vec<Value>,
     tools: &[ToolSpec],
     mut on_text: F,
 ) -> Result<AssistantReply, ApiError> {
-    let messages_json: Vec<Value> = messages.iter().map(ChatMessage::to_json).collect();
     let mut body = json!({
         "model": model,
-        "messages": messages_json,
+        "messages": messages,
         "stream": true,
     });
     if !tools.is_empty() {

@@ -975,7 +975,7 @@ fn cancel_during_stream_and_tool_then_new_prompt_works() {
 }
 
 #[test]
-fn fifty_tool_calls_then_continue_resets_and_drops_tool_results() {
+fn fifty_tool_calls_then_continue_resets_and_remembers() {
     let dir = temp_dir("limit");
     let mcp_log = dir.join("mcp.log");
     let sessions = dir.join("sessions");
@@ -1047,7 +1047,14 @@ fn fifty_tool_calls_then_continue_resets_and_drops_tool_results() {
     assert_eq!(chat.len(), 2);
     let body = chat[1].json();
     let msgs = body["messages"].as_array().unwrap();
-    assert!(!msgs.iter().any(|m| m["role"] == "tool"));
+    // The open conversation remembers its actions; every call has a result.
+    let calls: usize = msgs
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array())
+        .map(Vec::len)
+        .sum();
+    assert!(calls >= 50);
+    assert_eq!(msgs.iter().filter(|m| m["role"] == "tool").count(), calls);
     assert!(
         msgs.iter()
             .any(|m| m["role"] == "user" && m["content"] == "do fifty")
