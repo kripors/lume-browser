@@ -28,7 +28,9 @@ use wry::{Rect, WebView, WebViewBuilder};
 use wry::WebViewBuilderExtUnix;
 
 use super::address::{display_url, is_secure, resolve_input_with};
-use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
+use super::chrome_ipc::{
+    BookmarkBarItem, ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command,
+};
 use super::driver::js::{CONTENT_WORLD_NAME, DriverCommand, PRELUDE_JS, RECORDER_JS};
 use super::pages_ipc::{
     self, AgentItem, ApiConnectionItem, BookmarkItem, DownloadAction, ExtensionItem, PageCommand,
@@ -49,7 +51,22 @@ use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_fact
 use crate::i18n::{tr, trf};
 
 pub const CHROME_HEIGHT: u32 = 88;
+pub const BOOKMARKS_BAR_HEIGHT: u32 = 32;
 pub const SIDE_WIDTH: u32 = 236;
+
+/// Single source of truth for top-mode chrome height, with or without the
+/// bookmarks bar.
+pub fn chrome_height(bookmarks_bar: bool) -> u32 {
+    if bookmarks_bar {
+        CHROME_HEIGHT + BOOKMARKS_BAR_HEIGHT
+    } else {
+        CHROME_HEIGHT
+    }
+}
+
+pub fn bookmarks_bar_enabled() -> bool {
+    settings_snapshot().bookmarks_bar
+}
 pub const SIDE_MIN_WINDOW_WIDTH: u32 = 760;
 pub const CARD_INSET: f64 = 8.0;
 pub const CARD_GAP: f64 = 8.0;
@@ -957,15 +974,18 @@ fn eval_in_world(
     }
 }
 
-/// Chrome URL carries the window kind and initial layout so the
-/// .private theme/pill and .side column are right from first paint.
-fn chrome_url(kind: WindowKind, layout: TabLayout) -> String {
+/// Chrome URL carries the window kind, initial layout, and initial bookmarks
+/// bar state so the theme, layout, and chrome height are right from first paint.
+fn chrome_url(kind: WindowKind, layout: TabLayout, bookmarks_bar: bool) -> String {
     let mut params = Vec::new();
     if kind == WindowKind::Private {
         params.push("private=1");
     }
     if layout == TabLayout::Side {
         params.push("side=1");
+    }
+    if bookmarks_bar {
+        params.push("bar=1");
     }
     if params.is_empty() {
         "lume://chrome/chrome.html".into()
@@ -974,11 +994,15 @@ fn chrome_url(kind: WindowKind, layout: TabLayout) -> String {
     }
 }
 
-pub fn chrome_bounds(size: PhysicalSize<u32>, layout: TabLayout) -> Rect {
+pub fn chrome_bounds(size: PhysicalSize<u32>, layout: TabLayout, bookmarks_bar: bool) -> Rect {
     match effective_layout(layout, size) {
         TabLayout::Top => Rect {
             position: tao::dpi::LogicalPosition::new(0, 0).into(),
-            size: tao::dpi::LogicalSize::new(size.width, CHROME_HEIGHT.min(size.height)).into(),
+            size: tao::dpi::LogicalSize::new(
+                size.width,
+                chrome_height(bookmarks_bar).min(size.height),
+            )
+            .into(),
         },
         TabLayout::Side => Rect {
             position: tao::dpi::LogicalPosition::new(0, 0).into(),
@@ -1046,6 +1070,7 @@ pub fn page_bounds_for(
     panel_open: bool,
     panel_width: f64,
     layout: TabLayout,
+    bookmarks_bar: bool,
 ) -> Rect {
     let layout = effective_layout(layout, size);
     let w = f64::from(size.width);
@@ -1054,12 +1079,12 @@ pub fn page_bounds_for(
     let gap = if panel_w > 0.0 { CARD_GAP } else { 0.0 };
     match layout {
         TabLayout::Top => {
-            let content_h =
-                (f64::from(size.height.saturating_sub(CHROME_HEIGHT)) - CARD_INSET).max(0.0);
+            let top = chrome_height(bookmarks_bar);
+            let content_h = (f64::from(size.height.saturating_sub(top)) - CARD_INSET).max(0.0);
             Rect {
                 position: tao::dpi::LogicalPosition::new(
                     CARD_INSET.min(w),
-                    f64::from(CHROME_HEIGHT.min(size.height)),
+                    f64::from(top.min(size.height)),
                 )
                 .into(),
                 size: tao::dpi::LogicalSize::new(
@@ -1085,22 +1110,26 @@ pub fn page_bounds_for(
 }
 
 /// Panel docked right as a rounded card, with 8px right/bottom frame inset
-/// and an 8px gap separating it from the page (y=88 in top mode, y=8 in side mode).
+/// and an 8px gap separating it from the page.
 pub fn panel_bounds(
     size: PhysicalSize<u32>,
     panel_open: bool,
     panel_width: f64,
     layout: TabLayout,
+    bookmarks_bar: bool,
 ) -> Rect {
     let layout = effective_layout(layout, size);
     let w = f64::from(size.width);
     let h = f64::from(size.height);
     let panel_w = displayed_panel_width(size, panel_open, panel_width, layout);
     let (top, content_h) = match layout {
-        TabLayout::Top => (
-            f64::from(CHROME_HEIGHT.min(size.height)),
-            (f64::from(size.height.saturating_sub(CHROME_HEIGHT)) - CARD_INSET).max(0.0),
-        ),
+        TabLayout::Top => {
+            let top = chrome_height(bookmarks_bar);
+            (
+                f64::from(top.min(size.height)),
+                (f64::from(size.height.saturating_sub(top)) - CARD_INSET).max(0.0),
+            )
+        }
         TabLayout::Side => (CARD_INSET.min(h), (h - 2.0 * CARD_INSET).max(0.0)),
     };
     Rect {
@@ -1139,9 +1168,15 @@ impl State {
     fn panel_rect(&self) -> Rect {
         let layout = self.effective_layout();
         if self.home.is_some() {
-            page_bounds_for(self.size, false, 0.0, layout)
+            page_bounds_for(self.size, false, 0.0, layout, self.bookmarks_bar)
         } else {
-            panel_bounds(self.size, self.panel_open, self.panel_width, layout)
+            panel_bounds(
+                self.size,
+                self.panel_open,
+                self.panel_width,
+                layout,
+                self.bookmarks_bar,
+            )
         }
     }
 }
@@ -1277,6 +1312,7 @@ struct State {
     window: Option<Arc<Window>>,
     size: PhysicalSize<u32>,
     tab_layout: TabLayout,
+    bookmarks_bar: bool,
     theme: tao::window::Theme,
     window_fullscreen: bool,
     #[cfg(target_os = "macos")]
@@ -1302,6 +1338,8 @@ struct State {
     lume_anchor: Option<String>,
     /// Last star state sent to the chrome.
     bookmark_sent: Option<(bool, bool)>,
+    /// Last bookmarks bar snapshot sent to the chrome.
+    bookmarks_bar_sent: Option<(bool, Vec<BookmarkBarItem>)>,
     lume_ext_sent: Option<Vec<ExtensionItem>>,
     lume_downloads_sig: Option<String>,
     lume_downloads_at: Option<Instant>,
@@ -1507,6 +1545,7 @@ struct SettingsChanges {
     theme: bool,
     colors: bool,
     layout: bool,
+    bookmarks_bar: bool,
     agent: bool,
     api_connections: bool,
     ads: bool,
@@ -1523,6 +1562,7 @@ impl SettingsChanges {
         self.theme
             || self.colors
             || self.layout
+            || self.bookmarks_bar
             || self.agent
             || self.api_connections
             || self.ads
@@ -1541,6 +1581,7 @@ fn diff_settings(old: &Settings, new: &Settings) -> SettingsChanges {
         theme: old.theme != new.theme,
         colors: old.color_theme != new.color_theme || old.wallpaper != new.wallpaper,
         layout: old.tabs_side != new.tabs_side,
+        bookmarks_bar: old.bookmarks_bar != new.bookmarks_bar,
         agent: old.agent != new.agent,
         api_connections: old.api_connections != new.api_connections,
         ads: old.block_ads != new.block_ads || old.ads_allowed_sites != new.ads_allowed_sites,
@@ -1607,10 +1648,82 @@ fn apply_settings(old: &Settings, new: &Settings) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = changes;
+    let bar = changes.bookmarks_bar.then(fetch_bookmarks_bar_state);
     for window in all_windows() {
-        window.apply_settings(old, new, changes);
+        window.apply_settings(old, new, changes, bar.as_ref());
     }
     wake_loop();
+}
+
+fn build_bookmarks_bar_items(
+    bookmarks: &[super::library::Bookmark],
+    icons: &HashMap<String, String>,
+) -> Vec<BookmarkBarItem> {
+    bookmarks
+        .iter()
+        .filter(|b| b.parent.is_none())
+        .map(|b| {
+            let is_folder = b.url.is_none();
+            let icon = b
+                .url
+                .as_deref()
+                .and_then(super::library::bookmark_host)
+                .and_then(|host| icons.get(&host).cloned());
+            BookmarkBarItem {
+                id: b.id,
+                title: b.title.clone(),
+                is_folder,
+                icon,
+            }
+        })
+        .collect()
+}
+
+fn fetch_bookmarks_bar_state() -> (bool, Vec<BookmarkBarItem>) {
+    let enabled = settings_snapshot().bookmarks_bar;
+    let (bookmarks, icons) = super::library::shared().bookmarks_with_icons();
+    let root = build_bookmarks_bar_items(&bookmarks, &icons);
+    let visible = enabled && !root.is_empty();
+    let items = if visible { root } else { Vec::new() };
+    (visible, items)
+}
+
+/// Validate a bookmark target looked up by ID: only http/https may open.
+fn resolve_bookmark_open(store: &super::library::LibraryStore, id: i64) -> Option<String> {
+    let bookmark = store.bookmark(id)?;
+    let url = bookmark.url?;
+    if !is_http_url(&url) {
+        return None;
+    }
+    let parsed = url::Url::parse(&url).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some())
+        .then(|| parsed.to_string())
+}
+
+/// Store a favicon for a bookmarked host; never writes from a private window.
+fn record_favicon_for_bookmark(
+    store: &super::library::LibraryStore,
+    private: bool,
+    page_url: &str,
+    icon: Option<&str>,
+) -> bool {
+    if private {
+        return false;
+    }
+    let Some(icon) = icon else {
+        return false;
+    };
+    store.set_bookmark_icon(page_url, icon)
+}
+
+/// Notify every open window (normal and private) after bookmarks or icons change.
+fn broadcast_bookmarks_changed() {
+    let (visible, items) = fetch_bookmarks_bar_state();
+    for window in all_windows() {
+        window.send_page_bookmarks_to_current();
+        window.emit_bookmark_state();
+        window.sync_bookmarks_bar(visible, &items);
+    }
 }
 
 /// Apply the loaded settings once before the first window is built.
@@ -2459,11 +2572,12 @@ fn agent_def_for_id(id: &str) -> crate::acp::agent::AgentDef {
 impl Shared {
     // State is main-thread-affine (wry WebViews are !Send); every access is
     // on the tao main thread, so Arc is used purely as a shared handle.
-    #[allow(clippy::arc_with_non_send_sync)]
+    #[allow(clippy::arc_with_non_send_sync, clippy::too_many_arguments)]
     fn new(
         window: Arc<Window>,
         size: PhysicalSize<u32>,
         tab_layout: TabLayout,
+        bookmarks_bar: bool,
         theme: tao::window::Theme,
         kind: WindowKind,
         writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
@@ -2513,6 +2627,7 @@ impl Shared {
             window: Some(window),
             size,
             tab_layout,
+            bookmarks_bar,
             theme,
             window_fullscreen: false,
             #[cfg(target_os = "macos")]
@@ -2533,6 +2648,7 @@ impl Shared {
             downloads_sent: None,
             lume_page: None,
             bookmark_sent: None,
+            bookmarks_bar_sent: None,
             lume_ext_sent: None,
             lume_downloads_sig: None,
             lume_downloads_at: None,
@@ -3139,7 +3255,7 @@ impl Shared {
     /// touches first responder. No State lock held across the calls.
     fn restack_agent_tabs(&self) {
         let now = Instant::now();
-        let (candidates, active, size, cheat_open, panel_open, panel_width, layout) = {
+        let (candidates, active, size, cheat_open, panel_open, panel_width, layout, bookmarks_bar) = {
             let state = self.0.lock().unwrap();
             let candidates = state
                 .model
@@ -3158,6 +3274,7 @@ impl Shared {
                 state.panel_open,
                 state.panel_width,
                 state.effective_layout(),
+                state.bookmarks_bar,
             )
         };
         if cheat_open {
@@ -3173,7 +3290,13 @@ impl Shared {
                 .is_some_and(|p| p.html_fullscreen);
             if !html_fs {
                 self.with_page(id, |view| {
-                    let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width, layout));
+                    let _ = view.set_bounds(page_bounds_for(
+                        size,
+                        panel_open,
+                        panel_width,
+                        layout,
+                        bookmarks_bar,
+                    ));
                     let _ = view.set_visible(true);
                 });
             }
@@ -3688,12 +3811,13 @@ impl Shared {
         let init_js = RECORDER_JS;
         #[cfg(not(target_os = "macos"))]
         let init_js = PRELUDE_JS;
-        let (panel_open, panel_width, layout) = {
+        let (panel_open, panel_width, layout, bookmarks_bar) = {
             let state = self.0.lock().unwrap();
             (
                 state.panel_open,
                 state.panel_width,
                 state.effective_layout(),
+                state.bookmarks_bar,
             )
         };
         let builder = if extension {
@@ -3723,7 +3847,7 @@ impl Shared {
                     ipc.on_page_message(id, request.body());
                 }),
             window,
-            page_bounds_for(size, panel_open, panel_width, layout),
+            page_bounds_for(size, panel_open, panel_width, layout, bookmarks_bar),
         )?;
         // A new view lands on top; on a new tab the panel covers the page.
         #[cfg(target_os = "macos")]
@@ -3882,8 +4006,57 @@ impl Shared {
     }
 
     fn refresh_bookmarks(&self) {
-        self.send_page_bookmarks_to_current();
-        self.emit_bookmark_state();
+        broadcast_bookmarks_changed();
+    }
+
+    fn sync_bookmarks_bar(&self, visible: bool, items: &[BookmarkBarItem]) {
+        let (vis_changed, should_emit) = {
+            let mut state = self.0.lock().unwrap();
+            let vis_changed = state.bookmarks_bar != visible;
+            state.bookmarks_bar = visible;
+            let next = (visible, items.to_vec());
+            let should_emit = state.bookmarks_bar_sent.as_ref() != Some(&next);
+            if should_emit {
+                state.bookmarks_bar_sent = Some(next);
+            }
+            (vis_changed, should_emit)
+        };
+        if vis_changed {
+            self.relayout();
+        }
+        if should_emit {
+            self.emit(&ChromeEvent::Bookmarks {
+                visible,
+                items: items.to_vec(),
+            });
+        }
+    }
+
+    fn toggle_bookmarks_bar(&self) {
+        update_settings(|s| s.bookmarks_bar = !s.bookmarks_bar);
+    }
+
+    fn open_bookmark_by_id(&self, id: i64, new_tab: bool) {
+        let Some(href) = resolve_bookmark_open(super::library::shared(), id) else {
+            return;
+        };
+        if new_tab {
+            if let Some(tab) = self.spawn_user_tab(false, "") {
+                self.load_into(tab, href, false);
+            }
+        } else {
+            self.close_suggestions();
+            let Some(tab_id) = self.active_id() else {
+                return;
+            };
+            self.take_over(tab_id);
+            self.navigate_to(tab_id, href);
+        }
+    }
+
+    fn delete_bookmark_by_id(&self, id: i64) {
+        super::library::shared().delete_bookmark(id);
+        broadcast_bookmarks_changed();
     }
 
     fn build_page_downloads(&self) -> Vec<pages_ipc::DownloadItem> {
@@ -4090,12 +4263,13 @@ impl Shared {
         section: Section,
     ) -> Result<WebView> {
         let ipc = self.clone();
-        let (panel_open, panel_width, layout) = {
+        let (panel_open, panel_width, layout, bookmarks_bar) = {
             let state = self.0.lock().unwrap();
             (
                 state.panel_open,
                 state.panel_width,
                 state.effective_layout(),
+                state.bookmarks_bar,
             )
         };
         let settings = settings_snapshot();
@@ -4125,7 +4299,7 @@ impl Shared {
                     }
                 }),
             window,
-            page_bounds_for(size, panel_open, panel_width, layout),
+            page_bounds_for(size, panel_open, panel_width, layout, bookmarks_bar),
         )?;
         #[cfg(target_os = "macos")]
         {
@@ -4353,14 +4527,17 @@ impl Shared {
             } else {
                 tab.title.clone()
             };
-            (tab.url.clone(), title)
+            (tab.url.clone(), title, tab.favicon.clone())
         };
-        let (url, title) = info;
+        let (url, title, favicon) = info;
         let library = super::library::shared();
         if let Some(id) = library.bookmarked(&url) {
             library.delete_bookmark(id);
-        } else {
-            library.save_bookmark(None, None, &title, Some(&url));
+        } else if library
+            .save_bookmark(None, None, &title, Some(&url))
+            .is_some()
+        {
+            record_favicon_for_bookmark(library, false, &url, favicon.as_deref());
         }
         self.refresh_bookmarks();
     }
@@ -5036,7 +5213,7 @@ impl Shared {
             WKFullscreenState::EnteringFullscreen | WKFullscreenState::InFullscreen
         );
         let exited = fs_state == WKFullscreenState::NotInFullscreen;
-        let (size, panel_open, panel_width, layout, window) = {
+        let (size, panel_open, panel_width, layout, bookmarks_bar, window) = {
             let mut state = self.0.lock().unwrap();
             if let Some(page) = state.pages.get_mut(&id) {
                 page.html_fullscreen = in_fs;
@@ -5046,6 +5223,7 @@ impl Shared {
                 state.panel_open,
                 state.panel_width,
                 state.effective_layout(),
+                state.bookmarks_bar,
                 state.window.clone(),
             )
         };
@@ -5073,7 +5251,13 @@ impl Shared {
                 set_webview_corner_radius(wv, CARD_RADIUS);
             });
             self.with_page(id, |view| {
-                let _ = view.set_bounds(page_bounds_for(size, panel_open, panel_width, layout));
+                let _ = view.set_bounds(page_bounds_for(
+                    size,
+                    panel_open,
+                    panel_width,
+                    layout,
+                    bookmarks_bar,
+                ));
             });
             self.order_panel();
             self.restack_agent_tabs();
@@ -5097,25 +5281,25 @@ impl Shared {
         }
     }
 
-    fn apply_layout_state(&self, side: bool) {
+    fn relayout(&self) -> TabLayout {
         #[cfg(target_os = "macos")]
         let effective = {
             use wry::WebViewExtMacOS;
             let (layout, chrome, chrome_rect, pages, page_rect, panel, panel_rect) = {
-                let mut state = self.0.lock().unwrap();
-                state.tab_layout = if side {
-                    TabLayout::Side
-                } else {
-                    TabLayout::Top
-                };
+                let state = self.0.lock().unwrap();
                 let layout = state.effective_layout();
                 let chrome_rect = if state.chrome_expanded() {
                     full_bounds(state.size)
                 } else {
-                    chrome_bounds(state.size, layout)
+                    chrome_bounds(state.size, layout, state.bookmarks_bar)
                 };
-                let page_rect =
-                    page_bounds_for(state.size, state.panel_open, state.panel_width, layout);
+                let page_rect = page_bounds_for(
+                    state.size,
+                    state.panel_open,
+                    state.panel_width,
+                    layout,
+                    state.bookmarks_bar,
+                );
                 let panel_rect = state.panel_rect();
                 let chrome = state.chrome.as_ref().map(|v| v.webview());
                 let pages = state
@@ -5148,22 +5332,23 @@ impl Shared {
         };
         #[cfg(not(target_os = "macos"))]
         let effective = {
-            let mut state = self.0.lock().unwrap();
-            state.tab_layout = if side {
-                TabLayout::Side
-            } else {
-                TabLayout::Top
-            };
+            let state = self.0.lock().unwrap();
             let layout = state.effective_layout();
             if let Some(chrome) = &state.chrome {
                 let bounds = if state.chrome_expanded() {
                     full_bounds(state.size)
                 } else {
-                    chrome_bounds(state.size, layout)
+                    chrome_bounds(state.size, layout, state.bookmarks_bar)
                 };
                 let _ = chrome.set_bounds(bounds);
             }
-            let bounds = page_bounds_for(state.size, state.panel_open, state.panel_width, layout);
+            let bounds = page_bounds_for(
+                state.size,
+                state.panel_open,
+                state.panel_width,
+                layout,
+                state.bookmarks_bar,
+            );
             for page in state.pages.values() {
                 if !page.html_fullscreen
                     && let Some(view) = &page.view
@@ -5176,10 +5361,23 @@ impl Shared {
             }
             layout
         };
+        self.restack_agent_tabs();
+        effective
+    }
+
+    fn apply_layout_state(&self, side: bool) {
+        {
+            let mut state = self.0.lock().unwrap();
+            state.tab_layout = if side {
+                TabLayout::Side
+            } else {
+                TabLayout::Top
+            };
+        }
+        let effective = self.relayout();
         self.emit(&ChromeEvent::LayoutChanged {
             side: effective == TabLayout::Side,
         });
-        self.restack_agent_tabs();
     }
 
     fn apply_interface_look(&self, settings: &Settings) {
@@ -5357,9 +5555,18 @@ impl Shared {
         }
     }
 
-    fn apply_settings(&self, old: &Settings, new: &Settings, changes: SettingsChanges) {
+    fn apply_settings(
+        &self,
+        old: &Settings,
+        new: &Settings,
+        changes: SettingsChanges,
+        bookmarks_bar: Option<&(bool, Vec<BookmarkBarItem>)>,
+    ) {
         if changes.layout {
             self.apply_layout_state(new.tabs_side);
+        }
+        if let Some((visible, items)) = bookmarks_bar {
+            self.sync_bookmarks_bar(*visible, items);
         }
         if changes.theme || old.color_theme != new.color_theme {
             self.apply_interface_look(new);
@@ -5775,11 +5982,12 @@ impl Shared {
             let flags = ev.modifierFlags();
             let command_held = flags.contains(NSEventModifierFlags::Command);
             let shift = flags.contains(NSEventModifierFlags::Shift);
+            let alt = flags.contains(NSEventModifierFlags::Option);
             if let Some((id, _, true)) = tab_hit {
                 let key = ev
                     .charactersIgnoringModifiers()
                     .and_then(|s| s.to_string().chars().next());
-                if super::shortcuts::key_acts_on_page(ev.keyCode(), key, command_held, shift) {
+                if super::shortcuts::key_acts_on_page(ev.keyCode(), key, command_held, shift, alt) {
                     self.take_over(id);
                 }
             }
@@ -6405,23 +6613,23 @@ impl Shared {
     }
 
     fn on_favicon_message(&self, id: TabId, url: Option<String>) {
-        {
+        let (private, page_url, fav) = {
             let mut state = self.0.lock().unwrap();
+            let private = state.kind == WindowKind::Private;
             let Some(tab) = state.model.get_mut(id) else {
                 return;
             };
-            tab.favicon = url.filter(|s| !s.is_empty());
-        }
+            let fav = url.filter(|s| !s.is_empty());
+            tab.favicon = fav.clone();
+            (private, tab.url.clone(), fav)
+        };
         self.emit_tabs();
         if self.active_id() == Some(id) {
-            let fav = self
-                .0
-                .lock()
-                .unwrap()
-                .model
-                .get(id)
-                .and_then(|t| t.favicon.clone());
-            self.emit(&ChromeEvent::FaviconChanged { url: fav });
+            self.emit(&ChromeEvent::FaviconChanged { url: fav.clone() });
+        }
+        if record_favicon_for_bookmark(super::library::shared(), private, &page_url, fav.as_deref())
+        {
+            broadcast_bookmarks_changed();
         }
     }
 
@@ -6524,7 +6732,11 @@ impl Shared {
         {
             let state = self.0.lock().unwrap();
             if let Some(chrome) = &state.chrome {
-                let _ = chrome.set_bounds(chrome_bounds(size, state.effective_layout()));
+                let _ = chrome.set_bounds(chrome_bounds(
+                    size,
+                    state.effective_layout(),
+                    state.bookmarks_bar,
+                ));
             }
         }
         self.emit(&ChromeEvent::CheatSheetClosed);
@@ -6581,7 +6793,7 @@ impl Shared {
                         let bounds = if next {
                             full_bounds(state.size)
                         } else {
-                            chrome_bounds(state.size, state.effective_layout())
+                            chrome_bounds(state.size, state.effective_layout(), state.bookmarks_bar)
                         };
                         (chrome.webview(), bounds)
                     })
@@ -6604,7 +6816,7 @@ impl Shared {
                 let bounds = if next {
                     full_bounds(state.size)
                 } else {
-                    chrome_bounds(state.size, state.effective_layout())
+                    chrome_bounds(state.size, state.effective_layout(), state.bookmarks_bar)
                 };
                 let _ = chrome.set_bounds(bounds);
             }
@@ -6908,6 +7120,7 @@ impl Shared {
                 state.panel_open,
                 state.panel_width,
                 state.effective_layout(),
+                state.bookmarks_bar,
             );
             for page in state.pages.values() {
                 if !page.html_fullscreen
@@ -8443,7 +8656,11 @@ impl Shared {
         match cmd {
             // Events emitted before chrome.js ran were dropped: resend all state.
             ChromeCommand::Ready => {
-                self.0.lock().unwrap().bookmark_sent = None;
+                {
+                    let mut state = self.0.lock().unwrap();
+                    state.bookmark_sent = None;
+                    state.bookmarks_bar_sent = None;
+                }
                 let settings = settings_snapshot();
                 self.emit_chrome_appearance(&settings);
                 self.emit_tabs();
@@ -8460,6 +8677,8 @@ impl Shared {
                 self.emit(&ChromeEvent::PanelOpenChanged { open });
                 self.emit(&ChromeEvent::WindowFullscreenChanged { fullscreen });
                 self.emit(&ChromeEvent::LayoutChanged { side });
+                let (bar_visible, bar_items) = fetch_bookmarks_bar_state();
+                self.sync_bookmarks_bar(bar_visible, &bar_items);
                 #[cfg(target_os = "macos")]
                 {
                     {
@@ -8612,6 +8831,71 @@ impl Shared {
             ChromeCommand::TitlebarDoubleClick => self.titlebar_double_click(),
             ChromeCommand::ToggleTabLayout => self.toggle_tab_layout(),
             ChromeCommand::ToggleBookmark => self.toggle_bookmark(),
+            ChromeCommand::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
+            ChromeCommand::OpenBookmarks => self.open_page_section(Section::Bookmarks),
+            ChromeCommand::BookmarkOpen { id, new_tab } => self.open_bookmark_by_id(id, new_tab),
+            #[cfg(target_os = "macos")]
+            ChromeCommand::BookmarkFolderMenu { id, rect } => {
+                use wry::WebViewExtMacOS;
+                let bookmarks = super::library::shared().bookmarks();
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    match (state.chrome.as_ref(), state.window.as_ref()) {
+                        (Some(chrome), Some(win)) => Some((chrome.webview(), win.id())),
+                        _ => None,
+                    }
+                };
+                if let Some((toolbar, win_id)) = target {
+                    let toolbar = objc2::rc::Retained::into_super(toolbar);
+                    super::bookmarks_menu::show_folder_menu(toolbar, rect, win_id, id, bookmarks);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            ChromeCommand::BookmarkOverflowMenu { ids, rect } => {
+                use wry::WebViewExtMacOS;
+                let bookmarks = super::library::shared().bookmarks();
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    match (state.chrome.as_ref(), state.window.as_ref()) {
+                        (Some(chrome), Some(win)) => Some((chrome.webview(), win.id())),
+                        _ => None,
+                    }
+                };
+                if let Some((toolbar, win_id)) = target {
+                    let toolbar = objc2::rc::Retained::into_super(toolbar);
+                    super::bookmarks_menu::show_overflow_menu(
+                        toolbar, rect, win_id, ids, bookmarks,
+                    );
+                }
+            }
+            #[cfg(target_os = "macos")]
+            ChromeCommand::BookmarkContextMenu { id, rect } => {
+                use wry::WebViewExtMacOS;
+                let Some(bm) = super::library::shared().bookmark(id) else {
+                    return;
+                };
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    match (state.chrome.as_ref(), state.window.as_ref()) {
+                        (Some(chrome), Some(win)) => Some((chrome.webview(), win.id())),
+                        _ => None,
+                    }
+                };
+                if let Some((toolbar, win_id)) = target {
+                    let toolbar = objc2::rc::Retained::into_super(toolbar);
+                    super::bookmarks_menu::show_context_menu(
+                        toolbar,
+                        rect,
+                        win_id,
+                        id,
+                        bm.url.is_none(),
+                    );
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            ChromeCommand::BookmarkFolderMenu { .. }
+            | ChromeCommand::BookmarkOverflowMenu { .. }
+            | ChromeCommand::BookmarkContextMenu { .. } => {}
             ChromeCommand::OpenHistory => self.open_page_section(Section::History),
             ChromeCommand::OpenDownloads => self.open_page_section(Section::Downloads),
             ChromeCommand::OpenSettings => self.open_page_section(Section::Settings),
@@ -8670,6 +8954,8 @@ impl Shared {
             ShortcutAction::ToggleAgentChat => self.toggle_panel_from(None, PanelOpener::Shortcut),
             ShortcutAction::ToggleTabLayout => self.toggle_tab_layout(),
             ShortcutAction::ToggleBookmark => self.toggle_bookmark(),
+            ShortcutAction::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
+            ShortcutAction::OpenBookmarks => self.open_page_section(Section::Bookmarks),
             ShortcutAction::OpenHistory => self.open_page_section(Section::History),
             ShortcutAction::OpenDownloads => self.open_page_section(Section::Downloads),
             ShortcutAction::OpenSettings => self.open_page_section(Section::Settings),
@@ -9822,10 +10108,12 @@ impl BrowserWindow {
             TabLayout::Top
         };
         let initial_layout = effective_layout(tab_layout, size);
+        let (initial_bookmarks_bar, _) = fetch_bookmarks_bar_state();
         let shared = Shared::new(
             window.clone(),
             size,
             tab_layout,
+            initial_bookmarks_bar,
             theme,
             kind,
             writer_tx,
@@ -9848,7 +10136,7 @@ impl BrowserWindow {
         let chrome = build_child(
             WebViewBuilder::new()
                 .with_custom_protocol("lume".into(), chrome_protocol)
-                .with_url(chrome_url(kind, initial_layout))
+                .with_url(chrome_url(kind, initial_layout, initial_bookmarks_bar))
                 .with_transparent(true)
                 .with_ipc_handler(move |request: Request<String>| {
                     if let Some(cmd) = parse_command(request.body()) {
@@ -9856,7 +10144,7 @@ impl BrowserWindow {
                     }
                 }),
             &window,
-            chrome_bounds(size, initial_layout),
+            chrome_bounds(size, initial_layout, initial_bookmarks_bar),
         )?;
         let _ = chrome.set_background_color((0, 0, 0, 0));
         #[cfg(target_os = "macos")]
@@ -9935,6 +10223,14 @@ impl BrowserWindow {
         self.shared.execute_action(action);
     }
 
+    pub fn open_bookmark_by_id(&self, id: i64, new_tab: bool) {
+        self.shared.open_bookmark_by_id(id, new_tab);
+    }
+
+    pub fn delete_bookmark_by_id(&self, id: i64) {
+        self.shared.delete_bookmark_by_id(id);
+    }
+
     pub fn restart_gate_guards_on_key(&self) {
         self.shared.restart_gate_guards_on_key();
     }
@@ -9990,11 +10286,17 @@ impl BrowserWindow {
                 let bounds = if state.chrome_expanded() {
                     full_bounds(size)
                 } else {
-                    chrome_bounds(size, layout)
+                    chrome_bounds(size, layout, state.bookmarks_bar)
                 };
                 let _ = chrome.set_bounds(bounds);
             }
-            let bounds = page_bounds_for(size, state.panel_open, state.panel_width, layout);
+            let bounds = page_bounds_for(
+                size,
+                state.panel_open,
+                state.panel_width,
+                layout,
+                state.bookmarks_bar,
+            );
             for page in state.pages.values() {
                 if !page.html_fullscreen
                     && let Some(view) = &page.view
@@ -10184,11 +10486,11 @@ mod tests {
         let size = PhysicalSize::new(1024, 768);
         // Closed: single card below 88px chrome with 8px left, right, bottom insets.
         assert_eq!(
-            wh(&page_bounds_for(size, false, 360.0, top)),
+            wh(&page_bounds_for(size, false, 360.0, top, false)),
             (8.0, 88.0, 1008.0, 672.0)
         );
         assert_eq!(
-            wh(&panel_bounds(size, false, 360.0, top)),
+            wh(&panel_bounds(size, false, 360.0, top, false)),
             (1016.0, 88.0, 0.0, 672.0)
         );
         // Open at 480 / 800 / 1024 window widths: 8px left, page (>=160px),
@@ -10199,8 +10501,8 @@ mod tests {
             (1024.0, 640.0, 360.0),
         ] {
             let s = PhysicalSize::new(w as u32, 768);
-            let page = page_bounds_for(s, true, 360.0, top);
-            let panel = panel_bounds(s, true, 360.0, top);
+            let page = page_bounds_for(s, true, 360.0, top, false);
+            let panel = panel_bounds(s, true, 360.0, top, false);
             assert_eq!(wh(&page), (8.0, 88.0, page_w, 672.0), "page at {w}");
             assert_eq!(
                 wh(&panel),
@@ -10214,46 +10516,52 @@ mod tests {
         // widening the window restores the full stored width.
         let narrow = PhysicalSize::new(480, 600);
         assert_eq!(
-            wh(&page_bounds_for(narrow, true, 480.0, top)),
+            wh(&page_bounds_for(narrow, true, 480.0, top, false)),
             (8.0, 88.0, 160.0, 504.0)
         );
         assert_eq!(
-            wh(&panel_bounds(narrow, true, 480.0, top)),
+            wh(&panel_bounds(narrow, true, 480.0, top, false)),
             (176.0, 88.0, 296.0, 504.0)
         );
         assert_eq!(
-            wh(&panel_bounds(size, true, 480.0, top)),
+            wh(&panel_bounds(size, true, 480.0, top, false)),
             (536.0, 88.0, 480.0, 672.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(size, true, 480.0, top)),
+            wh(&page_bounds_for(size, true, 480.0, top, false)),
             (8.0, 88.0, 520.0, 672.0)
         );
         // Cheat open (and HTML/video full screen): covers the full window with no insets.
         assert_eq!(wh(&full_bounds(size)), (0.0, 0.0, 1024.0, 768.0));
-        assert_eq!(wh(&page_bounds_for(size, true, 360.0, top)).2, 640.0);
+        assert_eq!(wh(&page_bounds_for(size, true, 360.0, top, false)).2, 640.0);
         // Minimum window size 480x320.
         let min_win = PhysicalSize::new(480, 320);
         assert_eq!(
-            wh(&page_bounds_for(min_win, false, 360.0, top)),
+            wh(&page_bounds_for(min_win, false, 360.0, top, false)),
             (8.0, 88.0, 464.0, 224.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(min_win, true, 360.0, top)),
+            wh(&page_bounds_for(min_win, true, 360.0, top, false)),
             (8.0, 88.0, 160.0, 224.0)
         );
         assert_eq!(
-            wh(&panel_bounds(min_win, true, 360.0, top)),
+            wh(&panel_bounds(min_win, true, 360.0, top, false)),
             (176.0, 88.0, 296.0, 224.0)
         );
         // Very small windows never produce negative dimensions or reserve an orphan gap.
         let too_narrow_for_panel = PhysicalSize::new(180, 200);
         assert_eq!(
-            wh(&panel_bounds(too_narrow_for_panel, true, 360.0, top)),
+            wh(&panel_bounds(too_narrow_for_panel, true, 360.0, top, false)),
             (172.0, 88.0, 0.0, 104.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(too_narrow_for_panel, true, 360.0, top)),
+            wh(&page_bounds_for(
+                too_narrow_for_panel,
+                true,
+                360.0,
+                top,
+                false
+            )),
             (8.0, 88.0, 164.0, 104.0)
         );
         assert_eq!(
@@ -10261,7 +10569,8 @@ mod tests {
                 PhysicalSize::new(480, 92),
                 false,
                 0.0,
-                top
+                top,
+                false
             ))
             .3,
             0.0
@@ -10271,7 +10580,8 @@ mod tests {
                 PhysicalSize::new(480, 40),
                 false,
                 0.0,
-                top
+                top,
+                false
             ))
             .3,
             0.0
@@ -10281,83 +10591,170 @@ mod tests {
                 PhysicalSize::new(10, 40),
                 true,
                 360.0,
-                top
+                top,
+                false
             )),
             (8.0, 40.0, 0.0, 0.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(PhysicalSize::new(0, 0), true, 360.0, top)),
+            wh(&page_bounds_for(
+                PhysicalSize::new(0, 0),
+                true,
+                360.0,
+                top,
+                false
+            )),
             (0.0, 0.0, 0.0, 0.0)
         );
-        assert_eq!(wh(&chrome_bounds(size, top)), (0.0, 0.0, 1024.0, 88.0));
+        assert_eq!(
+            wh(&chrome_bounds(size, top, false)),
+            (0.0, 0.0, 1024.0, 88.0)
+        );
 
         // Side mode: 236px left chrome, page at x=236 y=8 with 8px right/bottom frame.
-        assert_eq!(wh(&chrome_bounds(size, side)), (0.0, 0.0, 236.0, 768.0));
         assert_eq!(
-            wh(&page_bounds_for(size, false, 360.0, side)),
+            wh(&chrome_bounds(size, side, false)),
+            (0.0, 0.0, 236.0, 768.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(size, false, 360.0, side, false)),
             (236.0, 8.0, 780.0, 752.0)
         );
         assert_eq!(
-            wh(&panel_bounds(size, false, 360.0, side)),
+            wh(&panel_bounds(size, false, 360.0, side, false)),
             (1016.0, 8.0, 0.0, 752.0)
         );
         // Side mode with docked chat open: 8px gap between page and chat, y=8.
         assert_eq!(
-            wh(&page_bounds_for(size, true, 360.0, side)),
+            wh(&page_bounds_for(size, true, 360.0, side, false)),
             (236.0, 8.0, 412.0, 752.0)
         );
         assert_eq!(
-            wh(&panel_bounds(size, true, 360.0, side)),
+            wh(&panel_bounds(size, true, 360.0, side, false)),
             (656.0, 8.0, 360.0, 752.0)
         );
         // Side mode at exact 760px threshold stays on the side and keeps >=160px page.
         let at_limit = PhysicalSize::new(760, 600);
         assert_eq!(effective_layout(side, at_limit), side);
-        assert_eq!(wh(&chrome_bounds(at_limit, side)), (0.0, 0.0, 236.0, 600.0));
         assert_eq!(
-            wh(&page_bounds_for(at_limit, false, 360.0, side)),
+            wh(&chrome_bounds(at_limit, side, false)),
+            (0.0, 0.0, 236.0, 600.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(at_limit, false, 360.0, side, false)),
             (236.0, 8.0, 516.0, 584.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(at_limit, true, 360.0, side)),
+            wh(&page_bounds_for(at_limit, true, 360.0, side, false)),
             (236.0, 8.0, 160.0, 584.0)
         );
         assert_eq!(
-            wh(&panel_bounds(at_limit, true, 360.0, side)),
+            wh(&panel_bounds(at_limit, true, 360.0, side, false)),
             (404.0, 8.0, 348.0, 584.0)
         );
         // Just under 760px (759px): falls back to tabs on top without changing stored choice.
         let below_limit = PhysicalSize::new(759, 600);
         assert_eq!(effective_layout(side, below_limit), top);
         assert_eq!(
-            wh(&chrome_bounds(below_limit, side)),
+            wh(&chrome_bounds(below_limit, side, false)),
             (0.0, 0.0, 759.0, 88.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(below_limit, false, 360.0, side)),
+            wh(&page_bounds_for(below_limit, false, 360.0, side, false)),
             (8.0, 88.0, 743.0, 504.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(below_limit, true, 360.0, side)),
+            wh(&page_bounds_for(below_limit, true, 360.0, side, false)),
             (8.0, 88.0, 375.0, 504.0)
         );
         assert_eq!(
-            wh(&panel_bounds(below_limit, true, 360.0, side)),
+            wh(&panel_bounds(below_limit, true, 360.0, side, false)),
             (391.0, 88.0, 360.0, 504.0)
         );
         // Very small heights in side mode (wide enough for side, tiny height) never go negative.
         let flat_side = PhysicalSize::new(800, 10);
         assert_eq!(
-            wh(&page_bounds_for(flat_side, true, 360.0, side)),
+            wh(&page_bounds_for(flat_side, true, 360.0, side, false)),
             (236.0, 8.0, 188.0, 0.0)
         );
         assert_eq!(
-            wh(&panel_bounds(flat_side, true, 360.0, side)),
+            wh(&panel_bounds(flat_side, true, 360.0, side, false)),
             (432.0, 8.0, 360.0, 0.0)
         );
         assert_eq!(
-            wh(&page_bounds_for(PhysicalSize::new(0, 0), true, 360.0, side)),
+            wh(&page_bounds_for(
+                PhysicalSize::new(0, 0),
+                true,
+                360.0,
+                side,
+                false
+            )),
             (0.0, 0.0, 0.0, 0.0)
+        );
+
+        // Bookmarks bar adds 32px in top mode (120px total) and leaves side mode unchanged.
+        assert_eq!(chrome_height(false), 88);
+        assert_eq!(chrome_height(true), 120);
+        assert_eq!(
+            wh(&chrome_bounds(size, top, true)),
+            (0.0, 0.0, 1024.0, 120.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(size, false, 360.0, top, true)),
+            (8.0, 120.0, 1008.0, 640.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(size, true, 360.0, top, true)),
+            (8.0, 120.0, 640.0, 640.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(size, true, 360.0, top, true)),
+            (656.0, 120.0, 360.0, 640.0)
+        );
+        // Side mode with bookmarks bar: grid lives inside the 236px column; page and panel stay at y=8.
+        assert_eq!(
+            wh(&chrome_bounds(size, side, true)),
+            (0.0, 0.0, 236.0, 768.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(size, false, 360.0, side, true)),
+            (236.0, 8.0, 780.0, 752.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(size, true, 360.0, side, true)),
+            (236.0, 8.0, 412.0, 752.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(size, true, 360.0, side, true)),
+            (656.0, 8.0, 360.0, 752.0)
+        );
+        // Narrow window with side choice and bookmarks bar: falls back to top mode with 120px chrome.
+        assert_eq!(
+            wh(&chrome_bounds(below_limit, side, true)),
+            (0.0, 0.0, 759.0, 120.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(below_limit, false, 360.0, side, true)),
+            (8.0, 120.0, 743.0, 472.0)
+        );
+        assert_eq!(
+            wh(&page_bounds_for(below_limit, true, 360.0, side, true)),
+            (8.0, 120.0, 375.0, 472.0)
+        );
+        assert_eq!(
+            wh(&panel_bounds(below_limit, true, 360.0, side, true)),
+            (391.0, 120.0, 360.0, 472.0)
+        );
+        // Very small height with bookmarks bar never produces negative content height.
+        assert_eq!(
+            wh(&page_bounds_for(
+                PhysicalSize::new(480, 100),
+                false,
+                0.0,
+                top,
+                true
+            )),
+            (8.0, 100.0, 464.0, 0.0)
         );
         // Frame colors match light, dark, and private specs and stay distinct.
         assert_eq!(
@@ -10781,20 +11178,28 @@ mod tests {
             StoreKind::DefaultPersistent
         );
         assert_eq!(
-            chrome_url(WindowKind::Private, TabLayout::Top),
+            chrome_url(WindowKind::Private, TabLayout::Top, false),
             "lume://chrome/chrome.html?private=1"
         );
         assert_eq!(
-            chrome_url(WindowKind::Private, TabLayout::Side),
+            chrome_url(WindowKind::Private, TabLayout::Side, false),
             "lume://chrome/chrome.html?private=1&side=1"
         );
         assert_eq!(
-            chrome_url(WindowKind::Normal, TabLayout::Top),
+            chrome_url(WindowKind::Normal, TabLayout::Top, false),
             "lume://chrome/chrome.html"
         );
         assert_eq!(
-            chrome_url(WindowKind::Normal, TabLayout::Side),
+            chrome_url(WindowKind::Normal, TabLayout::Side, false),
             "lume://chrome/chrome.html?side=1"
+        );
+        assert_eq!(
+            chrome_url(WindowKind::Normal, TabLayout::Top, true),
+            "lume://chrome/chrome.html?bar=1"
+        );
+        assert_eq!(
+            chrome_url(WindowKind::Private, TabLayout::Side, true),
+            "lume://chrome/chrome.html?private=1&side=1&bar=1"
         );
     }
 
@@ -11110,6 +11515,7 @@ mod tests {
             ("colors", |s| s.color_theme = "forest".into()),
             ("colors", |s| s.wallpaper = "mist".into()),
             ("layout", |s| s.tabs_side = true),
+            ("bookmarks_bar", |s| s.bookmarks_bar = false),
             ("agent", |s| s.agent = "codex".into()),
             ("ads", |s| s.block_ads = false),
             ("ads", |s| s.ads_allowed_sites = vec!["example.com".into()]),
@@ -11132,6 +11538,7 @@ mod tests {
                 ("theme", diff.theme),
                 ("colors", diff.colors),
                 ("layout", diff.layout),
+                ("bookmarks_bar", diff.bookmarks_bar),
                 ("agent", diff.agent),
                 ("ads", diff.ads),
                 ("cookies", diff.cookies),
@@ -11145,6 +11552,86 @@ mod tests {
                 assert_eq!(set, name == field, "field {field} changed; {name} flag");
             }
         }
+    }
+
+    #[test]
+    fn bookmark_open_rejects_non_http_folder_and_unknown_ids() {
+        let dir = std::env::temp_dir().join(format!("lume-bm-open-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("library.db");
+        let lib = crate::browser::library::LibraryStore::spawn(path.clone());
+        let ok_id = lib
+            .save_bookmark(None, None, "Rust", Some("https://rust-lang.org/"))
+            .unwrap();
+        let folder_id = lib.save_bookmark(None, None, "Folder", None).unwrap();
+        lib.flush();
+        // Insert dangerous schemes directly as an old or imported database might hold.
+        let (js_id, file_id) = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO bookmarks (parent, title, url, position) VALUES (NULL, 'JS', 'javascript:alert(1)', 2)",
+                [],
+            )
+            .unwrap();
+            let js_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO bookmarks (parent, title, url, position) VALUES (NULL, 'File', 'file:///etc/passwd', 3)",
+                [],
+            )
+            .unwrap();
+            let file_id = conn.last_insert_rowid();
+            (js_id, file_id)
+        };
+        assert_eq!(
+            resolve_bookmark_open(&lib, ok_id).as_deref(),
+            Some("https://rust-lang.org/")
+        );
+        assert_eq!(resolve_bookmark_open(&lib, folder_id), None);
+        assert_eq!(resolve_bookmark_open(&lib, js_id), None);
+        assert_eq!(resolve_bookmark_open(&lib, file_id), None);
+        assert_eq!(resolve_bookmark_open(&lib, 999_999), None);
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn favicon_recording_ignores_private_windows_and_unbookmarked_hosts() {
+        let dir = std::env::temp_dir().join(format!("lume-bm-priv-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("library.db");
+        let lib = crate::browser::library::LibraryStore::spawn(path);
+        lib.save_bookmark(None, None, "Rust", Some("https://rust-lang.org/"))
+            .unwrap();
+        // Private window must never write icons, even for a bookmarked host.
+        assert!(!record_favicon_for_bookmark(
+            &lib,
+            true,
+            "https://rust-lang.org/",
+            Some("https://rust-lang.org/favicon.png")
+        ));
+        assert!(lib.bookmarks_with_icons().1.is_empty());
+        // Normal window skips unbookmarked host.
+        assert!(!record_favicon_for_bookmark(
+            &lib,
+            false,
+            "https://other.example/",
+            Some("https://other.example/favicon.png")
+        ));
+        assert!(lib.bookmarks_with_icons().1.is_empty());
+        // Normal window stores icon for bookmarked host.
+        assert!(record_favicon_for_bookmark(
+            &lib,
+            false,
+            "https://rust-lang.org/learn",
+            Some("https://rust-lang.org/favicon.png")
+        ));
+        assert_eq!(
+            lib.bookmarks_with_icons()
+                .1
+                .get("rust-lang.org")
+                .map(String::as_str),
+            Some("https://rust-lang.org/favicon.png")
+        );
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

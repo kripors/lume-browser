@@ -18,6 +18,9 @@ const lockIcon = $("lock-icon");
 const notSecure = $("not-secure-label");
 const zoomBtn = $("zoom-indicator");
 const bookmarkBtn = $("bookmark-btn");
+const bookmarksBarEl = $("bookmarks-bar");
+const bookmarksListEl = $("bookmarks-list");
+const bookmarksOverflowBtn = $("bookmarks-overflow-btn");
 const privatePill = $("private-pill");
 const externalPill = $("external-pill");
 const chatBtn = $("chat-btn");
@@ -32,6 +35,15 @@ let panelOpen = false;
 let panelWaiting = false;
 let sideMode = false;
 let suggestOpen = false; // applyLayout reads it while this script starts
+let bookmarksVisible = false;
+let bookmarkItems = [];
+let bookmarkOverflowIds = [];
+let bmFocusIndex = 0;
+function applyBookmarksBarVisible(visible) {
+  bookmarksVisible = !!visible;
+  document.body.classList.toggle("has-bookmarks-bar", bookmarksVisible);
+  if (bookmarksBarEl) bookmarksBarEl.hidden = !bookmarksVisible;
+}
 function applyLayout(isSide) {
   sideMode = !!isSide;
   document.body.classList.toggle("side", sideMode);
@@ -54,6 +66,7 @@ function applyLayout(isSide) {
   insertEl.style.top = "";
   const activeEl = tabsEl.querySelector(".tab.active");
   if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  layoutBookmarksOverflow();
   if (suggestOpen) {
     positionSuggestions();
     requestAnimationFrame(positionSuggestions);
@@ -110,10 +123,11 @@ function applyPrivate(isPrivate) {
     }
   }
 }
-// Initial payload: host puts ?private=1 and ?side=1 on the chrome URL
-// so theme, pill, and layout are right before any IPC event arrives.
+// Initial payload: host puts ?private=1, ?side=1, and ?bar=1 on the chrome URL
+// so theme, pill, layout, and bookmarks bar height are right before any IPC event arrives.
 const initParams = new URLSearchParams(location.search);
 applyPrivate(initParams.has("private"));
+applyBookmarksBarVisible(initParams.has("bar"));
 applyLayout(initParams.has("side"));
 const cheatEl = $("cheat-sheet");
 const cheatRowsEl = $("cheat-rows");
@@ -195,6 +209,15 @@ function renderProgress() {
   reloadStopBtn.setAttribute("aria-label", reloadStopBtn.title);
 }
 
+function letterTile(label) {
+  const tile = document.createElement("span");
+  tile.className = "letter-tile";
+  const text = (label || "").trim();
+  const first = text ? [...text][0] : "?";
+  tile.textContent = (first || "?").toUpperCase();
+  return tile;
+}
+
 function faviconNode(tab) {
   const wrap = document.createElement("span");
   wrap.className = "favicon";
@@ -205,25 +228,197 @@ function faviconNode(tab) {
     wrap.appendChild(s);
     return wrap;
   }
+  const fallback = () => {
+    if (tab.isBookmark) {
+      return letterTile(tab.title || "?");
+    }
+    if (!tab.url || tab.title === tr("Can't reach this page")) {
+      return globeNode();
+    }
+    const host = displayOf(tab.url).split("/")[0] || tab.title || "?";
+    return letterTile(host);
+  };
   if (tab.favicon) {
     const img = document.createElement("img");
     img.width = 16; img.height = 16; img.alt = "";
-    img.onerror = () => { img.replaceWith(globeNode()); };
+    img.onerror = () => { img.replaceWith(fallback()); };
     img.src = tab.favicon;
     wrap.appendChild(img);
     return wrap;
   }
-  // Fallback chain: globe (new-tab/error) -> first-letter tile (real page).
-  if (!tab.url || tab.title === tr("Can't reach this page")) {
-    wrap.appendChild(globeNode());
-  } else {
-    const host = displayOf(tab.url).split("/")[0] || tab.title || "?";
-    const tile = document.createElement("span");
-    tile.className = "letter-tile";
-    tile.textContent = (host[0] || "?").toUpperCase();
-    wrap.appendChild(tile);
-  }
+  wrap.appendChild(fallback());
   return wrap;
+}
+
+function folderIconNode() {
+  const wrap = document.createElement("span");
+  wrap.className = "favicon";
+  wrap.setAttribute("aria-hidden", "true");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  p.setAttribute("d", "M2.2 4.5A1.2 1.2 0 0 1 3.4 3.3h3l1.3 1.5h4.9a1.2 1.2 0 0 1 1.2 1.2v5.8a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2z");
+  p.setAttribute("fill", "none");
+  p.setAttribute("stroke", "currentColor");
+  p.setAttribute("stroke-width", "1.4");
+  p.setAttribute("stroke-linecap", "round");
+  p.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(p);
+  wrap.appendChild(svg);
+  return wrap;
+}
+
+function visibleBookmarkControls() {
+  if (!bookmarksListEl) return [];
+  const controls = [...bookmarksListEl.children].filter((el) => !el.hidden);
+  if (bookmarksOverflowBtn && !bookmarksOverflowBtn.hidden) {
+    controls.push(bookmarksOverflowBtn);
+  }
+  return controls;
+}
+
+function syncBookmarkTabIndex() {
+  const controls = visibleBookmarkControls();
+  if (!controls.length) {
+    bmFocusIndex = 0;
+    return;
+  }
+  if (bmFocusIndex >= controls.length) bmFocusIndex = controls.length - 1;
+  if (bmFocusIndex < 0) bmFocusIndex = 0;
+  for (let i = 0; i < controls.length; i++) {
+    controls[i].tabIndex = i === bmFocusIndex ? 0 : -1;
+  }
+}
+
+function layoutBookmarksOverflow() {
+  if (!bookmarksBarEl || !bookmarksListEl || !bookmarksOverflowBtn) return;
+  const nodes = [...bookmarksListEl.children];
+  if (!bookmarksVisible || !nodes.length) {
+    bookmarkOverflowIds = [];
+    bookmarksOverflowBtn.hidden = true;
+    syncBookmarkTabIndex();
+    return;
+  }
+  if (sideMode) {
+    for (const node of nodes) node.hidden = false;
+    bookmarkOverflowIds = [];
+    bookmarksOverflowBtn.hidden = true;
+    syncBookmarkTabIndex();
+    return;
+  }
+  for (const node of nodes) node.hidden = false;
+  bookmarksOverflowBtn.hidden = true;
+  const available = bookmarksListEl.clientWidth;
+  if (available <= 0) {
+    bookmarkOverflowIds = [];
+    syncBookmarkTabIndex();
+    return;
+  }
+  const gap = 2;
+  const widths = nodes.map((n) => Math.ceil(n.getBoundingClientRect().width));
+  let total = 0;
+  for (let i = 0; i < widths.length; i++) {
+    total += widths[i] + (i > 0 ? gap : 0);
+  }
+  if (total <= available) {
+    bookmarkOverflowIds = [];
+    bookmarksOverflowBtn.hidden = true;
+    syncBookmarkTabIndex();
+    return;
+  }
+  // Reserve space for the "»" overflow button (26px + 2px flex gap).
+  const budget = Math.max(0, available - 28);
+  let used = 0;
+  let cutoff = nodes.length;
+  for (let i = 0; i < nodes.length; i++) {
+    const need = widths[i] + (i > 0 ? gap : 0);
+    if (used + need <= budget) {
+      used += need;
+    } else {
+      cutoff = i;
+      break;
+    }
+  }
+  for (let i = cutoff; i < nodes.length; i++) {
+    nodes[i].hidden = true;
+  }
+  bookmarkOverflowIds = bookmarkItems.slice(cutoff).map((item) => item.id);
+  bookmarksOverflowBtn.hidden = bookmarkOverflowIds.length === 0;
+  syncBookmarkTabIndex();
+}
+
+function renderBookmarks(visible, items) {
+  const prevFocusedId =
+    document.activeElement && document.activeElement.dataset
+      ? document.activeElement.dataset.bmId
+      : null;
+  const prevFocusedOverflow = document.activeElement === bookmarksOverflowBtn;
+  bookmarkItems = Array.isArray(items) ? items : [];
+  applyBookmarksBarVisible(!!visible && bookmarkItems.length > 0);
+  if (!bookmarksListEl) return;
+  bookmarksListEl.textContent = "";
+  for (const item of bookmarkItems) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "bm-item";
+    btn.dataset.bmId = String(item.id);
+    if (item.is_folder) {
+      btn.dataset.bmFolder = "1";
+      btn.setAttribute("aria-haspopup", "menu");
+    }
+    const label = (item.title || "").trim()
+      || tr(item.is_folder ? "Untitled folder" : "Untitled bookmark");
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.appendChild(
+      item.is_folder
+        ? folderIconNode()
+        : faviconNode({ favicon: item.icon || null, title: label, url: null, isBookmark: true })
+    );
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "bm-title";
+    titleSpan.textContent = label;
+    btn.appendChild(titleSpan);
+    btn.addEventListener("mousedown", (e) => {
+      if (e.button === 1) e.preventDefault();
+    });
+    btn.addEventListener("click", (e) => {
+      if (item.is_folder) {
+        const r = btn.getBoundingClientRect();
+        send({ type: "bookmark_folder_menu", id: item.id, rect: [r.x, r.y, r.width, r.height] });
+      } else {
+        send({ type: "bookmark_open", id: item.id, new_tab: !!(e.metaKey || e.ctrlKey) });
+      }
+    });
+    btn.addEventListener("auxclick", (e) => {
+      if (e.button === 1 && !item.is_folder) {
+        e.preventDefault();
+        send({ type: "bookmark_open", id: item.id, new_tab: true });
+      }
+    });
+    btn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      send({ type: "bookmark_context_menu", id: item.id, rect: [e.clientX, e.clientY, 0, 0] });
+    });
+    bookmarksListEl.appendChild(btn);
+  }
+  layoutBookmarksOverflow();
+  requestAnimationFrame(layoutBookmarksOverflow);
+  if (bookmarksVisible) {
+    if (prevFocusedId) {
+      const target = bookmarksListEl.querySelector(`[data-bm-id="${CSS.escape(prevFocusedId)}"]`);
+      if (target && !target.hidden) target.focus();
+      else if (!bookmarksOverflowBtn.hidden) bookmarksOverflowBtn.focus();
+    } else if (prevFocusedOverflow && !bookmarksOverflowBtn.hidden) {
+      bookmarksOverflowBtn.focus();
+    }
+  }
+  if (suggestOpen) {
+    positionSuggestions();
+    requestAnimationFrame(positionSuggestions);
+  }
 }
 
 function globeNode() {
@@ -361,8 +556,12 @@ function renderTabs() {
 window.addEventListener("resize", () => {
   const el = tabsEl.querySelector(".tab.active");
   if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+  layoutBookmarksOverflow();
   if (suggestOpen) positionSuggestions();
 });
+if (typeof ResizeObserver === "function" && bookmarksBarEl) {
+  new ResizeObserver(() => layoutBookmarksOverflow()).observe(bookmarksBarEl);
+}
 window.addEventListener("blur", () => closeSuggestions());
 
 function suggestIcon(kind) {
@@ -698,6 +897,9 @@ window.__lume_receive = (event) => {
       }
       break;
     }
+    case "bookmarks":
+      renderBookmarks(!!event.visible, event.items || []);
+      break;
     case "downloads_state": {
       const percent = event.progress == null ? null : Math.floor(event.progress * 100);
       const text = !event.running ? tr("Downloads")
@@ -874,6 +1076,71 @@ for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, 
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
 if (bookmarkBtn) bookmarkBtn.addEventListener("click", () => send({ type: "toggle_bookmark" }));
+if (bookmarksOverflowBtn) {
+  bookmarksOverflowBtn.addEventListener("click", () => {
+    if (!bookmarkOverflowIds.length) return;
+    const r = bookmarksOverflowBtn.getBoundingClientRect();
+    send({
+      type: "bookmark_overflow_menu",
+      ids: bookmarkOverflowIds,
+      rect: [r.x, r.y, r.width, r.height],
+    });
+  });
+}
+if (bookmarksBarEl) {
+  bookmarksBarEl.addEventListener("focusin", (e) => {
+    const controls = visibleBookmarkControls();
+    const idx = controls.indexOf(e.target);
+    if (idx >= 0) {
+      bmFocusIndex = idx;
+      syncBookmarkTabIndex();
+    }
+  });
+  bookmarksBarEl.addEventListener("keydown", (e) => {
+    const controls = visibleBookmarkControls();
+    if (!controls.length) return;
+    const cur = controls.indexOf(document.activeElement);
+    if (cur < 0) return;
+    if ((e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) && document.activeElement.dataset.bmId) {
+      e.preventDefault();
+      const r = document.activeElement.getBoundingClientRect();
+      send({
+        type: "bookmark_context_menu",
+        id: Number(document.activeElement.dataset.bmId),
+        rect: [r.x, r.y, r.width, r.height],
+      });
+      return;
+    }
+    let next = -1;
+    if (sideMode) {
+      if (e.key === "ArrowRight") next = Math.min(controls.length - 1, cur + 1);
+      else if (e.key === "ArrowLeft") next = Math.max(0, cur - 1);
+      else if (e.key === "ArrowDown") next = cur + 3 < controls.length ? cur + 3 : cur;
+      else if (e.key === "ArrowUp") next = cur - 3 >= 0 ? cur - 3 : cur;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = controls.length - 1;
+    } else {
+      if (e.key === "ArrowRight") next = (cur + 1) % controls.length;
+      else if (e.key === "ArrowLeft") next = (cur - 1 + controls.length) % controls.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = controls.length - 1;
+      else if (e.key === "ArrowDown") {
+        const el = controls[cur];
+        if (el === bookmarksOverflowBtn || el.dataset.bmFolder === "1") {
+          e.preventDefault();
+          el.click();
+        }
+        return;
+      }
+    }
+    if (next >= 0) {
+      e.preventDefault();
+      bmFocusIndex = next;
+      syncBookmarkTabIndex();
+      controls[next].focus();
+    }
+  });
+}
 if (layoutBtn) layoutBtn.addEventListener("click", () => send({ type: "toggle_tab_layout" }));
 extensionsBtn.addEventListener("click", () => {
   if (extensionsBtn.getAttribute("aria-disabled") === "true") return;
@@ -948,6 +1215,8 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "-" || e.key === "_") { e.preventDefault(); send({ type: "zoom_out" }); }
   else if (k === "0") { e.preventDefault(); send({ type: "set_zoom", percent: 100 }); }
   else if (k === "d" && !e.shiftKey) { e.preventDefault(); send({ type: "toggle_bookmark" }); }
+  else if ((k === "b" || e.code === "KeyB") && e.shiftKey && !e.altKey) { e.preventDefault(); send({ type: "toggle_bookmarks_bar" }); }
+  else if ((k === "b" || e.code === "KeyB") && e.altKey && !e.shiftKey) { e.preventDefault(); send({ type: "open_bookmarks" }); }
   else if (k === "y" && !e.shiftKey) { e.preventDefault(); send({ type: "open_history" }); }
   else if (k === "j" && e.shiftKey) { e.preventDefault(); send({ type: "open_downloads" }); }
   else if (e.key === ",") { e.preventDefault(); send({ type: "open_settings" }); }

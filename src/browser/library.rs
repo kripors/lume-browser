@@ -16,6 +16,7 @@ const DAY_MS: i64 = 86_400_000;
 const RETENTION_MS: i64 = 90 * DAY_MS;
 const REVISIT_MS: i64 = 30 * 60 * 1000;
 const MAX_IMPORT_DEPTH: usize = 50;
+const MAX_BOOKMARK_ICON_BYTES: usize = 64 * 1024;
 
 const SCHEMA_V1: &str = "\
 CREATE TABLE IF NOT EXISTS history (
@@ -48,6 +49,10 @@ CREATE TABLE IF NOT EXISTS bookmarks (
 );
 CREATE INDEX IF NOT EXISTS idx_bookmarks_parent ON bookmarks(parent, position);
 CREATE INDEX IF NOT EXISTS idx_bookmarks_url ON bookmarks(url);
+CREATE TABLE IF NOT EXISTS bookmark_icons (
+    host TEXT PRIMARY KEY,
+    icon TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS downloads (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -134,6 +139,16 @@ enum Job {
     DeleteVisit(i64),
     ClearHistory(Option<i64>),
     Bookmarks(mpsc::Sender<Vec<Bookmark>>),
+    BookmarkById {
+        id: i64,
+        reply: mpsc::Sender<Option<Bookmark>>,
+    },
+    BookmarksWithIcons(mpsc::Sender<(Vec<Bookmark>, HashMap<String, String>)>),
+    SetBookmarkIcon {
+        page_url: String,
+        icon: String,
+        reply: mpsc::Sender<bool>,
+    },
     SaveBookmark {
         id: Option<i64>,
         parent: Option<i64>,
@@ -299,6 +314,27 @@ impl LibraryStore {
 
     pub fn bookmarks(&self) -> Vec<Bookmark> {
         self.ask(Job::Bookmarks, Vec::new())
+    }
+
+    pub fn bookmark(&self, id: i64) -> Option<Bookmark> {
+        self.ask(|reply| Job::BookmarkById { id, reply }, None)
+    }
+
+    pub fn bookmarks_with_icons(&self) -> (Vec<Bookmark>, HashMap<String, String>) {
+        self.ask(Job::BookmarksWithIcons, (Vec::new(), HashMap::new()))
+    }
+
+    /// Store `icon` for `page_url`'s host when a bookmark with that host exists.
+    /// Returns true when the stored icon was inserted or updated.
+    pub fn set_bookmark_icon(&self, page_url: &str, icon: &str) -> bool {
+        self.ask(
+            |reply| Job::SetBookmarkIcon {
+                page_url: page_url.into(),
+                icon: icon.into(),
+                reply,
+            },
+            false,
+        )
     }
 
     pub fn save_bookmark(
@@ -572,6 +608,22 @@ fn run(conn: &Connection, job: Job) -> Result<()> {
         Job::Bookmarks(reply) => {
             let _ = reply.send(bookmarks(conn)?);
         }
+        Job::BookmarkById { id, reply } => {
+            let _ = reply.send(bookmark_by_id(conn, id)?);
+        }
+        Job::BookmarksWithIcons(reply) => {
+            let items = bookmarks(conn)?;
+            let icons = bookmark_icons(conn)?;
+            let _ = reply.send((items, icons));
+        }
+        Job::SetBookmarkIcon {
+            page_url,
+            icon,
+            reply,
+        } => {
+            let changed = set_bookmark_icon(conn, &page_url, &icon)?;
+            let _ = reply.send(changed);
+        }
         Job::SaveBookmark {
             id,
             parent,
@@ -725,6 +777,30 @@ fn is_http(url: &str) -> bool {
     Url::parse(url)
         .map(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
         .unwrap_or(false)
+}
+
+/// Lower-case host for an http/https bookmark address.
+pub fn bookmark_host(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str().map(str::to_ascii_lowercase)
+}
+
+/// Allowed bookmark icon values: http/https URL or `data:image/`, at most 64 KB.
+pub fn valid_bookmark_icon(icon: &str) -> bool {
+    if icon.is_empty()
+        || icon.len() > MAX_BOOKMARK_ICON_BYTES
+        || icon.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    is_http(icon)
+        || icon
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:image/"))
 }
 
 fn escape_like(s: &str) -> String {
@@ -971,6 +1047,9 @@ fn save_bookmark(
                     title_words
                 ],
             )?;
+            if old_url != url {
+                prune_unused_bookmark_icons(conn)?;
+            }
             Ok(Some(id))
         }
         None => {
@@ -1118,7 +1197,100 @@ fn delete_bookmark(conn: &Connection, id: i64) -> Result<()> {
     )?;
     let ids = sibling_ids(&tx, parent, None)?;
     renumber(&tx, &ids)?;
+    prune_unused_bookmark_icons(&tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+fn bookmark_by_id(conn: &Connection, id: i64) -> Result<Option<Bookmark>> {
+    let row = conn
+        .query_row(
+            "SELECT id, parent, title, url FROM bookmarks WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(Bookmark {
+                    id: r.get(0)?,
+                    parent: r.get(1)?,
+                    title: r.get(2)?,
+                    url: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn bookmark_icons(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare("SELECT host, icon FROM bookmark_icons")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (host, icon) = row?;
+        map.insert(host, icon);
+    }
+    Ok(map)
+}
+
+fn has_bookmark_for_host(conn: &Connection, host: &str) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT url FROM bookmarks WHERE url IS NOT NULL")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        if bookmark_host(&row?).as_deref() == Some(host) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn set_bookmark_icon(conn: &Connection, page_url: &str, icon: &str) -> Result<bool> {
+    if !valid_bookmark_icon(icon) {
+        return Ok(false);
+    }
+    let Some(host) = bookmark_host(page_url) else {
+        return Ok(false);
+    };
+    if !has_bookmark_for_host(conn, &host)? {
+        return Ok(false);
+    }
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT icon FROM bookmark_icons WHERE host = ?1",
+            [&host],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if current.as_deref() == Some(icon) {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO bookmark_icons (host, icon) VALUES (?1, ?2) \
+         ON CONFLICT(host) DO UPDATE SET icon = excluded.icon",
+        params![host, icon],
+    )?;
+    Ok(true)
+}
+
+fn prune_unused_bookmark_icons(conn: &Connection) -> Result<()> {
+    let mut active = HashSet::new();
+    {
+        let mut stmt = conn.prepare("SELECT url FROM bookmarks WHERE url IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            if let Some(host) = bookmark_host(&row?) {
+                active.insert(host);
+            }
+        }
+    }
+    let stored: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT host FROM bookmark_icons")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for host in stored {
+        if !active.contains(&host) {
+            conn.execute("DELETE FROM bookmark_icons WHERE host = ?1", [host])?;
+        }
+    }
     Ok(())
 }
 
@@ -2256,6 +2428,149 @@ mod tests {
         let bms = lib.bookmarks();
         assert_eq!(bms.len(), 1);
         assert_eq!(bms[0].title, "Keep");
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bookmark_icons_stored_only_for_bookmarked_hosts_and_validated() {
+        let (lib, dir, _) = store("bm-icons");
+        // No bookmark for host: never stored.
+        assert!(!lib.set_bookmark_icon("https://example.com/a", "https://example.com/icon.png"));
+        assert!(lib.bookmarks_with_icons().1.is_empty());
+
+        let id = lib
+            .save_bookmark(None, None, "Example", Some("https://Example.com/page"))
+            .unwrap();
+        assert_eq!(lib.bookmark(id).unwrap().title, "Example");
+        assert_eq!(lib.bookmark(999_999), None);
+
+        // Invalid icon values are rejected.
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///tmp/icon.png",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/icon.png",
+            &format!("data:image/png;base64,{}", "A".repeat(64 * 1024)),
+        ] {
+            assert!(
+                !lib.set_bookmark_icon("https://example.com/other", bad),
+                "bad icon accepted: len={}",
+                bad.len()
+            );
+        }
+        assert!(lib.bookmarks_with_icons().1.is_empty());
+
+        // Valid https and data:image/ values under 64 KB are stored and deduplicated.
+        assert!(lib.set_bookmark_icon("https://example.com/other", "https://cdn.example/i.png"));
+        assert!(!lib.set_bookmark_icon("https://example.com/other", "https://cdn.example/i.png"));
+        assert_eq!(
+            lib.bookmarks_with_icons()
+                .1
+                .get("example.com")
+                .map(String::as_str),
+            Some("https://cdn.example/i.png")
+        );
+        let data_icon = "data:image/png;base64,iVBORw0KGgo=";
+        assert!(lib.set_bookmark_icon("https://example.com/x", data_icon));
+        assert_eq!(
+            lib.bookmarks_with_icons()
+                .1
+                .get("example.com")
+                .map(String::as_str),
+            Some(data_icon)
+        );
+        // Unbookmarked host still rejected.
+        assert!(!lib.set_bookmark_icon("https://other.example/", data_icon));
+        assert!(!lib.bookmarks_with_icons().1.contains_key("other.example"));
+
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bookmark_icon_removed_when_last_bookmark_for_host_goes() {
+        let (lib, dir, _) = store("bm-icons-prune");
+        let a = lib
+            .save_bookmark(None, None, "A", Some("https://docs.rs/a"))
+            .unwrap();
+        let folder = lib.save_bookmark(None, None, "Docs", None).unwrap();
+        let b = lib
+            .save_bookmark(None, Some(folder), "B", Some("https://docs.rs/b"))
+            .unwrap();
+        let c = lib
+            .save_bookmark(None, None, "C", Some("https://rust-lang.org/"))
+            .unwrap();
+
+        assert!(lib.set_bookmark_icon("https://docs.rs/a", "https://docs.rs/favicon.png"));
+        assert!(lib.set_bookmark_icon("https://rust-lang.org/", "https://rust-lang.org/f.png"));
+
+        // Deleting one of two bookmarks for docs.rs keeps its icon.
+        lib.delete_bookmark(a);
+        assert!(lib.bookmarks_with_icons().1.contains_key("docs.rs"));
+
+        // Deleting the folder containing the last docs.rs bookmark removes the icon.
+        let _ = b;
+        lib.delete_bookmark(folder);
+        let icons = lib.bookmarks_with_icons().1;
+        assert!(!icons.contains_key("docs.rs"));
+        assert!(icons.contains_key("rust-lang.org"));
+
+        // Editing the last rust-lang.org bookmark to another host removes rust-lang.org's icon.
+        assert!(
+            lib.save_bookmark(Some(c), None, "Moved", Some("https://crates.io/"))
+                .is_some()
+        );
+        assert!(!lib.bookmarks_with_icons().1.contains_key("rust-lang.org"));
+
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_database_without_bookmark_icons_gains_table_on_open() {
+        let (dir, path) = temp_path("old-db-icons");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    parent INTEGER,
+                    title TEXT NOT NULL,
+                    url TEXT,
+                    position INTEGER NOT NULL,
+                    url_key TEXT NOT NULL DEFAULT '',
+                    title_fold TEXT NOT NULL DEFAULT '',
+                    title_words TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO bookmarks (parent, title, url, position)
+                VALUES (NULL, 'Old', 'https://old.example/', 0);",
+            )
+            .unwrap();
+            let has_table: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='bookmark_icons'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_table, 0);
+        }
+
+        let lib = LibraryStore::spawn(path.clone());
+        let (bms, icons) = lib.bookmarks_with_icons();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].title, "Old");
+        assert!(icons.is_empty());
+        assert!(lib.set_bookmark_icon("https://old.example/x", "https://old.example/i.png"));
+        assert_eq!(
+            lib.bookmarks_with_icons()
+                .1
+                .get("old.example")
+                .map(String::as_str),
+            Some("https://old.example/i.png")
+        );
         drop(lib);
         let _ = std::fs::remove_dir_all(dir);
     }

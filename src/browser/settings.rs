@@ -148,6 +148,7 @@ pub struct Settings {
     pub search_engine: String,
     pub theme: String,
     pub tabs_side: bool,
+    pub bookmarks_bar: bool,
     pub reopen_tabs: bool,
     pub color_theme: String,
     pub wallpaper: String,
@@ -169,6 +170,7 @@ impl Default for Settings {
             search_engine: "google".into(),
             theme: "system".into(),
             tabs_side: false,
+            bookmarks_bar: true,
             reopen_tabs: true,
             color_theme: "lume".into(),
             wallpaper: String::new(),
@@ -224,6 +226,7 @@ impl Settings {
             ),
             "theme" => set_choice(&mut self.theme, value, &["system", "light", "dark"]),
             "tabs_side" => set_bool(&mut self.tabs_side, value),
+            "bookmarks_bar" => set_bool(&mut self.bookmarks_bar, value),
             "reopen_tabs" => set_bool(&mut self.reopen_tabs, value),
             "color_theme" => set_text(&mut self.color_theme, value),
             "wallpaper" => set_text(&mut self.wallpaper, value),
@@ -531,6 +534,7 @@ mod tests {
         assert_eq!(s.search_engine, "google");
         assert_eq!(s.theme, "system");
         assert!(!s.tabs_side);
+        assert!(s.bookmarks_bar);
         assert!(s.reopen_tabs);
         assert_eq!(s.color_theme, "lume");
         assert!(s.wallpaper.is_empty());
@@ -551,7 +555,7 @@ mod tests {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        assert_eq!(keys.len(), 16);
+        assert_eq!(keys.len(), 17);
     }
 
     #[test]
@@ -581,6 +585,7 @@ mod tests {
         assert!(s.tabs_side);
         assert_eq!(s.sleep_minutes, 10);
         assert_eq!(s.search_engine, "google");
+        assert!(s.bookmarks_bar);
         assert!(s.reopen_tabs);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -618,6 +623,7 @@ mod tests {
         assert!(!s.set("search_engine", json!(1)));
         assert!(!s.set("theme", json!("blue")));
         assert!(!s.set("tabs_side", json!("yes")));
+        assert!(!s.set("bookmarks_bar", json!("yes")));
         assert!(!s.set("sleep_minutes", json!(-1)));
         assert!(!s.set("sleep_minutes", json!(1441)));
         assert!(!s.set("sleep_minutes", json!(10.5)));
@@ -634,6 +640,7 @@ mod tests {
         assert!(s.set("theme", json!("dark")));
         assert!(s.set("agent", json!("opencode")));
         assert!(s.set("tabs_side", json!(true)));
+        assert!(s.set("bookmarks_bar", json!(false)));
         assert!(s.set("reopen_tabs", json!(false)));
         assert!(s.set("block_ads", json!(false)));
         assert!(s.set("block_autoplay", json!(true)));
@@ -761,6 +768,7 @@ mod tests {
         let s = load_or_migrate(&path, &layout, &off);
         assert_eq!(s.theme, "dark");
         assert!(!s.reopen_tabs);
+        assert!(s.bookmarks_bar);
         assert_eq!(s.search_engine, "google");
         assert_eq!(s.sleep_minutes, 10);
         let _ = std::fs::remove_dir_all(dir);

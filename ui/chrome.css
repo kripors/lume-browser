@@ -2,6 +2,7 @@
 svg[hidden] { display: none; }
 
 :root {
+  --top-chrome-h: 88px;
   --dominant: #E6E9F5;
   --secondary: #FFFFFF;
   --accent: #2B50F0;
@@ -69,12 +70,13 @@ body {
   display: flex; flex-direction: column;
   -webkit-user-select: none; user-select: none;
 }
+body.has-bookmarks-bar { --top-chrome-h: 120px; }
 body.cheat-open, body.suggest-open { height: 100vh; }
 body.suggest-open:not(.cheat-open):not(.side) {
-  background: linear-gradient(to bottom, var(--dominant) 0 88px, transparent 88px);
+  background: linear-gradient(to bottom, var(--dominant) 0 var(--top-chrome-h), transparent var(--top-chrome-h));
 }
 body.suggest-open:not(.cheat-open):not(.side) #progress {
-  top: 86px;
+  top: calc(var(--top-chrome-h) - 2px);
   bottom: auto;
 }
 #tabs-head, .new-tab-label { display: none; }
@@ -139,6 +141,38 @@ body.fullscreen #tab-strip { padding-left: 12px; }
   height: 44px; flex: none; display: flex; align-items: center; gap: 4px;
   padding: 4px 12px 8px;
 }
+#bookmarks-bar {
+  height: 32px; flex: none; display: flex; align-items: center; gap: 2px;
+  padding: 0 12px 4px; overflow: hidden;
+}
+#bookmarks-bar[hidden] { display: none; }
+#bookmarks-list {
+  display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0;
+  overflow: hidden;
+}
+.bm-item {
+  height: 26px; max-width: 160px; flex: none;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 0 8px; border: none; border-radius: 7px;
+  background: transparent; color: var(--text-secondary);
+  font: inherit; font-size: 12px; cursor: pointer; min-width: 0;
+}
+.bm-item:hover { background: var(--hover); color: var(--text); }
+.bm-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.bm-item[hidden] { display: none; }
+.bm-item .favicon { width: 14px; height: 14px; }
+.bm-item .favicon img, .bm-item .favicon svg { width: 14px; height: 14px; }
+.bm-item .favicon .letter-tile {
+  width: 14px; height: 14px; font-size: 10px; line-height: 12px;
+}
+.bm-title {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.bm-overflow {
+  width: 26px; height: 26px; font-size: 14px; line-height: 1; border-radius: 7px;
+}
+.bm-overflow[hidden] { display: none; }
+.bm-overflow:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .icon-btn {
   width: 32px; height: 32px; flex: none; border: none; border-radius: 8px;
   background: transparent; color: var(--text-secondary); cursor: pointer;
@@ -327,8 +361,49 @@ body.side #nav-group {
   flex-wrap: wrap;
   gap: 4px;
 }
-body.side #tab-strip {
+body.side #bookmarks-bar {
   order: 4;
+  height: auto;
+  max-height: min(182px, 35vh);
+  flex: 0 0 auto;
+  display: block;
+  padding: 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+body.side #bookmarks-bar[hidden] { display: none; }
+body.side #bookmarks-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  overflow: visible;
+}
+body.side .bm-item {
+  height: 40px;
+  width: 100%;
+  max-width: none;
+  padding: 0;
+  justify-content: center;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: var(--secondary);
+  color: var(--text);
+}
+body.side .bm-item:hover {
+  border-color: var(--separator);
+  box-shadow: var(--tab-shadow);
+}
+body.side .bm-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+body.side .bm-item .favicon { width: 18px; height: 18px; }
+body.side .bm-item .favicon img, body.side .bm-item .favicon svg { width: 18px; height: 18px; }
+body.side .bm-item .favicon .letter-tile {
+  width: 18px; height: 18px; font-size: 11px; line-height: 16px;
+}
+body.side .bm-title { display: none; }
+body.side .bm-overflow { display: none; }
+body.side #tab-strip {
+  order: 5;
   flex: 1;
   min-height: 0;
   height: auto;
@@ -384,7 +459,7 @@ body.side #insert-indicator {
   bottom: auto;
 }
 body.side #tools-group {
-  order: 5;
+  order: 6;
   flex: none;
   display: flex;
   flex-wrap: wrap;
@@ -415,11 +490,13 @@ body.side.suggest-open:not(.cheat-open) #progress {
 body.side.cheat-open #side-top,
 body.side.cheat-open #address-wrap,
 body.side.cheat-open #nav-group,
+body.side.cheat-open #bookmarks-bar,
 body.side.cheat-open #tab-strip,
 body.side.cheat-open #tools-group,
 body.side.suggest-open #side-top,
 body.side.suggest-open #address-wrap,
 body.side.suggest-open #nav-group,
+body.side.suggest-open #bookmarks-bar,
 body.side.suggest-open #tab-strip,
 body.side.suggest-open #tools-group { max-width: 216px; }
 @media (prefers-reduced-motion: reduce) {
