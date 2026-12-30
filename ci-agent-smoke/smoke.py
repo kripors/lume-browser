@@ -413,7 +413,17 @@ def make_agent_shim(tmp_dir):
     return FAKE_AGENT
 
 
-def print_lume_log_tail(lume_data_dir, lines=60):
+def print_lume_log_tail(lume_data_dir, local_data_dir="", lines=60):
+    for label, d in (("roaming", lume_data_dir), ("local", local_data_dir)):
+        if d and os.path.isdir(d):
+            print(f"--- dir {label} ({d}): {sorted(os.listdir(d))} ---", flush=True)
+            for name in ("audit.jsonl", "audit-reads.jsonl"):
+                ap = os.path.join(d, name)
+                if os.path.exists(ap):
+                    print(f"--- tail {ap} ({os.path.getsize(ap)} bytes) ---", flush=True)
+                    with open(ap, "r", encoding="utf-8", errors="replace") as f:
+                        for line in f.read().splitlines()[-20:]:
+                            print(line[:400], flush=True)
     for path in (LUME_STDERR, os.environ.get("FAKE_REMOTE_LOG", "")):
         if path and os.path.exists(path):
             print(f"--- tail {path} ---", flush=True)
@@ -577,10 +587,21 @@ def run_smoke(lume_exe, out_dir):
         if cur == want_state:
             return True, cur
         win32.uia_click_button(hwnd, READ_ONLY_LABELS, timeout=5.0)
-        time.sleep(0.3)
+        time.sleep(0.4)
         after = win32.uia_find_rect(hwnd, READ_ONLY_LABELS, timeout=5.0)
         state = after[3] if after else "missing"
+        if state != want_state:
+            win32.uia_find_and_invoke(hwnd, READ_ONLY_LABELS, timeout=3.0)
+            time.sleep(0.4)
+            after2 = win32.uia_find_rect(hwnd, READ_ONLY_LABELS, timeout=3.0)
+            state = after2[3] if after2 else "missing"
         return state == want_state, f"{cur}->{state}"
+
+    def dismiss_any_open_card(hwnd):
+        if win32.uia_exists(hwnd, DENY_LABELS, timeout=0.6):
+            time.sleep(0.6)
+            win32.uia_click_button(hwnd, DENY_LABELS, timeout=2.0)
+            time.sleep(0.3)
 
     PAUSE_LABELS = ("Pause", "Pausar")
     ADDRESS_LABELS = ("Address and search bar", "Address", "Search or enter address", "Barra de endereço")
@@ -602,7 +623,7 @@ def run_smoke(lume_exe, out_dir):
     driver = RemoteDriver(remote_base)
     try:
         hwnd = win32.find_main_window(proc.pid, timeout=25.0)
-        time.sleep(20)  # the first WebView2 start on a fresh machine is slow
+        time.sleep(25)  # the first WebView2 start on a fresh machine is slow
         win32.focus_window(hwnd)
         shot("01_launched", hwnd)
 
@@ -610,6 +631,11 @@ def run_smoke(lume_exe, out_dir):
         try:
             if start_fresh_turn(hwnd, driver, "a"):
                 clear_reports()
+                for _ in range(5):
+                    _, werr = parse_tool_reply(driver.call_tool("list_tabs", {}, timeout=10.0))
+                    if werr is None:
+                        break
+                    time.sleep(0.5)
                 tab_id, err = extract_tab_id(
                     driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
                 )
@@ -892,12 +918,15 @@ def run_smoke(lume_exe, out_dir):
                         f"ro_on={ro_on}({ro_detail}) err={cerr} card={card_shown} files={files} audit={aud} raw={raw_aud}",
                     )
                     shot("09_case_e4_readonly", hwnd)
+                    if card_shown:
+                        dismiss_any_open_card(hwnd)
                     ro_off, ro_off_detail = ensure_read_only(hwnd, False)
                     check("e4_read_only_restored_off", ro_off, ro_off_detail)
                     driver.call_tool("close_tab", {"tab": tid})
                 end_turn_quiet(driver)
         except Exception as exc:
             check("e4_exception", False, repr(exc))
+            dismiss_any_open_card(hwnd)
             ensure_read_only(hwnd, False)
             end_turn_quiet(driver)
 
@@ -1130,7 +1159,7 @@ def run_smoke(lume_exe, out_dir):
         if settings_backup is not None:
             with open(settings_path, "wb") as f:
                 f.write(settings_backup)
-        print_lume_log_tail(lume_data_dir)
+        print_lume_log_tail(lume_data_dir, os.path.join(localappdata, "lume"))
         shutil.rmtree(tmp, ignore_errors=True)
     return results
 
