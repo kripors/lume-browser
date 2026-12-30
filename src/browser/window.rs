@@ -11356,10 +11356,25 @@ impl Shared {
     /// settles; trusted posts bypass waking (D-08) and re-check their
     /// gates in `execute_trusted_post`.
     fn run_driver_commands(&self) {
+        let diag_loop_seq = crate::diag_tmp::current_loop_seq();
         {
             let mut state = self.0.lock().unwrap();
             state.driver_shared.note_active(state.model.active_id());
             while let Ok(cmd) = state.driver_rx.try_recv() {
+                let wait_ms = crate::diag_tmp::ms_now().saturating_sub(cmd.diag_queued_ms);
+                let kind = if cmd.tab_cmd.is_some() {
+                    "tab_cmd"
+                } else if cmd.trusted.is_some() {
+                    "trusted"
+                } else if cmd.nav.is_some() {
+                    "nav"
+                } else {
+                    "eval"
+                };
+                crate::diag_tmp::log(format!(
+                    "CMD#{} PICKED loop={diag_loop_seq} wait={wait_ms}ms kind={kind} tab={}",
+                    cmd.diag_id, cmd.tab.0
+                ));
                 state
                     .driver_pending
                     .push(PendingDriverCmd { cmd, woke: false });
@@ -11491,6 +11506,10 @@ impl Shared {
                 )
             );
             if sleeping || loading && !replaces_load {
+                crate::diag_tmp::log(format!(
+                    "CMD#{} KEPT loop={diag_loop_seq} tab={} sleeping={sleeping} loading={loading} woke={}",
+                    p.cmd.diag_id, p.cmd.tab.0, p.woke
+                ));
                 keep.push(p);
                 continue;
             }
@@ -11537,6 +11556,11 @@ impl Shared {
         }
         self.restack_agent_tabs();
         for cmd in tab_ready {
+            let _diag_tab_t0 = Instant::now();
+            crate::diag_tmp::log(format!(
+                "CMD#{} TAB_START loop={diag_loop_seq} cmd={:?}",
+                cmd.diag_id, cmd.tab_cmd
+            ));
             let result = match &cmd.tab_cmd {
                 Some(super::driver::js::TabCmd::OpenBackground { owner_session, url }) => {
                     let external = cmd.bridge_ctx.is_some_and(|c| c.external);
@@ -11591,6 +11615,13 @@ impl Shared {
                 }
                 None => Err(super::driver::DriverError::TabNotFound),
             };
+            let _diag_tab_dt = _diag_tab_t0.elapsed().as_millis();
+            let _diag_total = crate::diag_tmp::ms_now().saturating_sub(cmd.diag_queued_ms);
+            crate::diag_tmp::log(format!(
+                "CMD#{} TAB_END dur={_diag_tab_dt}ms total={_diag_total}ms ok={}",
+                cmd.diag_id,
+                result.is_ok()
+            ));
             let _ = cmd.reply.send(result);
         }
         for cmd in trusted_ready {
@@ -11765,12 +11796,27 @@ impl Shared {
 
     /// Returns true when the last tab was closed and the window must close.
     fn poll(&self) -> bool {
-        self.sync_window_fullscreen();
-        self.drain_acp_events();
-        self.drain_gate_events();
-        self.emit_agent_status_if_changed(false);
-        self.poll_audit_log();
-        self.park_due_agent_tabs();
+        let diag_seq = crate::diag_tmp::current_loop_seq();
+        macro_rules! diag_step {
+            ($name:expr, $body:expr) => {{
+                let _t = Instant::now();
+                let _r = $body;
+                let _d = _t.elapsed().as_millis();
+                if _d >= 500 {
+                    crate::diag_tmp::log(format!(
+                        "SLOW_STEP loop={diag_seq} step={} dur={_d}ms",
+                        $name
+                    ));
+                }
+                _r
+            }};
+        }
+        diag_step!("sync_fullscreen", self.sync_window_fullscreen());
+        diag_step!("drain_acp", self.drain_acp_events());
+        diag_step!("drain_gate", self.drain_gate_events());
+        diag_step!("emit_status", self.emit_agent_status_if_changed(false));
+        diag_step!("poll_audit", self.poll_audit_log());
+        diag_step!("park_due", self.park_due_agent_tabs());
         #[cfg(target_os = "macos")]
         {
             self.close_page_closed_tabs();
@@ -11778,13 +11824,13 @@ impl Shared {
         }
         #[cfg(windows)]
         {
-            self.poll_windows_fullscreen();
-            self.close_page_closed_tabs();
-            self.run_downloads();
+            diag_step!("win_fullscreen", self.poll_windows_fullscreen());
+            diag_step!("close_page_closed", self.close_page_closed_tabs());
+            diag_step!("run_downloads", self.run_downloads());
         }
-        self.poll_lume_page();
-        self.poll_suggestions();
-        self.run_driver_commands();
+        diag_step!("poll_lume_page", self.poll_lume_page());
+        diag_step!("poll_suggestions", self.poll_suggestions());
+        diag_step!("run_driver_commands", self.run_driver_commands());
         #[cfg(debug_assertions)]
         if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {
             self.0.lock().unwrap().harness_started = true;

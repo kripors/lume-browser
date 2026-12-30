@@ -1899,11 +1899,19 @@ mod platform {
         let cb_slot = Rc::clone(&slot);
         let method_w = HSTRING::from(method);
         let params_w = HSTRING::from(params_json);
+        let diag_method = method.to_owned();
+        let diag_t0 = Instant::now();
+        crate::diag_tmp::log(format!("CDP_SEND method={diag_method}"));
         let res = unsafe {
             wv.CallDevToolsProtocolMethod(
                 &method_w,
                 &params_w,
                 &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err, json| {
+                    let dur = diag_t0.elapsed().as_millis();
+                    crate::diag_tmp::log(format!(
+                        "CDP_REPLY method={diag_method} ok={} dur={dur}ms",
+                        err.is_ok()
+                    ));
                     if let Some(f) = cb_slot.borrow_mut().take() {
                         f(err.is_ok(), json);
                     }

@@ -2,6 +2,7 @@
 
 mod acp;
 mod browser;
+mod diag_tmp;
 mod i18n;
 
 use anyhow::Result;
@@ -757,6 +758,8 @@ fn main() -> Result<()> {
                 }
             }
             Event::MainEventsCleared => {
+                let _diag_loop_seq = diag_tmp::next_loop_seq();
+                let _diag_loop_t0 = std::time::Instant::now();
                 #[cfg(windows)]
                 {
                     browser::windows::run_pending_popups(&menu);
@@ -939,7 +942,13 @@ fn main() -> Result<()> {
                 // closed now (no confirmation). Quit only when none remain.
                 let mut idx = 0;
                 while idx < windows.len() {
-                    if windows[idx].poll() {
+                    let _diag_wt0 = std::time::Instant::now();
+                    let closed = windows[idx].poll();
+                    let _diag_wdt = _diag_wt0.elapsed().as_millis();
+                    if _diag_wdt >= 500 {
+                        diag_tmp::log(format!("SLOW_STEP loop={_diag_loop_seq} step=poll_win_{idx} dur={_diag_wdt}ms"));
+                    }
+                    if closed {
                         let wid = windows[idx].window_id();
                         windows[idx].request_close();
                         windows.remove(idx);
@@ -978,6 +987,10 @@ fn main() -> Result<()> {
                     if bar_on != bookmarks_bar_item.is_checked() {
                         bookmarks_bar_item.set_checked(bar_on);
                     }
+                }
+                let _diag_loop_dt = _diag_loop_t0.elapsed().as_millis();
+                if _diag_loop_dt >= 500 {
+                    diag_tmp::log(format!("SLOW_LOOP#{_diag_loop_seq} total={_diag_loop_dt}ms"));
                 }
             }
             _ => {}

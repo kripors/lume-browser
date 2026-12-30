@@ -174,6 +174,8 @@ pub struct DriverCommand {
     /// been told it timed out, so evaluating would fire its side effects
     /// (e.g. a click) after a reported failure.
     pub deadline: Instant,
+    pub diag_id: u64,
+    pub diag_queued_ms: u128,
 }
 
 /// Pure expiry decision, unit-tested below.
@@ -657,6 +659,7 @@ impl JsPageDriver {
     }
 
     fn wake_window(&self) {
+        crate::diag_tmp::log("WAKE_REQ request_redraw");
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -1056,6 +1059,9 @@ impl JsPageDriver {
         let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
         let deadline = Instant::now() + timeout;
+        let diag_id = crate::diag_tmp::next_cmd_id();
+        let diag_queued_ms = crate::diag_tmp::ms_now();
+        crate::diag_tmp::log(format!("CMD#{diag_id} QUEUED kind=eval tab={}", tab.0));
         self.tx
             .send(DriverCommand {
                 tab,
@@ -1067,6 +1073,8 @@ impl JsPageDriver {
                 bridge_ctx: self.bridge_ctx,
                 reply,
                 deadline,
+                diag_id,
+                diag_queued_ms,
             })
             .map_err(|_| DriverError::TabNotFound)?;
         // Wake the tao loop so poll() drains the queue on the main thread.
@@ -1218,6 +1226,9 @@ impl JsPageDriver {
         self.check_bridge_revoked()?;
         let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
+        let diag_id = crate::diag_tmp::next_cmd_id();
+        let diag_queued_ms = crate::diag_tmp::ms_now();
+        crate::diag_tmp::log(format!("CMD#{diag_id} QUEUED kind=nav tab={}", tab.0));
         self.tx
             .send(DriverCommand {
                 tab,
@@ -1229,6 +1240,8 @@ impl JsPageDriver {
                 bridge_ctx: self.bridge_ctx,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
+                diag_id,
+                diag_queued_ms,
             })
             .map_err(|_| DriverError::TabNotFound)?;
         self.wake_window();
@@ -1244,6 +1257,9 @@ impl JsPageDriver {
         self.check_bridge_revoked()?;
         let _guard = InFlightGuard::new(self.shared.clone(), tab);
         let (reply, rx) = mpsc::channel();
+        let diag_id = crate::diag_tmp::next_cmd_id();
+        let diag_queued_ms = crate::diag_tmp::ms_now();
+        crate::diag_tmp::log(format!("CMD#{diag_id} QUEUED kind=trusted tab={}", tab.0));
         self.tx
             .send(DriverCommand {
                 tab,
@@ -1255,6 +1271,8 @@ impl JsPageDriver {
                 bridge_ctx: self.bridge_ctx,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
+                diag_id,
+                diag_queued_ms,
             })
             .map_err(|_| DriverError::TabNotFound)?;
         self.wake_window();
@@ -1269,6 +1287,9 @@ impl JsPageDriver {
     fn restore_trusted_responder(&self, tab: TabId) {
         let (reply, rx) = mpsc::channel();
         let timeout = Duration::from_secs(2);
+        let diag_id = crate::diag_tmp::next_cmd_id();
+        let diag_queued_ms = crate::diag_tmp::ms_now();
+        crate::diag_tmp::log(format!("CMD#{diag_id} QUEUED kind=restore tab={}", tab.0));
         if self
             .tx
             .send(DriverCommand {
@@ -1281,6 +1302,8 @@ impl JsPageDriver {
                 bridge_ctx: None,
                 reply,
                 deadline: Instant::now() + timeout,
+                diag_id,
+                diag_queued_ms,
             })
             .is_ok()
         {
@@ -1336,6 +1359,9 @@ impl JsPageDriver {
     fn send_tab_cmd(&self, tab: TabId, cmd: TabCmd) -> Result<String, DriverError> {
         self.check_bridge_revoked()?;
         let (reply, rx) = mpsc::channel();
+        let diag_id = crate::diag_tmp::next_cmd_id();
+        let diag_queued_ms = crate::diag_tmp::ms_now();
+        crate::diag_tmp::log(format!("CMD#{diag_id} QUEUED kind=tab_cmd tab={} cmd={cmd:?}", tab.0));
         self.tx
             .send(DriverCommand {
                 tab,
@@ -1347,6 +1373,8 @@ impl JsPageDriver {
                 bridge_ctx: self.bridge_ctx,
                 reply,
                 deadline: Instant::now() + DRIVER_TIMEOUT,
+                diag_id,
+                diag_queued_ms,
             })
             .map_err(|_| DriverError::TabNotFound)?;
         self.wake_window();

@@ -56,6 +56,7 @@ TEST_PAGES = {
   <button id="btn">Click Me</button>
   <input id="field" type="text" aria-label="Single input" placeholder="type here">
   <textarea id="area" aria-label="Multi area"></textarea>
+  <textarea id="area2" aria-label="Multi area 2"></textarea>
   <a id="navlink" href="/b.html">Go B</a>
   <div style="height:1400px"></div>
   <button id="scrolled-btn">Scrolled Click</button>
@@ -97,6 +98,9 @@ TEST_PAGES = {
       }, true);
       document.getElementById('area').addEventListener(t, (e) => {
         sendEvt(t === 'input' ? 'area' : 'dom_key', e, e.target);
+      }, true);
+      document.getElementById('area2').addEventListener(t, (e) => {
+        sendEvt(t === 'input' ? 'area2' : 'dom_key', e, e.target);
       }, true);
     }
   </script>
@@ -290,6 +294,7 @@ class RemoteDriver:
         self.next_id = 10
         self.res_pos = 0
         self.results = {}
+        self.timings = []
 
     def turn_count(self):
         if not os.path.exists(self.turn_path):
@@ -314,8 +319,15 @@ class RemoteDriver:
         self.send_raw({"end": True})
 
     def call_tool(self, name, arguments, timeout=30.0):
+        t0 = time.monotonic()
         req_id = self.send_tool_async(name, arguments)
-        return self.wait_reply(req_id, timeout=timeout)
+        reply = self.wait_reply(req_id, timeout=timeout)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        _, err = parse_tool_reply(reply)
+        self.timings.append((name, elapsed_ms, err))
+        if elapsed_ms >= 2000.0:
+            print(f"WARN slow_call name={name} id={req_id} elapsed={elapsed_ms:.0f}ms err={err}", flush=True)
+        return reply
 
     def send_tool_async(self, name, arguments):
         req_id = self.next_id
@@ -436,12 +448,19 @@ def print_lume_log_tail(lume_data_dir, local_data_dir="", fake_roaming_dir="", l
                     with open(ap, "r", encoding="utf-8", errors="replace") as f:
                         for line in f.read().splitlines()[-20:]:
                             print(line[:400], flush=True)
-    for path in (LUME_STDERR, os.environ.get("FAKE_REMOTE_LOG", "")):
+    for path in (LUME_STDERR, os.environ.get("LUME_DIAG_LOG", ""), os.environ.get("FAKE_REMOTE_LOG", "")):
         if path and os.path.exists(path):
-            print(f"--- tail {path} ---", flush=True)
+            print(f"--- tail {path} ({os.path.getsize(path)} bytes) ---", flush=True)
             with open(path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f.read().splitlines()[-lines:]:
-                    print(line[:400], flush=True)
+                all_lines = f.read().splitlines()
+            if path == os.environ.get("LUME_DIAG_LOG", ""):
+                slow = [ln for ln in all_lines if "SLOW_" in ln or "KEPT " in ln]
+                if slow:
+                    print(f"--- diag SLOW/KEPT ({len(slow)} lines) ---", flush=True)
+                    for ln in slow[:80]:
+                        print(ln[:400], flush=True)
+            for line in all_lines[-lines:]:
+                print(line[:400], flush=True)
     candidates = [
         os.path.join(lume_data_dir, "lume.log"),
         os.path.join(lume_data_dir, "logs", "lume.log"),
@@ -653,7 +672,10 @@ def run_smoke(lume_exe, out_dir):
     env["LUME_ACP_FAKE"] = shim
     env["FAKE_ACP_MODE"] = "remote"
     env["FAKE_REMOTE"] = remote_base
-    env["RUST_LOG"] = "lume=warn"
+    env["RUST_LOG"] = "lume=info"
+    diag_log_path = os.path.join(out_dir, "diag.log")
+    env["LUME_DIAG_LOG"] = diag_log_path
+    os.environ["LUME_DIAG_LOG"] = diag_log_path
 
     global LUME_STDERR
     LUME_STDERR = os.path.join(out_dir, "lume-stderr.log")
@@ -680,11 +702,6 @@ def run_smoke(lume_exe, out_dir):
                 tab_id, err = extract_tab_id(
                     driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
                 )
-                if err and isinstance(err, dict) and err.get("code") == "timeout":
-                    time.sleep(2.0)
-                    tab_id, err = extract_tab_id(
-                        driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
-                    )
                 if err:
                     check("a_snapshot_and_isolation", False, f"create_tab err={err}")
                 else:
@@ -694,14 +711,15 @@ def run_smoke(lume_exe, out_dir):
                     scrolled_ref = find_ref(snap, role="button", name_contains="Scrolled Click")
                     field_ref = find_ref(snap, name_contains="Single input")
                     area_ref = find_ref(snap, name_contains="Multi area")
+                    area2_ref = find_ref(snap, name_contains="Multi area 2")
                     rep_a = wait_report(timeout=5.0, page="a")
                     check(
                         "a_snapshot_and_isolation",
                         serr is None
-                        and bool(btn_ref and field_ref and area_ref and rep_a)
+                        and bool(btn_ref and field_ref and area_ref and area2_ref and rep_a)
                         and rep_a.get("hasDriver") == "false"
                         and rep_a.get("leaked", "") == "",
-                        f"err={serr} refs=({btn_ref},{field_ref},{area_ref},{scrolled_ref}) report={rep_a}",
+                        f"err={serr} refs=({btn_ref},{field_ref},{area_ref},{area2_ref},{scrolled_ref}) report={rep_a}",
                     )
                     shot("02_case_a_snapshot", hwnd)
 
@@ -749,22 +767,54 @@ def run_smoke(lume_exe, out_dir):
 
                     try:
                         clear_reports()
-                        _, terr2 = parse_tool_reply(
-                            driver.call_tool(
-                                "type",
-                                {"tab": tab_id, "ref": area_ref, "text": "line1\nline2", "trusted": True},
-                                timeout=35.0,
-                            )
+                        req_ml = driver.send_tool_async(
+                            "type",
+                            {"tab": tab_id, "ref": area_ref, "text": "line1\nline2", "trusted": True},
                         )
+                        card_ml = win32.uia_exists(hwnd, ALLOW_LABELS, timeout=6.0)
+                        rep_before = wait_report(timeout=0.5, event="area")
+                        shot("03_case_b1_multiline_card", hwnd)
+                        # Wait >500ms answer guard, then real mouse click Allow once.
+                        time.sleep(1.1)
+                        clicked_ml = win32.uia_click_button(hwnd, ALLOW_LABELS, timeout=6.0)
+                        _, terr2 = parse_tool_reply(driver.wait_reply(req_ml, timeout=10.0))
                         rep_area = wait_report(timeout=5.0, event="area", value="line1\nline2")
                         evts_area = snapshot_events(12)
                         check(
                             "b1_type_multiline",
-                            terr2 is None and bool(rep_area),
-                            f"err={terr2} area={rep_area} evts={evts_area}",
+                            card_ml
+                            and rep_before is None
+                            and bool(clicked_ml)
+                            and terr2 is None
+                            and bool(rep_area),
+                            f"card={card_ml} before={rep_before} clicked={clicked_ml} err={terr2} area={rep_area} evts={evts_area}",
                         )
                     except Exception as exc:
                         check("b1_type_multiline", False, f"exc={exc!r} evts={snapshot_events(20)}")
+
+                    try:
+                        clear_reports()
+                        req_deny = driver.send_tool_async(
+                            "type",
+                            {"tab": tab_id, "ref": area2_ref, "text": "deny1\ndeny2", "trusted": True},
+                        )
+                        card_deny = win32.uia_exists(hwnd, DENY_LABELS, timeout=6.0)
+                        rep_deny_before = wait_report(timeout=0.5, event="area2")
+                        time.sleep(1.1)
+                        clicked_deny = win32.uia_click_button(hwnd, DENY_LABELS, timeout=6.0)
+                        _, terr_deny = parse_tool_reply(driver.wait_reply(req_deny, timeout=10.0))
+                        rep_area2 = wait_report(timeout=0.8, event="area2")
+                        check(
+                            "b1_type_multiline_deny",
+                            card_deny
+                            and rep_deny_before is None
+                            and bool(clicked_deny)
+                            and terr_deny is not None
+                            and rep_area2 is None,
+                            f"card={card_deny} before={rep_deny_before} clicked={clicked_deny} err={terr_deny} area2={rep_area2}",
+                        )
+                    except Exception as exc:
+                        check("b1_type_multiline_deny", False, f"exc={exc!r} evts={snapshot_events(20)}")
                     shot("03_case_b1_zoom100", hwnd)
 
                     # --- Case (b2): trusted click at 150% zoom ---
@@ -1178,6 +1228,83 @@ def run_smoke(lume_exe, out_dir):
             check("j_exception", False, repr(exc))
             end_turn_quiet(driver)
 
+        # --- Benchmark: 20 rounds NO UIA vs 20 rounds WITH UIA polling ---
+        def _stats(vals):
+            if not vals:
+                return (0.0, 0.0)
+            s = sorted(vals)
+            mid = len(s) // 2
+            med = s[mid] if len(s) % 2 == 1 else (s[mid - 1] + s[mid]) / 2.0
+            return (med, s[-1])
+
+        def _run_bench(label, with_uia):
+            stop_ev = threading.Event()
+            uia_polls = [0]
+            uia_thread = None
+            if with_uia:
+                def _poll_uia():
+                    while not stop_ev.is_set():
+                        try:
+                            win32.uia_exists(hwnd, ALLOW_LABELS, timeout=0.5)
+                            uia_polls[0] += 1
+                        except Exception:
+                            pass
+                uia_thread = threading.Thread(target=_poll_uia, daemon=True)
+                uia_thread.start()
+            creates, snaps, closes, totals = [], [], [], []
+            errs = []
+            try:
+                if start_fresh_turn(hwnd, driver, label):
+                    for i in range(20):
+                        t_round = time.monotonic()
+                        t0 = time.monotonic()
+                        tid, cerr = extract_tab_id(
+                            driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
+                        )
+                        c_ms = (time.monotonic() - t0) * 1000.0
+                        creates.append(c_ms)
+                        if cerr or tid is None:
+                            errs.append((i, "create_tab", cerr))
+                            continue
+                        t1 = time.monotonic()
+                        _, serr = parse_tool_reply(driver.call_tool("snapshot", {"tab": tid}))
+                        s_ms = (time.monotonic() - t1) * 1000.0
+                        snaps.append(s_ms)
+                        if serr:
+                            errs.append((i, "snapshot", serr))
+                        t2 = time.monotonic()
+                        _, xerr = parse_tool_reply(driver.call_tool("close_tab", {"tab": tid}))
+                        x_ms = (time.monotonic() - t2) * 1000.0
+                        closes.append(x_ms)
+                        if xerr:
+                            errs.append((i, "close_tab", xerr))
+                        totals.append((time.monotonic() - t_round) * 1000.0)
+                    end_turn_quiet(driver)
+            finally:
+                stop_ev.set()
+                if uia_thread is not None:
+                    uia_thread.join(timeout=5.0)
+            cm, cx = _stats(creates)
+            sm, sx = _stats(snaps)
+            xm, xx = _stats(closes)
+            tm, tx = _stats(totals)
+            detail = (
+                f"rounds={len(totals)} uia_polls={uia_polls[0]} errs={len(errs)} "
+                f"create(med={cm:.0f}ms max={cx:.0f}ms) "
+                f"snap(med={sm:.0f}ms max={sx:.0f}ms) "
+                f"close(med={xm:.0f}ms max={xx:.0f}ms) "
+                f"round(med={tm:.0f}ms max={tx:.0f}ms) "
+                f"err_detail={errs[:5]}"
+            )
+            print(f"INFO {label}: {detail}", flush=True)
+            check(label, len(errs) == 0 and len(totals) == 20, detail)
+
+        try:
+            _run_bench("bench_no_uia", False)
+            _run_bench("bench_with_uia", True)
+        except Exception as exc:
+            check("bench_exception", False, repr(exc))
+
         # --- Cases (d & h): user tab confirm Cancel/OK, prompt OK, alert stays usable ---
         try:
             win32.focus_window(hwnd)
@@ -1247,6 +1374,19 @@ def run_smoke(lume_exe, out_dir):
             check("d_h_exception", False, repr(exc))
 
         # --- Clean exit ---
+        slow_calls = [
+            (n, round(ms), e) for (n, ms, e) in driver.timings if ms >= 2000.0
+        ]
+        top_calls = sorted(driver.timings, key=lambda x: x[1], reverse=True)[:10]
+        print(
+            f"INFO top_10_calls={[(n, round(ms), e) for (n, ms, e) in top_calls]}",
+            flush=True,
+        )
+        check(
+            "no_action_over_2s",
+            len(slow_calls) == 0,
+            f"slow_calls={slow_calls}",
+        )
         win32.close_window(hwnd)
         try:
             exit_code = proc.wait(timeout=10.0)
@@ -1257,6 +1397,11 @@ def run_smoke(lume_exe, out_dir):
     finally:
         if proc.poll() is None:
             proc.kill()
+        try:
+            lume_err.flush()
+            lume_err.close()
+        except Exception:
+            pass
         httpd.shutdown()
         if settings_backup is not None:
             with open(settings_path, "wb") as f:
