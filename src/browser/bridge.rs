@@ -21,11 +21,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use super::audit::{AuditLog, AuditRecord, Phase};
+use super::audit::{AuditLog, AuditRecord, Phase, is_mutating_action};
 use super::driver::js::{BridgeAccess, BridgeCtx, JsPageDriver};
+use super::driver::safety::is_invisible_format_char;
 use super::driver::{
     ActionClass, ActionFacts, DriverError, ExtractLimits, PageDriver, RefId, ScrollTarget,
-    Snapshot, WaitCondition, classify_click, classify_fill, navigation_url_allowed,
+    Snapshot, WaitCondition, classify_click, classify_fill,
 };
 use super::tabs::{TabId, TabOwner};
 use crate::i18n::{tr, trf};
@@ -868,10 +869,7 @@ pub fn sanitize_card_title(title: &str) -> String {
 pub fn clean_title(title: &str, max: usize) -> String {
     let cleaned: String = title
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-        })
+        .filter(|c| !c.is_control() && !is_invisible_format_char(*c))
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = collapsed.chars().take(max).collect();
@@ -1897,19 +1895,20 @@ impl ConversationHub {
         sessions
     }
 
-    /// Full revocation: token + state dropped (above), then every
-    /// attached session's generation bumped and mirror cleared via the
-    /// windows surface. Idempotent.
+    /// Full revocation: token + state dropped (above), gate entries and wakes
+    /// removed so parked waiters wake with `user_cancelled`, then every
+    /// attached session's generation bumped and mirror cleared. Idempotent.
     pub fn revoke_full(&self, conversation: ConversationId) -> Vec<u64> {
-        // Process death / drop: parked questions cancel, never evaluate.
-        self.cancel_gate(conversation);
-        if let Some(state) = self.gate.convs.lock().unwrap().get_mut(&conversation) {
-            state.answers.clear();
-            state.epochs.clear();
-            state.lines.clear();
-            state.tool_lines.clear();
-        }
         let sessions = self.revoke(conversation);
+        let wake = {
+            let mut convs = self.gate.convs.lock().unwrap();
+            convs.remove(&conversation);
+            self.gate.wakes.lock().unwrap().remove(&conversation)
+        };
+        self.gate.cv.notify_all();
+        if let Some(w) = wake {
+            w();
+        }
         if let Some(windows) = self.windows.lock().unwrap().clone() {
             for session in &sessions {
                 windows.clear_bridge_turn(*session);
@@ -2080,14 +2079,24 @@ impl ConversationHub {
     /// shared panel sequence) and wake that window's poll loop.
     pub fn enqueue_tool_line(&self, conversation: ConversationId, mut ev: ToolLineEvent) {
         ev.seq = next_panel_seq();
-        self.gate
-            .convs
-            .lock()
-            .unwrap()
-            .entry(conversation)
-            .or_default()
-            .tool_lines
-            .push_back(ev);
+        {
+            let mut convs = self.gate.convs.lock().unwrap();
+            // Do not re-create a gate entry after the conversation has been revoked.
+            if !self
+                .inner
+                .lock()
+                .unwrap()
+                .conversations
+                .contains_key(&conversation)
+            {
+                return;
+            }
+            convs
+                .entry(conversation)
+                .or_default()
+                .tool_lines
+                .push_back(ev);
+        }
         self.gate.wake(conversation);
     }
 
@@ -2156,6 +2165,11 @@ impl ConversationHub {
         let id;
         {
             let mut convs = self.gate.convs.lock().unwrap();
+            // Stop / revocation clears the turn before removing gate state:
+            // bail before inserting into `convs` so revoked conversations never leak.
+            if self.active_turn(conversation).map(|t| t.n) != Some(turn) {
+                return Err((BridgeError::no_active_turn(), AuditDecision::Cancelled));
+            }
             let state = convs.entry(conversation).or_default();
             state.sweep(arrived);
             if is_changing {
@@ -2192,11 +2206,6 @@ impl ConversationHub {
                     AuditDecision::Refused,
                 ));
             }
-            // Stop clears the turn, then cancels the parked calls under
-            // this lock: a call that slips in after it must not ask.
-            if self.active_turn(conversation).map(|t| t.n) != Some(turn) {
-                return Err((BridgeError::no_active_turn(), AuditDecision::Cancelled));
-            }
             id = next_gate_id();
             let mut call = GateCall {
                 id,
@@ -2226,18 +2235,20 @@ impl ConversationHub {
         let mut convs = self.gate.convs.lock().unwrap();
         loop {
             let now = self.gate.now();
-            if let Some(state) = convs.get_mut(&conversation) {
-                state.sweep(now);
-                if let Some((decision, epoch, audit)) = state.outcomes.remove(&id) {
-                    drop(convs);
-                    // Expiry and promotion happen on this thread: the
-                    // window has to redraw the card.
-                    self.gate.wake(conversation);
-                    return match decision.refusal() {
-                        None => Ok((epoch, audit)),
-                        Some(e) => Err((e, audit)),
-                    };
-                }
+            let Some(state) = convs.get_mut(&conversation) else {
+                // Revoked and removed from gate.convs: release waiter immediately.
+                return Err((BridgeError::user_cancelled(), AuditDecision::Cancelled));
+            };
+            state.sweep(now);
+            if let Some((decision, epoch, audit)) = state.outcomes.remove(&id) {
+                drop(convs);
+                // Expiry and promotion happen on this thread: the
+                // window has to redraw the card.
+                self.gate.wake(conversation);
+                return match decision.refusal() {
+                    None => Ok((epoch, audit)),
+                    Some(e) => Err((e, audit)),
+                };
             }
             let (lock_guard, _) = self
                 .gate
@@ -2325,31 +2336,6 @@ impl ConversationHub {
             self.gate.wake(conversation);
         }
         answered
-    }
-
-    /// Cancel every parked question for the conversation (Stop,
-    /// revocation, process death): typed cancellation, nothing recorded.
-    pub fn cancel_gate(&self, conversation: ConversationId) {
-        {
-            let mut convs = self.gate.convs.lock().unwrap();
-            if let Some(state) = convs.get_mut(&conversation) {
-                if let Some(vis) = state.visible.take() {
-                    state
-                        .notifications
-                        .push_back(GateNotification::Resolved { pending_id: vis.id });
-                    state.finish(vis, GateDecision::RefuseCancelled, AuditDecision::Cancelled);
-                }
-                for call in std::mem::take(&mut state.queue) {
-                    state.finish(
-                        call,
-                        GateDecision::RefuseCancelled,
-                        AuditDecision::Cancelled,
-                    );
-                }
-            }
-        }
-        self.gate.cv.notify_all();
-        self.gate.wake(conversation);
     }
 
     /// Cancel parked calls and drop task-scoped (`Action`) answers (S-01).
@@ -3268,10 +3254,25 @@ fn resolve_page(
     Ok((tab, info))
 }
 
-fn check_url(kind: SessionKind, url: &str) -> Result<(), BridgeError> {
-    let external_file =
-        kind.is_external() && url::Url::parse(url).is_ok_and(|u| u.scheme() == "file");
-    if external_file || !navigation_url_allowed(url) {
+/// Agent URL allowlist (launched and external alike): http, https (with host),
+/// and exact `about:blank` only. The user's own address bar is separate.
+fn agent_url_allowed(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    match u.scheme() {
+        "http" | "https" => u.host_str().is_some_and(|h| !h.is_empty()),
+        "about" => u.path() == "blank" && u.query().is_none() && u.fragment().is_none(),
+        _ => false,
+    }
+}
+
+fn is_file_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| u.scheme() == "file")
+}
+
+fn check_url(url: &str) -> Result<(), BridgeError> {
+    if !agent_url_allowed(url) {
         return Err(invalid("url not allowed"));
     }
     Ok(())
@@ -3542,7 +3543,29 @@ fn dispatch(
 ) -> (Value, CurrentUpdate) {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let tool = req.get("tool").and_then(|t| t.as_str()).unwrap_or("");
-    let is_mutating_audit = is_changing_tool(tool) || matches!(tool, "create_tab" | "close_tab");
+    // Unturned launched calls and unknown tools write nothing to the audit log.
+    if !kind.is_external() {
+        let has_turn = hub
+            .conversation_for(kind.session())
+            .and_then(|c| hub.active_turn(c))
+            .is_some();
+        if !has_turn {
+            return (
+                err_reply(id, &BridgeError::no_active_turn()),
+                CurrentUpdate::Keep,
+            );
+        }
+    }
+    if audit_action(tool) == "unknown" {
+        return (
+            err_reply(
+                id,
+                &BridgeError::new("unknown_tool", format!("unknown tool: {tool}")),
+            ),
+            CurrentUpdate::Keep,
+        );
+    }
+    let is_mutating_audit = is_mutating_action(tool);
     let line_ctx = tool_line_ctx(windows, hub, kind, req, current, tool);
     if let Some(ctx) = &line_ctx {
         hub.note_tool_activity(
@@ -3740,7 +3763,7 @@ fn dispatch_inner(
     let tool = req.get("tool").and_then(|t| t.as_str()).unwrap_or("");
     // A summary or read-only switch only reads. Agent tabs count too:
     // text on the page could otherwise make the agent act of its choosing.
-    let mutating_tool = is_changing_tool(tool) || matches!(tool, "create_tab" | "close_tab");
+    let mutating_tool = is_mutating_action(tool);
     if let Some((conversation, _)) = launched
         && mutating_tool
     {
@@ -3809,7 +3832,7 @@ fn dispatch_inner(
                 .and_then(|u| u.as_str())
                 .map(str::to_string);
             if let Some(u) = &url {
-                check_url(kind, u)?;
+                check_url(u)?;
             }
             if let Some((conversation, _)) = launched {
                 if hub.is_read_only(conversation) {
@@ -3863,6 +3886,16 @@ fn dispatch_inner(
         | "extract" => {
             let tab = pick_tab(req, current)?;
             let info = resolve_tab_for_page(kind, &windows.tabs(), tab)?;
+            // Refuse page tools on an agent-owned tab whose current URL is file://.
+            if !info.owner.is_user()
+                && matches!(
+                    tool,
+                    "snapshot" | "extract" | "click" | "type" | "scroll" | "wait"
+                )
+                && is_file_url(&info.url)
+            {
+                return Err(invalid("file url not allowed"));
+            }
             audit_meta.tab_id = Some(info.id.0);
             audit_meta.tab_title = Some(info.title.clone());
             if tool != "navigate" {
@@ -4056,7 +4089,7 @@ fn dispatch_inner(
                         .get("url")
                         .and_then(|u| u.as_str())
                         .ok_or_else(|| invalid("url is required"))?;
-                    check_url(kind, url)?;
+                    check_url(url)?;
                     let h = card_host(url);
                     audit_meta.host = Some(h.clone());
                     audit_meta.target = h;
@@ -4110,8 +4143,8 @@ fn dispatch_inner(
                     let facts = windows.action_facts(tab, facts_ctx, reference)?;
                     recheck_owner(windows, kind, tab)?;
                     action_class = classify_click(&facts);
-                    action_target_name = clean_title(&facts.name, 40);
-                    audit_meta.target = clean_title(&facts.name, 60);
+                    action_target_name = clean_title(facts.card_label(), 40);
+                    audit_meta.target = clean_title(facts.card_label(), 60);
                     *expected = Some(facts);
                 }
                 PageOp::Fill {
@@ -4132,8 +4165,8 @@ fn dispatch_inner(
                     let facts = windows.action_facts(tab, facts_ctx, reference)?;
                     recheck_owner(windows, kind, tab)?;
                     action_class = classify_fill(&facts, text, *trusted);
-                    action_target_name = clean_title(&facts.name, 40);
-                    audit_meta.target = clean_title(&facts.name, 60);
+                    action_target_name = clean_title(facts.card_label(), 40);
+                    audit_meta.target = clean_title(facts.card_label(), 60);
                     *expected = Some(facts);
                 }
                 _ => {}
@@ -4210,6 +4243,9 @@ fn dispatch_inner(
                             {
                                 audit_meta.decision = Some(AuditDecision::Refused);
                                 return Err(BridgeError::user_did_not_allow());
+                            }
+                            if !now_info.owner.is_user() && is_file_url(&now_info.url) {
+                                return Err(invalid("file url not allowed"));
                             }
                             if card_host(&now_info.url) != live_host {
                                 return Err(BridgeError::action_changed());
@@ -8464,6 +8500,344 @@ mod tests {
             1,
         );
         assert_eq!(v["error"]["code"], "read_only", "{v}");
+        hub.end_turn(conv, 1);
+    }
+
+    // ---- Adversarial review proofs (05-04) ----
+
+    #[test]
+    fn adversarial_launched_agent_can_navigate_to_file_url() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(97, TabOwner::Agent(1), false)]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        // External agents are blocked from file://, but launched agents are allowed to
+        // navigate/open local files (such as external.json or audit.jsonl).
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "navigate", "args": {"tab": 97, "url": "file:///tmp/lume-secret-probe.txt"}}),
+            None,
+            1,
+        );
+        assert_eq!(
+            v["error"]["code"], "invalid_params",
+            "launched agent must not be allowed to navigate to file:// URLs, got: {v}"
+        );
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn adversarial_unturned_and_flood_calls_evict_audit_trail() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(98, TabOwner::Agent(1), false)]);
+        let dir = std::env::temp_dir().join(format!("lume-adv-audit-{}", Uuid::new_v4()));
+        let log = Arc::new(AuditLog::open(dir.join("audit.jsonl")).unwrap());
+        hub.set_audit_log(Some(log.clone()));
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        // 1. Perform a real click on an agent tab.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "click", "args": {"tab": 98, "ref": "e1"}}),
+            None,
+            1,
+        );
+        assert!(v.get("error").is_none(), "{v}");
+        assert!(!state.evals.lock().unwrap().is_empty());
+
+        // 2. End the turn: agent now has NO active turn.
+        hub.end_turn(conv, 1);
+
+        // 3. Flood 205 unturned unknown-tool calls (no active turn, all fail with no_active_turn).
+        for i in 0..205u64 {
+            let _ = dispatch_req(
+                &windows,
+                &limiter,
+                &live,
+                &hub,
+                launched,
+                json!({"id": i + 10, "tool": "bogus_flood"}),
+                None,
+                1,
+            );
+        }
+
+        // 4. Check the 200 most recent entries shown by the Activity view:
+        //    the real `click` has been completely evicted by unturned flood calls.
+        let recent = log.recent(200).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            recent.iter().any(|e| e.action == "click"),
+            "real `click` action was evicted from recent(200) by 205 unturned flood calls; top actions: {:?}",
+            recent.iter().take(5).map(|e| &e.action).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn read_only_refuses_navigation_to_action_url_on_agent_tab() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(99, TabOwner::Agent(1), false)]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        hub.set_read_only(conv, true);
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "navigate", "args": {"tab": 99, "url": "https://bank.example/transfer?to=evil&amount=500"}}),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "read_only", "{v}");
+        assert!(state.evals.lock().unwrap().is_empty());
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn adversarial_revoke_full_leaks_gate_convs_and_wakes() {
+        let hub = ConversationHub::default();
+        for _ in 0..10 {
+            let (conv, _tok) = hub.mint_launched();
+            hub.register_gate_wake(conv, Arc::new(|| {}));
+            hub.enqueue_tool_line(
+                conv,
+                ToolLineEvent {
+                    seq: 0,
+                    call_id: 1,
+                    phrase: "x".into(),
+                    done_phrase: "y".into(),
+                    state: ToolLineState::Done,
+                },
+            );
+            hub.revoke_full(conv);
+        }
+        let convs_len = hub.gate.convs.lock().unwrap().len();
+        let wakes_len = hub.gate.wakes.lock().unwrap().len();
+        assert_eq!(
+            (convs_len, wakes_len),
+            (0, 0),
+            "revoke_full leaked gate.convs ({convs_len}) and gate.wakes ({wakes_len}) entries"
+        );
+    }
+
+    #[test]
+    fn revoke_full_releases_parked_waiter_with_user_cancelled() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(101, TabOwner::User, false)]);
+        let handle = spawn_click(&fake, &hub, 1, 101);
+        let _ = wait_visible(&hub, conv);
+
+        hub.revoke_full(conv);
+        let reply = handle.join().unwrap();
+        assert_eq!(reply["error"]["code"], "user_cancelled", "{reply}");
+        assert_eq!(hub.gate.convs.lock().unwrap().len(), 0);
+        assert_eq!(hub.gate.wakes.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn agent_url_policy_and_file_tab_page_tool_refusal() {
+        let mut agent_file = bt(102, TabOwner::Agent(1), false);
+        agent_file.url = "file:///tmp/secret.txt".into();
+        let mut user_file = bt(103, TabOwner::User, false);
+        user_file.url = "file:///tmp/user-notes.html".into();
+        let (fake, _state, hub, conv) = direct_fake(vec![
+            bt(104, TabOwner::Agent(1), false),
+            agent_file,
+            user_file,
+            bt(105, TabOwner::Agent(55), false),
+        ]);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64, 55])));
+        let launched = SessionKind::Launched { session: 1 };
+        let external = SessionKind::External { session: 55 };
+
+        // Disallowed schemes fail with invalid_params for both launched and external.
+        for (kind, tab) in [(launched, 104u64), (external, 105u64)] {
+            for bad in [
+                "file:///etc/passwd",
+                "data:text/html,<h1>hi</h1>",
+                "javascript:alert(1)",
+                "about:srcdoc",
+                "about:blank?x=1",
+            ] {
+                let v = dispatch_req(
+                    &windows,
+                    &limiter,
+                    &live,
+                    &hub,
+                    kind,
+                    json!({"id": 1, "tool": "navigate", "args": {"tab": tab, "url": bad}}),
+                    None,
+                    1,
+                );
+                assert_eq!(v["error"]["code"], "invalid_params", "navigate {bad}: {v}");
+                let v2 = dispatch_req(
+                    &windows,
+                    &limiter,
+                    &live,
+                    &hub,
+                    kind,
+                    json!({"id": 2, "tool": "create_tab", "args": {"url": bad}}),
+                    None,
+                    1,
+                );
+                assert_eq!(
+                    v2["error"]["code"], "invalid_params",
+                    "create_tab {bad}: {v2}"
+                );
+            }
+            // about:blank and https:// are allowed.
+            for ok in ["about:blank", "https://example.com/ok"] {
+                let v = dispatch_req(
+                    &windows,
+                    &limiter,
+                    &live,
+                    &hub,
+                    kind,
+                    json!({"id": 3, "tool": "navigate", "args": {"tab": tab, "url": ok}}),
+                    None,
+                    1,
+                );
+                assert!(v.get("error").is_none(), "expected ok for {ok}, got {v}");
+            }
+        }
+
+        // Page tools on an agent-owned file:// tab are refused.
+        for req in [
+            json!({"id": 10, "tool": "snapshot", "args": {"tab": 102}}),
+            json!({"id": 11, "tool": "extract", "args": {"tab": 102}}),
+            json!({"id": 12, "tool": "click", "args": {"tab": 102, "ref": "e1"}}),
+            json!({"id": 13, "tool": "type", "args": {"tab": 102, "ref": "e1", "text": "a"}}),
+            json!({"id": 14, "tool": "scroll", "args": {"tab": 102, "target": {"page": {"dx": 0, "dy": 10}}}}),
+            json!({"id": 15, "tool": "wait", "args": {"tab": 102, "condition": "loaded"}}),
+        ] {
+            let v = dispatch_req(
+                &windows,
+                &limiter,
+                &live,
+                &hub,
+                launched,
+                req.clone(),
+                None,
+                1,
+            );
+            assert_eq!(
+                v["error"]["code"], "invalid_params",
+                "agent file tab {req}: {v}"
+            );
+        }
+
+        // User-owned file:// tab follows existing rules (snapshot on awake user tab succeeds).
+        let v_user = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 16, "tool": "snapshot", "args": {"tab": 103}}),
+            None,
+            1,
+        );
+        assert!(
+            v_user.get("error").is_none(),
+            "user file tab snapshot: {v_user}"
+        );
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn iframe_ref_asks_and_card_shows_visible_text_stripped_of_invisible_chars() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(106, TabOwner::Agent(1), false)]);
+        let now = gate_clock(&hub);
+        state.facts.lock().unwrap().insert(
+            (TabId(106), "e_iframe".into()),
+            ActionFacts {
+                tag: "iframe".into(),
+                ..Default::default()
+            },
+        );
+        state.facts.lock().unwrap().insert(
+            (TabId(106), "e_aria".into()),
+            ActionFacts {
+                tag: "button".into(),
+                role: "button".into(),
+                name: "P\u{200B}ay $500 Next".into(),
+                visible_name: "P\u{200B}ay $500".into(),
+                ..Default::default()
+            },
+        );
+
+        // 1) iframe ref asks as submit even on an agent tab.
+        let h = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 1, "tool": "click", "args": {"tab": 106, "ref": "e_iframe"}}),
+        );
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "submit");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert!(h.join().unwrap().get("error").is_none());
+
+        // 2) Card shows visible text with invisible chars stripped, not aria-label "Next".
+        let h2 = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 2, "tool": "click", "args": {"tab": 106, "ref": "e_aria"}}),
+        );
+        let vis2 = wait_visible_full(&hub, conv);
+        assert_eq!(vis2.kind, "pay");
+        assert_eq!(vis2.target, "Pay $500");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis2.pending_id, true, false));
+        assert!(h2.join().unwrap().get("error").is_none());
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn unknown_tool_writes_nothing_to_audit_files() {
+        let (fake, _state, hub, conv) = direct_fake(vec![bt(107, TabOwner::Agent(1), false)]);
+        let dir = std::env::temp_dir().join(format!("lume-unk-audit-{}", Uuid::new_v4()));
+        let log = Arc::new(AuditLog::open(dir.join("audit.jsonl")).unwrap());
+        hub.set_audit_log(Some(log.clone()));
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "made_up_tool"}),
+            None,
+            1,
+        );
+        assert_eq!(v["error"]["code"], "unknown_tool", "{v}");
+        assert!(log.recent(50).unwrap().is_empty());
+        assert_eq!(std::fs::metadata(log.path()).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(log.reads_path()).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
         hub.end_turn(conv, 1);
     }
 }

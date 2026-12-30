@@ -1,9 +1,10 @@
 //! Append-only audit log (S-10).
 //!
-//! One JSON object per line in a private (0600) file, one write per record.
+//! One JSON object per line in private (0600) files, one write per record.
 //! Fields are cleaned here, so no typed text, URL path/query or token lands on
-//! disk. The file rotates at 5 MB to `audit.1.jsonl`, keeping one older file.
-//! Plan 05-03 connects this module to the permission gate and the panel.
+//! disk. Changing actions stay in `audit.jsonl` (rotating to `audit.1.jsonl`);
+//! reads go to `audit-reads.jsonl` (rotating to `audit-reads.1.jsonl`), each
+//! with its own 5 MB cap so reads can never push out changing actions.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -18,6 +19,15 @@ use super::bridge::{card_host, clean_title};
 
 pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_LABEL_CHARS: usize = 60;
+
+/// Actions that change browser or page state; these stay in `audit.jsonl`
+/// while reads go to `audit-reads.jsonl`.
+pub fn is_mutating_action(action: &str) -> bool {
+    matches!(
+        action,
+        "click" | "type" | "navigate" | "back" | "forward" | "create_tab" | "close_tab"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,6 +107,15 @@ fn clean_host(raw: &str) -> String {
     clean_title(&host, MAX_LABEL_CHARS)
 }
 
+fn reads_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("audit");
+    let name = match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => format!("{stem}-reads.{ext}"),
+        None => format!("{stem}-reads"),
+    };
+    path.with_file_name(name)
+}
+
 fn rotated_path(path: &Path) -> PathBuf {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("audit");
     let name = match path.extension().and_then(|e| e.to_str()) {
@@ -114,9 +133,69 @@ fn open_append(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+struct LogStream {
+    path: PathBuf,
+    file: File,
+}
+
+impl LogStream {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let file = open_append(&path)?;
+        Ok(Self { path, file })
+    }
+
+    fn append_line(&mut self, line: &[u8]) -> io::Result<()> {
+        let len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > 0 && len + line.len() as u64 > MAX_FILE_BYTES {
+            fs::rename(&self.path, rotated_path(&self.path))?;
+            self.file = open_append(&self.path)?;
+        }
+        self.file.write_all(line)
+    }
+
+    fn read_entries(&self) -> io::Result<Vec<AuditEntry>> {
+        let mut pending: HashMap<u64, Vec<AuditRecord>> = HashMap::new();
+        let mut entries: Vec<AuditEntry> = Vec::new();
+        for path in [rotated_path(&self.path), self.path.clone()] {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for raw in bytes.split(|b| *b == b'\n') {
+                if raw.is_empty() {
+                    continue;
+                }
+                let Ok(record) = serde_json::from_slice::<AuditRecord>(raw) else {
+                    continue;
+                };
+                match record.phase {
+                    Phase::Start => pending.entry(record.call_id).or_default().push(record),
+                    Phase::End => {
+                        let start = pending
+                            .get_mut(&record.call_id)
+                            .and_then(|stack| stack.pop());
+                        entries.push(merge(start, record));
+                    }
+                }
+            }
+        }
+        for start in pending.into_values().flatten() {
+            entries.push(entry_from(start, "unfinished"));
+        }
+        Ok(entries)
+    }
+}
+
+struct AuditStreams {
+    changing: LogStream,
+    reads: LogStream,
+}
+
 pub struct AuditLog {
     path: PathBuf,
-    file: Mutex<File>,
+    reads: PathBuf,
+    streams: Mutex<AuditStreams>,
     #[cfg(test)]
     fail_writes: std::sync::atomic::AtomicBool,
 }
@@ -132,10 +211,16 @@ impl AuditLog {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let file = open_append(&path)?;
+        let reads = reads_path(&path);
+        let changing = LogStream::open(path.clone())?;
+        let read_stream = LogStream::open(reads.clone())?;
         Ok(Self {
             path,
-            file: Mutex::new(file),
+            reads,
+            streams: Mutex::new(AuditStreams {
+                changing,
+                reads: read_stream,
+            }),
             #[cfg(test)]
             fail_writes: std::sync::atomic::AtomicBool::new(false),
         })
@@ -151,7 +236,13 @@ impl AuditLog {
         &self.path
     }
 
-    /// One JSON line, one write. Rotates to `audit.1.jsonl` at the size cap.
+    #[cfg(test)]
+    pub fn reads_path(&self) -> &Path {
+        &self.reads
+    }
+
+    /// One JSON line, one write. Changing actions go to `audit.jsonl`, reads
+    /// to `audit-reads.jsonl`, each rotating independently at `MAX_FILE_BYTES`.
     pub fn append(&self, record: &AuditRecord) -> io::Result<()> {
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
@@ -160,63 +251,37 @@ impl AuditLog {
                 "injected audit write failure",
             ));
         }
-        let mut line = serde_json::to_vec(&record.cleaned())
+        let cleaned = record.cleaned();
+        let mut line = serde_json::to_vec(&cleaned)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         line.push(b'\n');
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len > 0 && len + line.len() as u64 > MAX_FILE_BYTES {
-            fs::rename(&self.path, rotated_path(&self.path))?;
-            *file = open_append(&self.path)?;
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if is_mutating_action(&cleaned.action) {
+            streams.changing.append_line(&line)
+        } else {
+            streams.reads.append_line(&line)
         }
-        file.write_all(&line)
     }
 
-    /// Newest first. Start and end records pair by call id (LIFO, so records
-    /// from a previous run with the same ids are not joined to a new run).
-    /// A start without an end becomes `unfinished`. Damaged lines are skipped.
+    /// Newest first, merging changing actions and reads by time. Reads are
+    /// capped at `limit / 3` whenever changing actions could fill the rest.
+    /// Start and end records pair by call id (LIFO). Damaged lines are skipped.
     pub fn recent(&self, limit: usize) -> io::Result<Vec<AuditEntry>> {
-        let _guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let records = self.read_records()?;
-        let mut pending: HashMap<u64, Vec<AuditRecord>> = HashMap::new();
-        let mut entries: Vec<AuditEntry> = Vec::new();
-        for record in records {
-            match record.phase {
-                Phase::Start => pending.entry(record.call_id).or_default().push(record),
-                Phase::End => {
-                    let start = pending
-                        .get_mut(&record.call_id)
-                        .and_then(|stack| stack.pop());
-                    entries.push(merge(start, record));
-                }
-            }
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-        for start in pending.into_values().flatten() {
-            entries.push(entry_from(start, "unfinished"));
-        }
-        entries.sort_by_key(|a| std::cmp::Reverse(a.time_ms));
-        entries.truncate(limit);
-        Ok(entries)
-    }
-
-    fn read_records(&self) -> io::Result<Vec<AuditRecord>> {
-        let mut out = Vec::new();
-        for path in [rotated_path(&self.path), self.path.clone()] {
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            for raw in bytes.split(|b| *b == b'\n') {
-                if raw.is_empty() {
-                    continue;
-                }
-                if let Ok(record) = serde_json::from_slice::<AuditRecord>(raw) {
-                    out.push(record);
-                }
-            }
-        }
-        Ok(out)
+        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changing = streams.changing.read_entries()?;
+        let mut reads = streams.reads.read_entries()?;
+        changing.sort_by_key(|a| std::cmp::Reverse(a.time_ms));
+        reads.sort_by_key(|a| std::cmp::Reverse(a.time_ms));
+        // Reserve at least two thirds of `limit` for changing actions whenever they exist.
+        let max_reads = (limit / 3).max(limit.saturating_sub(changing.len()));
+        reads.truncate(max_reads);
+        changing.extend(reads);
+        changing.sort_by_key(|a| std::cmp::Reverse(a.time_ms));
+        changing.truncate(limit);
+        Ok(changing)
     }
 }
 
@@ -444,6 +509,87 @@ mod tests {
         assert_eq!(entries[0].host, "example.com");
         assert!(entries[0].tab.chars().count() <= 61);
         assert!(entries[0].target.chars().count() <= 61);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_cannot_evict_changing_records_across_rotation() {
+        let dir = temp_dir();
+        let path = dir.join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        let reads_mode = fs::metadata(log.reads_path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(reads_mode, 0o600);
+
+        // Write one changing record.
+        let mut click = record(1, Phase::Start, 100);
+        click.action = "click".into();
+        click.target = "Pay".into();
+        log.append(&click).unwrap();
+        let mut click_end = record(1, Phase::End, 110);
+        click_end.action = "click".into();
+        click_end.outcome = "ok".into();
+        log.append(&click_end).unwrap();
+
+        // Rotate audit-reads.jsonl three times with read records.
+        drop(log);
+        for round in 0..3u64 {
+            pad_over_cap(&reads_path(&path));
+            let reopened = AuditLog::open(&path).unwrap();
+            let mut snap = record(100 + round, Phase::Start, 1000 + round * 10);
+            snap.action = "snapshot".into();
+            reopened.append(&snap).unwrap();
+            let mut snap_end = record(100 + round, Phase::End, 1005 + round * 10);
+            snap_end.action = "snapshot".into();
+            snap_end.outcome = "ok".into();
+            reopened.append(&snap_end).unwrap();
+        }
+        let log = AuditLog::open(&path).unwrap();
+        assert!(rotated_path(log.reads_path()).exists());
+        assert!(!rotated_path(log.path()).exists());
+        let entries = log.recent(20).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.action == "click" && e.target == "Pay"),
+            "changing record must survive multiple read rotations: {entries:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_caps_reads_at_one_third_when_changing_can_fill_rest() {
+        let dir = temp_dir();
+        let log = AuditLog::open(dir.join("audit.jsonl")).unwrap();
+
+        // 25 older changing actions (time 1..=25) and 25 newer reads (time 101..=125).
+        for i in 1..=25u64 {
+            let mut s = record(i, Phase::Start, i);
+            s.action = "click".into();
+            log.append(&s).unwrap();
+            let mut e = record(i, Phase::End, i);
+            e.action = "click".into();
+            e.outcome = "ok".into();
+            log.append(&e).unwrap();
+        }
+        for i in 1..=25u64 {
+            let id = 100 + i;
+            let mut s = record(id, Phase::Start, id);
+            s.action = "snapshot".into();
+            log.append(&s).unwrap();
+            let mut e = record(id, Phase::End, id);
+            e.action = "snapshot".into();
+            e.outcome = "ok".into();
+            log.append(&e).unwrap();
+        }
+
+        // For n=30, reads are capped at 30 / 3 = 10 so 20 changing actions remain.
+        let entries = log.recent(30).unwrap();
+        assert_eq!(entries.len(), 30);
+        let read_count = entries.iter().filter(|e| e.action == "snapshot").count();
+        let change_count = entries.iter().filter(|e| e.action == "click").count();
+        assert_eq!(read_count, 10);
+        assert_eq!(change_count, 20);
+        assert!(entries.windows(2).all(|w| w[0].time_ms >= w[1].time_ms));
         let _ = fs::remove_dir_all(&dir);
     }
 }

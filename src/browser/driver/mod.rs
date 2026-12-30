@@ -588,6 +588,7 @@ fn map_js_error(msg: &str) -> DriverError {
     if let Some(rest) = msg.strip_prefix("not_actionable:") {
         let reason: &'static str = match rest.trim() {
             "invisible" | "zero-rect" => "invisible",
+            "unsupported" => "unsupported",
             _ => "disabled",
         };
         return DriverError::NotActionable { reason };
@@ -706,6 +707,7 @@ pub fn decode_action_facts(body: &str) -> Result<ActionFacts, DriverError> {
     let mut facts: ActionFacts =
         serde_json::from_value(value).map_err(|e| DriverError::Js(e.to_string()))?;
     cap_name(&mut facts.name);
+    cap_name(&mut facts.visible_name);
     let (host, _) = cap_chars(&facts.form_action_host, STRING_CAP_CHARS);
     facts.form_action_host = host;
     Ok(facts)

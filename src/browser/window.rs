@@ -5848,11 +5848,8 @@ impl Shared {
                             text,
                             allow_newline,
                         } => {
-                            let filtered: String = if *allow_newline {
-                                text.chars().filter(|c| *c != '\r').collect()
-                            } else {
-                                text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
-                            };
+                            let filtered =
+                                super::driver::trusted::sanitize_trusted_text(text, *allow_newline);
                             super::driver::trusted::deliver_type(
                                 wv,
                                 window_number,

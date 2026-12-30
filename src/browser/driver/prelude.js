@@ -18,14 +18,19 @@
   const nativeTextareaValueSet = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
   const NativeMutationObserver = window.MutationObserver;
   const nativeElementsFromPoint = Document.prototype.elementsFromPoint;
+  const nativeShadowElementsFromPoint = (typeof ShadowRoot !== 'undefined' && ShadowRoot.prototype && ShadowRoot.prototype.elementsFromPoint) || null;
   const nativeGetComputedStyle = window.getComputedStyle;
   const nativeFocus = HTMLElement.prototype.focus;
+  const nativePreventDefault = typeof Event !== 'undefined' && Event.prototype ? Event.prototype.preventDefault : null;
+  const nativeStopImmediatePropagation = typeof Event !== 'undefined' && Event.prototype ? Event.prototype.stopImmediatePropagation : null;
+  const nativeComposedPath = typeof Event !== 'undefined' && Event.prototype ? Event.prototype.composedPath : null;
 
   const CAP = 500;
   const VALUE_CAP = 1000;      // code points per Node.value
   const UNSEEN_CAP = 50;
   const NAME_CAP = 120;
   const SECRET_AUTOCOMPLETE = new _Set(['current-password', 'new-password', 'one-time-code']);
+  const BUTTON_INPUT_TYPES = new _Set(['submit', 'button', 'image', 'reset']);
   const LANDMARKS = { NAV: 'navigation', MAIN: 'main', HEADER: 'banner', FOOTER: 'contentinfo', ASIDE: 'complementary', FORM: 'form', SECTION: 'region' };
   const INPUT_ROLES = { text: 'textbox', search: 'searchbox', email: 'textbox', tel: 'textbox', url: 'textbox', password: 'textbox', number: 'spinbutton', range: 'slider', checkbox: 'checkbox', radio: 'radio', button: 'button', submit: 'button', reset: 'button', image: 'button' };
 
@@ -33,6 +38,8 @@
   let refs = new _Map();          // refId -> element, replaced per snapshot
   let evidenceSt = null;          // armed D-06 evidence
   let trustedHitRec = null;       // trusted-hit record
+  let trustedGuard = null;        // armed capture-phase guard for trusted click/type
+  const guardedWindows = new _WeakSet();
   const armedTrusted = new _WeakSet();
   const secretEls = new _WeakSet(); // every element ever seen as password
   // Recently removed secret inputs ({id,name,scope}), for the
@@ -421,18 +428,87 @@
       return { ok: true, value: { evidence: ev, position_changed: positionChanged } };
     } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
   }
-  // Returns {err, x, y}: top-level viewport centre after every shadow /
-  // iframe boundary translation. No element expando is written.
+  function stackAt(rootNode, x, y) {
+    try {
+      if (!rootNode) return [];
+      if (rootNode.nodeType === 11) {
+        if (nativeShadowElementsFromPoint) return nativeShadowElementsFromPoint.call(rootNode, x, y) || [];
+        if (typeof rootNode.elementsFromPoint === 'function') return rootNode.elementsFromPoint(x, y) || [];
+      }
+      if (nativeElementsFromPoint) return nativeElementsFromPoint.call(rootNode, x, y) || [];
+    } catch (e) {}
+    return [];
+  }
+  function topDocOf(el) {
+    try {
+      const view = el && el.ownerDocument && el.ownerDocument.defaultView;
+      if (view && view.top && view.top.document) return view.top.document;
+    } catch (e) {}
+    return (el && el.ownerDocument) || document;
+  }
+  // Walk down through open shadow roots and same-origin frames to find the real hit element.
+  function deepHitElement(startDoc, x, y, stopAtEl) {
+    let curRoot = startDoc;
+    let cx = x, cy = y;
+    let hit = null;
+    for (let depth = 0; depth < 24; depth++) {
+      const stack = stackAt(curRoot, cx, cy);
+      const next = stack[0] || null;
+      if (!next || next === hit) break;
+      hit = next;
+      if (hit === stopAtEl && hit.tagName === 'IFRAME') break;
+      let sr = null;
+      try { sr = hit.shadowRoot; } catch (e) {}
+      if (sr) {
+        curRoot = sr;
+        continue;
+      }
+      if (hit.tagName === 'IFRAME') {
+        let subDoc = null;
+        try { subDoc = hit.contentDocument; } catch (e) {}
+        if (subDoc) {
+          const pr = rectOf(hit);
+          let padL = 0, padT = 0;
+          try {
+            const cs = styleOf(hit);
+            padL = parseFloat(cs.paddingLeft) || 0;
+            padT = parseFloat(cs.paddingTop) || 0;
+          } catch (e) {}
+          cx = cx - pr.x - (hit.clientLeft || 0) - padL;
+          cy = cy - pr.y - (hit.clientTop || 0) - padT;
+          curRoot = subDoc;
+          continue;
+        }
+        break;
+      }
+      break;
+    }
+    return hit;
+  }
+  // Verify that the innermost element under the point matches expected facts and is not an alien iframe.
+  function verifyHitTarget(el, p, expected) {
+    const exp = (expected !== undefined && expected !== null) ? expected : null;
+    if (exp && !factsEqual(computeActionFacts(el), exp)) return { err: 'action_changed', hit: null };
+    const hit = deepHitElement(topDocOf(el), p.x, p.y, el);
+    if (!hit) return { err: null, hit: el };
+    if (hit.tagName === 'IFRAME' && hit !== el) return { err: 'obscured:iframe', hit };
+    if (hit.ownerDocument && el.ownerDocument && hit.ownerDocument !== el.ownerDocument && hit !== el) {
+      return { err: 'obscured:iframe', hit };
+    }
+    if (hit !== el && actionTarget(hit) !== actionTarget(el)) return { err: 'action_changed', hit };
+    if (exp && !factsEqual(computeActionFacts(hit), exp)) return { err: 'action_changed', hit };
+    return { err: null, hit };
+  }
+  // Returns {err, x, y, localX, localY, inSelect}: top-level viewport centre after every
+  // shadow / iframe boundary translation. No element expando is written.
   function prepare(el) {
-    const bad = (err) => ({ err, x: 0, y: 0 });
+    const bad = (err) => ({ err, x: 0, y: 0, localX: 0, localY: 0, inSelect: false });
     try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
     if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) return bad('not_actionable:disabled');
     const r = rectOf(el);
     if (!el.getClientRects || el.getClientRects().length === 0 || r.width === 0 || r.height === 0) return bad('not_actionable:zero-rect');
     let cx = r.x + r.width / 2, cy = r.y + r.height / 2;
-    const stackAt = (rootNode, x, y) => {
-      try { return (rootNode && nativeElementsFromPoint && nativeElementsFromPoint.call(rootNode, x, y)) || []; } catch (e) { return []; }
-    };
+    const localX = cx, localY = cy;
     const rootOf = (n) => { try { return (n.getRootNode && n.getRootNode()) || n.ownerDocument; } catch (e) { return n.ownerDocument; } };
     let root = rootOf(el);
     const inner = stackAt(root, cx, cy)[0] || null;
@@ -474,7 +550,7 @@
       }
       curRoot = outer;
     }
-    return { err: null, x: cx, y: cy, inSelect };
+    return { err: null, x: cx, y: cy, localX, localY, inSelect };
   }
   function parentAcrossShadow(el) {
     if (!el) return null;
@@ -545,7 +621,7 @@
   function isActionableAncestor(el) {
     if (!el || el.nodeType !== 1) return false;
     const tag = el.tagName;
-    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'LABEL' || tag === 'SUMMARY') return true;
+    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'LABEL' || tag === 'SUMMARY' || tag === 'IFRAME') return true;
     if (tag === 'A' && el.hasAttribute && el.hasAttribute('href')) return true;
     const r = (el.getAttribute && clean(el.getAttribute('role'))) ? clean(el.getAttribute('role')).split(' ')[0].toLowerCase() : '';
     if (r === 'button' || r === 'link' || r === 'menuitem' || r === 'menuitemcheckbox' || r === 'menuitemradio'
@@ -567,8 +643,90 @@
     }
     return el;
   }
-  function safeActionName(el, role) {
-    if (!el) return '';
+  function isButtonLikeControl(el) {
+    if (!el) return false;
+    if (el.tagName === 'BUTTON') return true;
+    if (el.tagName === 'INPUT') return BUTTON_INPUT_TYPES.has((el.type || '').toLowerCase());
+    return false;
+  }
+  function joinActionParts(rawParts) {
+    const uniq = [];
+    const seen = new _Set();
+    for (const p of rawParts) {
+      const c = clean(p);
+      if (!c) continue;
+      const key = c.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      uniq.push(c);
+    }
+    if (!uniq.length) return '';
+    if (uniq.length === 1) return uniq[0];
+    const joined = uniq.join(' ');
+    if (joined.length <= NAME_CAP) return joined;
+    // Preserve every differing part within NAME_CAP so padding in one cannot push out another.
+    const budget = NAME_CAP - (uniq.length - 1);
+    const share = Math.max(1, Math.floor(budget / uniq.length));
+    let left = budget;
+    const capped = uniq.map(() => '');
+    const longIdx = [];
+    for (let i = 0; i < uniq.length; i++) {
+      if (uniq[i].length <= share) {
+        capped[i] = uniq[i];
+        left -= uniq[i].length;
+      } else {
+        longIdx.push(i);
+      }
+    }
+    if (longIdx.length) {
+      const each = Math.max(1, Math.floor(left / longIdx.length));
+      for (const i of longIdx) capped[i] = uniq[i].slice(0, each).trim();
+    }
+    return clean(capped.filter(Boolean).join(' '));
+  }
+  // Collect descendant img[alt] and svg title text via bounded walk (works in WebKit and Node mocks).
+  function descendantAltAndSvgTitle(el) {
+    const out = [];
+    const stack = [];
+    let budget = 200;
+    const pushKids = (node, inSvg) => {
+      let sr = null;
+      try { sr = node.shadowRoot; } catch (e) {}
+      if (sr && sr.children) {
+        for (let i = sr.children.length - 1; i >= 0; i--) stack.push([sr.children[i], inSvg]);
+      }
+      if (node.children) {
+        for (let i = node.children.length - 1; i >= 0; i--) stack.push([node.children[i], inSvg]);
+      }
+    };
+    pushKids(el, _str(el.tagName || '').toUpperCase() === 'SVG');
+    while (stack.length && budget-- > 0) {
+      const [node, inSvg] = stack.pop();
+      if (!node || node.nodeType !== 1) continue;
+      if (node.hidden) continue;
+      try {
+        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') continue;
+        const cs = styleOf(node);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+      } catch (e) {}
+      const tag = _str(node.tagName || '').toUpperCase();
+      if (tag === 'IMG') {
+        const alt = clean(node.getAttribute && node.getAttribute('alt'));
+        if (alt) out.push(alt);
+        continue;
+      }
+      if (tag === 'TITLE' && inSvg) {
+        const t = clean(node.textContent || '');
+        if (t) out.push(t);
+        continue;
+      }
+      pushKids(node, inSvg || tag === 'SVG');
+    }
+    return joinActionParts(out);
+  }
+  // Returns { name, visible_name } for action facts only (snapshot nameFor stays unchanged).
+  function actionNamesFor(el, role) {
+    if (!el) return { name: '', visible_name: '' };
     const tag = el.tagName;
     const itype = tag === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
     const isTypedField = !!el.isContentEditable || tag === 'TEXTAREA'
@@ -576,26 +734,55 @@
     if (isTypedField) {
       // Never read typed text or values from editable fields.
       const aria = clean(el.getAttribute && el.getAttribute('aria-label'));
-      if (aria) return aria;
+      let lbText = '';
       const lb = el.getAttribute && el.getAttribute('aria-labelledby');
       if (lb) {
         const doc = el.ownerDocument;
         const parts = lb.split(/\s+/).map(id => { const t = doc && doc.getElementById(id); return t ? textOf(t) : ''; }).filter(Boolean);
-        if (parts.length) return clean(parts.join(' '));
+        if (parts.length) lbText = clean(parts.join(' '));
       }
+      let lblText = '';
       if (el.id && el.ownerDocument) {
         try {
           const l = el.ownerDocument.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-          if (l) return textOf(l);
+          if (l) lblText = textOf(l);
         } catch (e) {}
       }
-      const wrap = el.closest && el.closest('label');
-      if (wrap) return textOf(wrap);
+      if (!lblText) {
+        const wrap = el.closest && el.closest('label');
+        if (wrap) lblText = textOf(wrap);
+      }
       const ph = clean(el.getAttribute && el.getAttribute('placeholder'));
-      if (ph) return ph;
-      return clean(el.getAttribute && el.getAttribute('title'));
+      const title = clean(el.getAttribute && el.getAttribute('title'));
+      const primary = aria || lbText || lblText || ph || title || '';
+      return { name: primary, visible_name: primary };
     }
-    return nameFor(el, role) || '';
+    const aria = clean(el.getAttribute && el.getAttribute('aria-label'));
+    let lbText = '';
+    const lb = el.getAttribute && el.getAttribute('aria-labelledby');
+    if (lb) {
+      const doc = el.ownerDocument;
+      const parts = lb.split(/\s+/).map(id => { const t = doc && doc.getElementById(id); return t ? textOf(t) : ''; }).filter(Boolean);
+      if (parts.length) lbText = clean(parts.join(' '));
+    }
+    let visible = '';
+    if (tag === 'INPUT' && (itype === 'submit' || itype === 'button' || itype === 'reset')) {
+      visible = clean(el.value);
+    } else if (tag === 'INPUT' && itype === 'image') {
+      visible = clean(el.getAttribute && el.getAttribute('alt')) || clean(el.value);
+    } else if (tag !== 'SELECT' && role !== 'listbox' && role !== 'combobox') {
+      visible = textOf(el);
+    }
+    const ownAlt = clean(el.getAttribute && el.getAttribute('alt'));
+    const descAlt = joinActionParts([ownAlt, descendantAltAndSvgTitle(el)]);
+    let fallback = '';
+    if (!visible && !descAlt && !aria && !lbText) {
+      fallback = nameFor(el, role) || '';
+    }
+    const name = joinActionParts([visible, descAlt, aria, lbText, fallback]);
+    // Card shows visible text first; when aria-label differs, show visible text.
+    const visible_name = visible || descAlt || aria || lbText || fallback || '';
+    return { name, visible_name };
   }
   function hasCardAutocomplete(el) {
     try {
@@ -691,10 +878,12 @@
   }
   function computeActionFacts(el) {
     const act = actionTarget(el);
-    const tag = _str(act && act.tagName ? act.tagName : '').toLowerCase();
-    const inputType = tag === 'input' ? _str(act.type || 'text').toLowerCase() : '';
-    const role = _str(roleFor(act) || '').toLowerCase();
-    let name = safeActionName(act, role);
+    let tag = _str(act && act.tagName ? act.tagName : '').toLowerCase();
+    let inputType = tag === 'input' ? _str(act.type || 'text').toLowerCase() : '';
+    let role = _str(roleFor(act) || '').toLowerCase();
+    let names = actionNamesFor(act, role);
+    let name = names.name;
+    let visibleName = names.visible_name;
     let activator = act;
     let isFilePicker = tag === 'input' && inputType === 'file';
     let submitsForm = isSubmitControl(act);
@@ -702,14 +891,25 @@
       const ctrl = labelControl(act);
       if (ctrl) {
         activator = ctrl;
+        const ctrlRole = _str(roleFor(ctrl) || '').toLowerCase();
+        const ctrlNames = actionNamesFor(ctrl, ctrlRole);
         if (ctrl.tagName === 'INPUT' && (ctrl.type || '').toLowerCase() === 'file') {
           isFilePicker = true;
         }
         if (isSubmitControl(ctrl)) {
           submitsForm = true;
         }
-        if (!name) {
-          name = safeActionName(ctrl, _str(roleFor(ctrl) || '').toLowerCase());
+        // A label activating a button or button-like input inherits the control's facts and keeps both names.
+        if (isButtonLikeControl(ctrl)) {
+          tag = _str(ctrl.tagName || '').toLowerCase();
+          inputType = tag === 'input' ? _str(ctrl.type || 'text').toLowerCase() : '';
+          role = ctrlRole;
+          isFilePicker = false;
+          name = joinActionParts([name, ctrlNames.name]);
+          if (!visibleName) visibleName = ctrlNames.visible_name;
+        } else {
+          if (!name) name = ctrlNames.name;
+          if (!visibleName) visibleName = ctrlNames.visible_name;
         }
       }
     }
@@ -730,6 +930,7 @@
       input_type: inputType,
       role,
       name,
+      visible_name: visibleName,
       is_http_link: isHttpLink,
       is_file_picker: isFilePicker,
       submits_form: submitsForm,
@@ -761,6 +962,7 @@
       && a.input_type === b.input_type
       && a.role === b.role
       && a.name === b.name
+      && (a.visible_name || '') === (b.visible_name || '')
       && !!a.is_http_link === !!b.is_http_link
       && !!a.is_file_picker === !!b.is_file_picker
       && !!a.submits_form === !!b.submits_form
@@ -772,6 +974,105 @@
       && !!a.form_has_text_fields === !!b.form_has_text_fields
       && !!a.multiline === !!b.multiline;
   }
+  const GUARD_EVENTS = ['mousedown', 'mouseup', 'click', 'keydown'];
+  function disarmTrustedGuard() {
+    const g = trustedGuard;
+    if (!g) return false;
+    trustedGuard = null;
+    try { if (g.timer != null && typeof clearTimeout === 'function') clearTimeout(g.timer); } catch (e) {}
+    return !!g.blocked;
+  }
+  function onTrustedGuardEvent(e) {
+    const g = trustedGuard;
+    if (!g) return;
+    if (Date.now() - g.armedAt >= 1000) {
+      disarmTrustedGuard();
+      return;
+    }
+    if (!e || !e.isTrusted) return;
+    const t = e.type;
+    const isMouse = t === 'mousedown' || t === 'mouseup' || t === 'click';
+    const isKey = t === 'keydown';
+    if (!isMouse && !isKey) return;
+    if (isMouse) {
+      if (g.mode !== 'click') return;
+      const ex = typeof e.clientX === 'number' ? e.clientX : NaN;
+      const ey = typeof e.clientY === 'number' ? e.clientY : NaN;
+      // Do not block a real user click outside the approved point (2 px tolerance).
+      if (Number.isNaN(ex) || Number.isNaN(ey)) return;
+      if (Math.abs(ex - g.x) > 2 || Math.abs(ey - g.y) > 2) return;
+    } else if (isKey) {
+      if (g.mode !== 'type') return;
+    }
+    let realTarget = null;
+    try {
+      const path = (nativeComposedPath && nativeComposedPath.call(e)) || (e.composedPath && e.composedPath());
+      if (path && path.length) realTarget = path[0];
+    } catch (err) {}
+    if (!realTarget) realTarget = e.target || null;
+    if (realTarget && realTarget.nodeType === 3) realTarget = realTarget.parentElement || null;
+    let ok = false;
+    if (realTarget && realTarget.nodeType === 1 && g.targetEl && g.targetEl.isConnected) {
+      const hitAct = actionTarget(realTarget);
+      const sameTarget = hitAct === g.actionEl || realTarget === g.targetEl;
+      if (sameTarget && factsEqual(computeActionFacts(realTarget), g.expected)) {
+        ok = true;
+      }
+    }
+    if (!ok) {
+      g.blocked = true;
+      try { if (nativePreventDefault) nativePreventDefault.call(e); else if (e.preventDefault) e.preventDefault(); } catch (err) {}
+      try { if (nativeStopImmediatePropagation) nativeStopImmediatePropagation.call(e); else if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch (err) {}
+    } else if (t === 'click') {
+      g.clicked = true;
+    }
+  }
+  function installTrustedGuard(win) {
+    if (!win || guardedWindows.has(win) || typeof win.addEventListener !== 'function') return;
+    guardedWindows.add(win);
+    for (const evType of GUARD_EVENTS) {
+      try { win.addEventListener(evType, onTrustedGuardEvent, true); } catch (e) {}
+    }
+  }
+  function armTrustedGuard(mode, el, expected, localX, localY) {
+    disarmTrustedGuard();
+    const exp = (expected !== undefined && expected !== null) ? expected : computeActionFacts(el);
+    const view = (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
+    installTrustedGuard(view);
+    const g = {
+      mode,
+      targetEl: el,
+      actionEl: actionTarget(el),
+      expected: exp,
+      x: localX,
+      y: localY,
+      blocked: false,
+      clicked: false,
+      armedAt: Date.now(),
+      timer: null,
+    };
+    try {
+      if (typeof setTimeout === 'function') {
+        g.timer = setTimeout(() => { if (trustedGuard === g) trustedGuard = null; }, 1000);
+      }
+    } catch (e) {}
+    trustedGuard = g;
+  }
+  function disarmTrusted() {
+    try {
+      const blocked = disarmTrustedGuard();
+      return { ok: true, value: { blocked } };
+    } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
+  }
+  // Re-check facts and hit test after nativeFocus to close focus-handler TOCTOU.
+  function recheckAfterFocus(el, expected) {
+    if (!el || !el.isConnected) return 'action_changed';
+    const p2 = prepare(el);
+    if (p2.err) return 'action_changed';
+    const hit2 = verifyHitTarget(el, p2, expected);
+    if (hit2.err) return 'action_changed';
+    return p2;
+  }
   function actionFacts(ref) {
     try {
       const el = resolve(ref);
@@ -781,17 +1082,27 @@
   }
   function prepareTrusted(ref, expected) {
     try {
+      disarmTrustedGuard();
       const el = resolve(ref);
       if (!el) return fail('stale_ref');
+      const checkExp = (expected !== undefined && expected !== null) ? expected : computeActionFacts(el);
       if (expected !== undefined && expected !== null) {
         if (!factsEqual(computeActionFacts(el), expected)) return fail('action_changed');
       }
       const p = prepare(el);
       if (p.err) return fail(p.err);
+      const hitCheck = verifyHitTarget(el, p, checkExp);
+      if (hitCheck.err) return fail(hitCheck.err);
       highlight(el);
       try { nativeFocus.call(el); } catch (e) {}
-      return { ok: true, value: { x: p.x, y: p.y, tag: _str(el.tagName || '').toLowerCase(), in_select: !!p.inSelect } };
-    } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
+      const p2 = recheckAfterFocus(el, checkExp);
+      if (typeof p2 === 'string') return fail(p2);
+      const tag = _str(el.tagName || '').toLowerCase();
+      if (tag !== 'select' && !p2.inSelect) {
+        armTrustedGuard('click', el, checkExp, p2.localX, p2.localY);
+      }
+      return { ok: true, value: { x: p2.x, y: p2.y, tag, in_select: !!p2.inSelect } };
+    } catch (e) { disarmTrustedGuard(); return fail(_str(e && e.message ? e.message : e)); }
   }
   function armTrusted(ref) {
     try {
@@ -814,26 +1125,36 @@
   function trustedHit() {
     try {
       const h = trustedHitRec || null;
-      return { ok: true, value: h ? { hit: true, type: h.type, isTrusted: h.isTrusted, x: h.x, y: h.y } : { hit: false } };
+      const blocked = !!(trustedGuard && trustedGuard.blocked);
+      // The mousedown lands first: `done` stays false until the click itself passed the guard.
+      const done = !!h && (!trustedGuard || trustedGuard.clicked);
+      return { ok: true, value: h ? { hit: true, done, type: h.type, isTrusted: h.isTrusted, x: h.x, y: h.y, blocked } : { hit: false, done, blocked } };
     } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
   }
   function focusTrusted(ref, expected) {
     try {
+      disarmTrustedGuard();
       const el = resolve(ref);
       if (!el) return fail('stale_ref');
+      const checkExp = (expected !== undefined && expected !== null) ? expected : computeActionFacts(el);
       if (expected !== undefined && expected !== null) {
         if (!factsEqual(computeActionFacts(el), expected)) return fail('action_changed');
       }
+      const tag = el.tagName;
+      const type = (el.type || '').toLowerCase();
+      if (tag === 'INPUT' && BUTTON_INPUT_TYPES.has(type)) return fail('not_actionable:unsupported');
+      const editable = !!el.isContentEditable;
+      const isText = (tag === 'INPUT' && type !== 'checkbox' && type !== 'radio' && type !== 'file' && !BUTTON_INPUT_TYPES.has(type)) || tag === 'TEXTAREA';
+      if (!isText && !editable) return fail('not_actionable:unsupported');
       const p = prepare(el);
       if (p.err) return fail(p.err);
       highlight(el);
-      const tag = el.tagName;
-      const type = (el.type || '').toLowerCase();
-      const editable = !!el.isContentEditable;
-      const isText = (tag === 'INPUT' && type !== 'checkbox' && type !== 'radio' && type !== 'file') || tag === 'TEXTAREA';
-      if (!isText && !editable) return fail('not_actionable:trusted_fill_unsupported');
       const preValue = valueOf(el);
       try { nativeFocus.call(el); } catch (e) {}
+      const p2 = recheckAfterFocus(el, checkExp);
+      if (typeof p2 === 'string') return fail(p2);
+      const type2 = (el.type || '').toLowerCase();
+      if (el.tagName === 'INPUT' && BUTTON_INPUT_TYPES.has(type2)) return fail('action_changed');
       try {
         if (isText && typeof el.setSelectionRange === 'function') {
           el.setSelectionRange(0, _str(el.value == null ? '' : el.value).length);
@@ -845,13 +1166,15 @@
         }
       } catch (e) {}
       armEvidence(el, true, preValue);
-      return { ok: true, value: { x: p.x, y: p.y, multiline: tag === 'TEXTAREA' || editable, preValue } };
-    } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
+      armTrustedGuard('type', el, checkExp, p2.localX, p2.localY);
+      return { ok: true, value: { x: p2.x, y: p2.y, multiline: tag === 'TEXTAREA' || editable, preValue } };
+    } catch (e) { disarmTrustedGuard(); return fail(_str(e && e.message ? e.message : e)); }
   }
   function click(ref, expected) {
     try {
       const el = resolve(ref);
       if (!el) return fail('stale_ref');
+      const checkExp = (expected !== undefined && expected !== null) ? expected : computeActionFacts(el);
       if (expected !== undefined && expected !== null) {
         if (!factsEqual(computeActionFacts(el), expected)) return fail('action_changed');
       }
@@ -859,6 +1182,8 @@
       if (p.err) return fail(p.err);
       highlight(el);
       try { nativeFocus.call(el); } catch (e) {}
+      const p2 = recheckAfterFocus(el, checkExp);
+      if (typeof p2 === 'string') return fail(p2);
       armEvidence(el, true);
       const r = rectOf(el);
       const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
@@ -876,23 +1201,34 @@
     try {
       const el = resolve(ref);
       if (!el) return fail('stale_ref');
+      const checkExp = (expected !== undefined && expected !== null) ? expected : computeActionFacts(el);
       if (expected !== undefined && expected !== null) {
         if (!factsEqual(computeActionFacts(el), expected)) return fail('action_changed');
       }
+      const tag = el.tagName;
+      const type = (el.type || '').toLowerCase();
+      if (tag === 'INPUT' && BUTTON_INPUT_TYPES.has(type)) return fail('not_actionable:unsupported');
+      const supported = (tag === 'INPUT' && (type === 'checkbox' || type === 'radio'))
+        || tag === 'SELECT'
+        || !!el.isContentEditable
+        || tag === 'INPUT'
+        || tag === 'TEXTAREA';
+      if (!supported) return fail('not_actionable:unsupported');
       const p = prepare(el);
       if (p.err) return fail(p.err);
       highlight(el);
-      const tag = el.tagName;
-      const type = (el.type || '').toLowerCase();
+      try { nativeFocus.call(el); } catch (e) {}
+      const p2 = recheckAfterFocus(el, checkExp);
+      if (typeof p2 === 'string') return fail(p2);
+      const type2 = (el.type || '').toLowerCase();
+      if (el.tagName === 'INPUT' && BUTTON_INPUT_TYPES.has(type2)) return fail('action_changed');
       let readback;
       if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
         const want = value === 'true';
-        try { nativeFocus.call(el); } catch (e) {}
         armEvidence(el, true);
         if (!!el.checked !== want) nativeClick.call(el);
         readback = _str(!!el.checked);
       } else if (tag === 'SELECT') {
-        try { nativeFocus.call(el); } catch (e) {}
         armEvidence(el, true);
         el.value = value;
         if ('selectedIndex' in el && el.selectedIndex < 0) { /* no such option: readback mismatch decides */ }
@@ -900,7 +1236,6 @@
         el.dispatchEvent(new Event('input', { bubbles: true }));
         readback = el.value != null ? _str(el.value) : '';
       } else if (el.isContentEditable) {
-        try { nativeFocus.call(el); } catch (e) {}
         const baselineText = el.textContent || '';
         const sel = el.ownerDocument.defaultView.getSelection();
         const range = el.ownerDocument.createRange();
@@ -909,16 +1244,13 @@
         el.ownerDocument.execCommand('insertText', false, value);
         armEvidence(el, true, baselineText);
         readback = el.textContent || '';
-      } else if (tag === 'INPUT' || tag === 'TEXTAREA') {
-        try { nativeFocus.call(el); } catch (e) {}
+      } else {
         armEvidence(el, true);
         const set = tag === 'TEXTAREA' ? nativeTextareaValueSet : nativeInputValueSet;
         if (set) set.call(el, value); else el.value = value;
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         readback = el.value != null ? _str(el.value) : '';
-      } else {
-        return fail('not_actionable:unsupported');
       }
       const focused = el.ownerDocument.activeElement === el;
       const matches = (tag === 'INPUT' && (type === 'checkbox' || type === 'radio'))
@@ -1265,7 +1597,8 @@
   }
 
   trackSecrets();
-  const api = Object.freeze({ snapshot, actionFacts, click, fill, readValue, prepareTrusted, armTrusted, trustedHit, focusTrusted, scroll, evidence, probe, extract, transcript });
+  installTrustedGuard(window);
+  const api = Object.freeze({ snapshot, actionFacts, click, fill, readValue, prepareTrusted, armTrusted, trustedHit, disarmTrusted, focusTrusted, scroll, evidence, probe, extract, transcript });
   try {
     Object.defineProperty(window, '__lume_page_driver', { value: api, writable: false, configurable: false, enumerable: true });
   } catch (e) {
