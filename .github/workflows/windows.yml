@@ -95,9 +95,10 @@ jobs:
             Write-Host "before $i $([D]::Dump($p.Id))"
             Send '^+n' 1; $w = 1; while ((FrontTitle) -notlike '*Private*' -and $w -lt 30) { Start-Sleep 1; $w++ }
             Write-Host "private $i front after ${w}s $([D]::Dump($p.Id))"
+            $np = ([regex]::Matches([D]::Dump($p.Id), 'Private;')).Count; Write-Host "$(if ($np -eq 1) {'PASS'} else {'FAIL'}) one private window: $np"
             Start-Sleep 8; Write-Host "ready $i $([D]::Dump($p.Id))"; Shot "12a-private-$i"
             Send '^l' 1; Write-Host "after ctrl+l $([D]::Dump($p.Id))"; Send 'https://example.com' 1; Shot "12b-typed-$i"; Send '{ENTER}' 6; Shot "12c-private-$i"
-            Send '^w' 5; Write-Host "after ctrl+w $([D]::Dump($p.Id))"; Shot "13-private-closed-$i"
+            Send '^w' 5; $np = ([regex]::Matches([D]::Dump($p.Id), 'Private;')).Count; Write-Host "$(if ($np -eq 0) {'PASS'} else {'FAIL'}) private window closed: $np left"; Write-Host "after ctrl+w $([D]::Dump($p.Id))"; Shot "13-private-closed-$i"
           }
           Get-ChildItem "$env:LOCALAPPDATA/lume" | Select-Object Name
           [void](Get-Process -Id $p.Id).CloseMainWindow(); Start-Sleep 5
