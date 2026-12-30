@@ -5965,11 +5965,12 @@ impl Shared {
                 if open_new_tab {
                     let _ = self.spawn_user_tab(false, "");
                 }
-                let (dropped, hub) = {
+                let (dropped, hub, was_active) = {
                     let mut state = self.0.lock().unwrap();
                     if state.model.get(id).is_none() {
                         return;
                     }
+                    let was_active = state.model.active_id() == Some(id);
                     if state.lume_page.map(|(tab, _)| tab) == Some(id) {
                         state.lume_page = None;
                         state.lume_ext_sent = None;
@@ -5981,7 +5982,7 @@ impl Shared {
                     }
                     let dropped = state.pages.remove(&id);
                     let _ = state.model.close(id);
-                    (dropped, state.bridge_hub.clone())
+                    (dropped, state.bridge_hub.clone(), was_active)
                 };
                 drop(dropped);
                 if let Some(hub) = hub {
@@ -5993,6 +5994,11 @@ impl Shared {
                     // Closing the last unpinned tab closes the window; pins remain saved.
                     self.0.lock().unwrap().close_requested = true;
                     self.mark_dirty();
+                    return;
+                }
+                if was_active && let Some(next) = self.active_id() {
+                    // The tab that takes over may be asleep; this wakes it.
+                    self.activate_tab(next);
                     return;
                 }
                 self.sync_visibility();
@@ -8191,6 +8197,7 @@ impl Shared {
                     ActiveTabContext::NewTab
                 }
                 Some(tab) => ActiveTabContext::Normal {
+                    id: tab.id,
                     title: tab.title.clone(),
                     url: tab.url.clone(),
                 },
@@ -8687,6 +8694,7 @@ impl Shared {
                 return;
             };
             let context = ActiveTabContext::Normal {
+                id: tab.id,
                 title: tab.title.clone(),
                 url: tab.url.clone(),
             };
