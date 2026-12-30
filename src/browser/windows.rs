@@ -1729,11 +1729,26 @@ mod platform {
 
     pub mod downloads {
         use super::*;
+        use crate::browser::bridge::{
+            AuditDecision, BridgeError, ConversationId, DownloadAsk, card_host, next_audit_call_id,
+        };
         use crate::browser::downloads::{
-            MAX_RUNNING, MENU_PREFIX, MENU_ROWS, Origin, Summary, effective_download_folder,
-            free_path, overall, safe_windows_name, sanitize_panel_path, shorten,
+            AgentDownload, AgentFinishDecision, AuditInfo, DownloadStartDecision, MENU_PREFIX,
+            MENU_ROWS, Origin, Summary, audit_allowed_end, audit_refusal, audit_start,
+            decide_agent_download_finish, decide_download_start, effective_download_folder,
+            free_path, next_ask_id, overall, push_ask_result, safe_windows_name,
+            sanitize_panel_path, shorten, take_ask_results,
         };
         use crate::i18n::tr;
+
+        /// Classification of a starting WebView2 download, produced briefly
+        /// under `State` lock and returned off-lock to `DownloadStarting`.
+        pub struct DownloadClassification {
+            pub origin: Origin,
+            pub hwnd: isize,
+            pub agent: Option<AgentDownload>,
+            pub tab_alive: Box<dyn Fn() -> bool>,
+        }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum DlState {
@@ -1770,7 +1785,9 @@ mod platform {
             }
         }
 
-        struct PendingAsk {
+        struct PendingSave {
+            window_id: WindowId,
+            tab_id: TabId,
             args: ICoreWebView2DownloadStartingEventArgs,
             deferral: ICoreWebView2Deferral,
             op: ICoreWebView2DownloadOperation,
@@ -1778,11 +1795,84 @@ mod platform {
             suggested: String,
             uri: String,
             private: bool,
+            completed: bool,
+        }
+
+        impl PendingSave {
+            fn complete_accepted(&mut self) {
+                self.completed = true;
+                let _ = unsafe { self.deferral.Complete() };
+                DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((self.window_id, self.tab_id)));
+                wake_loop();
+            }
+
+            fn cancel_and_complete(&mut self) {
+                if self.completed {
+                    return;
+                }
+                self.completed = true;
+                let _ = unsafe { self.args.SetCancel(true) };
+                let _ = unsafe { self.deferral.Complete() };
+                DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((self.window_id, self.tab_id)));
+                wake_loop();
+            }
+        }
+
+        impl Drop for PendingSave {
+            fn drop(&mut self) {
+                self.cancel_and_complete();
+            }
+        }
+
+        struct PendingAgentAsk {
+            ask_id: u64,
+            window_id: WindowId,
+            tab_id: TabId,
+            args: ICoreWebView2DownloadStartingEventArgs,
+            deferral: ICoreWebView2Deferral,
+            op: ICoreWebView2DownloadOperation,
+            hwnd: isize,
+            suggested: String,
+            uri: String,
+            private: bool,
+            conversation: ConversationId,
+            stops: u64,
+            pause_epoch: u64,
+            info: AuditInfo,
+            tab_alive: Box<dyn Fn() -> bool>,
+            completed: bool,
+        }
+
+        impl PendingAgentAsk {
+            fn complete_accepted(&mut self) {
+                self.completed = true;
+                let _ = unsafe { self.deferral.Complete() };
+                DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((self.window_id, self.tab_id)));
+                wake_loop();
+            }
+
+            fn cancel_and_complete(&mut self) {
+                if self.completed {
+                    return;
+                }
+                self.completed = true;
+                let _ = unsafe { self.args.SetCancel(true) };
+                let _ = unsafe { self.deferral.Complete() };
+                DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((self.window_id, self.tab_id)));
+                wake_loop();
+            }
+        }
+
+        impl Drop for PendingAgentAsk {
+            fn drop(&mut self) {
+                self.cancel_and_complete();
+            }
         }
 
         thread_local! {
             static LIST: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-            static PENDING_SAVE: RefCell<Vec<PendingAsk>> = const { RefCell::new(Vec::new()) };
+            static PENDING_SAVE: RefCell<Vec<PendingSave>> = const { RefCell::new(Vec::new()) };
+            static PENDING_AGENT: RefCell<Vec<PendingAgentAsk>> = const { RefCell::new(Vec::new()) };
             static NEXT_PRIVATE: Cell<i64> = const { Cell::new(-1) };
         }
 
@@ -1958,17 +2048,50 @@ mod platform {
             wake_loop();
         }
 
+        fn accept_deferred_download(
+            args: &ICoreWebView2DownloadStartingEventArgs,
+            op: ICoreWebView2DownloadOperation,
+            hwnd: isize,
+            suggested: &str,
+            uri: &str,
+            private: bool,
+        ) -> bool {
+            if settings_snapshot().ask_where_to_save {
+                let initial_dir = effective_download_folder();
+                let chosen = pick_save_path(hwnd, initial_dir.as_deref(), suggested)
+                    .and_then(|p| sanitize_panel_path(&p));
+                if let Some(path) = chosen
+                    && move_to_recycle_bin(&path)
+                {
+                    let hpath = HSTRING::from(path.as_path());
+                    if unsafe { args.SetResultFilePath(&hpath) }.is_ok() {
+                        register_accepted(op, path, uri, private);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if let Some(path) = place_in_folder(suggested) {
+                let hpath = HSTRING::from(path.as_path());
+                if unsafe { args.SetResultFilePath(&hpath) }.is_ok() {
+                    register_accepted(op, path, uri, private);
+                    return true;
+                }
+            }
+            false
+        }
+
         /// Attach Lume's WebView2 download handler to a page webview.
         ///
-        /// `classify` returns `Some((Origin, hwnd))` when the tab's origin is
-        /// clearly known, or `None` when unclear (e.g. tab/window gone).
-        /// Agent downloads, agent-tab downloads, and unclear-origin downloads
-        /// are refused fail-closed until 06.3-03.
+        /// `classify` returns `Some(DownloadClassification)` when the tab's
+        /// origin is clearly known, or `None` when unclear (tab/window gone).
+        /// Agent downloads hold a WebView2 deferral off-lock while waiting for
+        /// the approval card so the site sees no file until allowed.
         pub fn install(
             wv: &ICoreWebView2,
             window_id: WindowId,
             tab_id: TabId,
-            classify: Box<dyn Fn() -> Option<(Origin, isize)> + 'static>,
+            classify: Box<dyn Fn() -> Option<DownloadClassification> + 'static>,
         ) {
             let Ok(wv4) = wv.cast::<ICoreWebView2_4>() else {
                 return;
@@ -1983,25 +2106,13 @@ mod platform {
                         // Never let WebView2 show Edge's default download UI or auto-open files.
                         let _ = args.SetHandled(true);
 
-                        let Some((origin, hwnd)) = classify() else {
-                            let _ = args.SetCancel(true);
-                            DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((window_id, tab_id)));
-                            wake_loop();
-                            return Ok(());
-                        };
-
-                        // Refuse agent downloads and agent-tab downloads until 06.3-03.
-                        if origin.agent || running_count() >= MAX_RUNNING {
-                            let _ = args.SetCancel(true);
-                            DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((window_id, tab_id)));
-                            wake_loop();
-                            return Ok(());
-                        }
-
                         let op = match args.DownloadOperation() {
                             Ok(op) => op,
                             Err(_) => {
                                 let _ = args.SetCancel(true);
+                                DOWNLOAD_SETTLE_QUEUE
+                                    .with_borrow_mut(|q| q.push((window_id, tab_id)));
+                                wake_loop();
                                 return Ok(());
                             }
                         };
@@ -2013,7 +2124,7 @@ mod platform {
                                 String::new()
                             }
                         };
-                        let suggested = {
+                        let suggested_raw = {
                             let mut pw = PWSTR::null();
                             if args.ResultFilePath(&mut pw).is_ok() {
                                 let raw = take_pwstr(pw);
@@ -2025,76 +2136,299 @@ mod platform {
                                 String::new()
                             }
                         };
+                        let suggested = safe_windows_name(&suggested_raw);
+                        let host = card_host(&uri);
 
-                        DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((window_id, tab_id)));
+                        let class = classify();
+                        let tab_alive = class.as_ref().is_some_and(|c| (c.tab_alive)());
+                        let decision = decide_download_start(
+                            class.as_ref().map(|c| c.origin),
+                            tab_alive,
+                            running_count(),
+                            class.as_ref().and_then(|c| c.agent.as_ref()),
+                        );
 
-                        if settings_snapshot().ask_where_to_save {
-                            if let Ok(deferral) = args.GetDeferral() {
-                                PENDING_SAVE.with_borrow_mut(|q| {
-                                    q.push(PendingAsk {
+                        match decision {
+                            DownloadStartDecision::RefuseSilent => {
+                                let _ = args.SetCancel(true);
+                                DOWNLOAD_SETTLE_QUEUE
+                                    .with_borrow_mut(|q| q.push((window_id, tab_id)));
+                                wake_loop();
+                                Ok(())
+                            }
+                            DownloadStartDecision::RefuseAgent { decision, error } => {
+                                let _ = args.SetCancel(true);
+                                if let Some(ctx) = class.as_ref().and_then(|c| c.agent.as_ref()) {
+                                    let info = AuditInfo {
+                                        hub: ctx.hub.clone(),
+                                        tab: ctx.tab,
+                                        title: ctx.title.clone(),
+                                        host,
+                                        file_name: suggested,
+                                        agent: ctx.agent.clone(),
+                                        call_id: next_audit_call_id(),
+                                    };
+                                    audit_refusal(&info, decision, Some(&error));
+                                }
+                                DOWNLOAD_SETTLE_QUEUE
+                                    .with_borrow_mut(|q| q.push((window_id, tab_id)));
+                                wake_loop();
+                                Ok(())
+                            }
+                            DownloadStartDecision::AskAgent { conversation } => {
+                                let Some(class) = class else {
+                                    let _ = args.SetCancel(true);
+                                    return Ok(());
+                                };
+                                let Some(ctx) = class.agent else {
+                                    let _ = args.SetCancel(true);
+                                    return Ok(());
+                                };
+                                let info = AuditInfo {
+                                    hub: ctx.hub.clone(),
+                                    tab: ctx.tab,
+                                    title: ctx.title.clone(),
+                                    host: host.clone(),
+                                    file_name: suggested.clone(),
+                                    agent: ctx.agent.clone(),
+                                    call_id: next_audit_call_id(),
+                                };
+                                let Ok(deferral) = args.GetDeferral() else {
+                                    let _ = args.SetCancel(true);
+                                    audit_refusal(
+                                        &info,
+                                        AuditDecision::Refused,
+                                        Some(&BridgeError::approval_unavailable()),
+                                    );
+                                    DOWNLOAD_SETTLE_QUEUE
+                                        .with_borrow_mut(|q| q.push((window_id, tab_id)));
+                                    wake_loop();
+                                    return Ok(());
+                                };
+                                let ask_id = next_ask_id();
+                                let pause_epoch = ctx.hub.pause_epoch(conversation);
+                                let ask = DownloadAsk {
+                                    conversation,
+                                    stops: ctx.stops,
+                                    tab: ctx.tab,
+                                    title: ctx.title.clone(),
+                                    host,
+                                    file_name: suggested.clone(),
+                                };
+                                let hub = ctx.hub.clone();
+                                PENDING_AGENT.with_borrow_mut(|q| {
+                                    q.push(PendingAgentAsk {
+                                        ask_id,
+                                        window_id,
+                                        tab_id,
                                         args: args.clone(),
                                         deferral,
                                         op,
-                                        hwnd,
+                                        hwnd: class.hwnd,
                                         suggested,
                                         uri,
-                                        private: origin.private,
+                                        private: class.origin.private,
+                                        conversation,
+                                        stops: ctx.stops,
+                                        pause_epoch,
+                                        info,
+                                        tab_alive: class.tab_alive,
+                                        completed: false,
                                     });
                                 });
+                                std::thread::spawn(move || {
+                                    let result = hub.gate_wait_download(&ask);
+                                    push_ask_result(ask_id, result);
+                                    wake_loop();
+                                });
                                 wake_loop();
-                                return Ok(());
+                                Ok(())
                             }
-                            let _ = args.SetCancel(true);
-                            return Ok(());
-                        }
-
-                        match place_in_folder(&suggested) {
-                            Some(path) => {
-                                let hpath = HSTRING::from(path.as_path());
-                                if args.SetResultFilePath(&hpath).is_ok() {
-                                    register_accepted(op, path, &uri, origin.private);
-                                } else {
+                            DownloadStartDecision::AcceptUser => {
+                                let Some(class) = class else {
                                     let _ = args.SetCancel(true);
+                                    return Ok(());
+                                };
+                                if settings_snapshot().ask_where_to_save {
+                                    if let Ok(deferral) = args.GetDeferral() {
+                                        PENDING_SAVE.with_borrow_mut(|q| {
+                                            q.push(PendingSave {
+                                                window_id,
+                                                tab_id,
+                                                args: args.clone(),
+                                                deferral,
+                                                op,
+                                                hwnd: class.hwnd,
+                                                suggested,
+                                                uri,
+                                                private: class.origin.private,
+                                                completed: false,
+                                            });
+                                        });
+                                        wake_loop();
+                                        return Ok(());
+                                    }
+                                    let _ = args.SetCancel(true);
+                                    DOWNLOAD_SETTLE_QUEUE
+                                        .with_borrow_mut(|q| q.push((window_id, tab_id)));
+                                    wake_loop();
+                                    return Ok(());
                                 }
-                            }
-                            None => {
-                                let _ = args.SetCancel(true);
+
+                                DOWNLOAD_SETTLE_QUEUE
+                                    .with_borrow_mut(|q| q.push((window_id, tab_id)));
+                                match place_in_folder(&suggested) {
+                                    Some(path) => {
+                                        let hpath = HSTRING::from(path.as_path());
+                                        if args.SetResultFilePath(&hpath).is_ok() {
+                                            register_accepted(op, path, &uri, class.origin.private);
+                                        } else {
+                                            let _ = args.SetCancel(true);
+                                        }
+                                    }
+                                    None => {
+                                        let _ = args.SetCancel(true);
+                                    }
+                                }
+                                wake_loop();
+                                Ok(())
                             }
                         }
-                        Ok(())
                     })),
                     &mut token,
                 )
             };
         }
 
-        /// Process deferred "ask where to save" native dialogs off-lock on the main loop.
+        /// Process finished agent download approvals, cancel deferred asks for
+        /// closed tabs, and run deferred "ask where to save" native dialogs —
+        /// all off any `State` lock on the main loop.
         pub fn decide_ready() {
-            let pending = PENDING_SAVE.with_borrow_mut(std::mem::take);
-            for ask in pending {
-                let suggested = safe_windows_name(&ask.suggested);
-                let initial_dir = effective_download_folder();
-                let chosen = pick_save_path(ask.hwnd, initial_dir.as_deref(), &suggested)
-                    .and_then(|p| sanitize_panel_path(&p));
-                let accepted = if let Some(path) = chosen {
-                    if move_to_recycle_bin(&path) {
-                        let hpath = HSTRING::from(path.as_path());
-                        if unsafe { ask.args.SetResultFilePath(&hpath) }.is_ok() {
-                            register_accepted(ask.op, path, &ask.uri, ask.private);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+            let results = take_ask_results();
+            for (ask_id, result) in results {
+                let pending = PENDING_AGENT.with_borrow_mut(|list| {
+                    list.iter()
+                        .position(|e| e.ask_id == ask_id)
+                        .map(|i| list.remove(i))
+                });
+                let Some(mut ask) = pending else {
+                    continue;
                 };
-                if !accepted {
-                    let _ = unsafe { ask.args.SetCancel(true) };
+                let tab_alive = (ask.tab_alive)();
+                let decision = match decide_agent_download_finish(
+                    result,
+                    &ask.info.hub,
+                    ask.conversation,
+                    ask.stops,
+                    ask.pause_epoch,
+                    running_count(),
+                    tab_alive,
+                ) {
+                    AgentFinishDecision::Allow(decision) => decision,
+                    AgentFinishDecision::Refuse { decision, error } => {
+                        ask.cancel_and_complete();
+                        audit_refusal(&ask.info, decision, Some(&error));
+                        continue;
+                    }
+                };
+                if !audit_start(&ask.info, decision) {
+                    ask.cancel_and_complete();
+                    continue;
                 }
-                let _ = unsafe { ask.deferral.Complete() };
+                let ok = accept_deferred_download(
+                    &ask.args,
+                    ask.op.clone(),
+                    ask.hwnd,
+                    &ask.suggested,
+                    &ask.uri,
+                    ask.private,
+                );
+                if ok {
+                    ask.complete_accepted();
+                } else {
+                    ask.cancel_and_complete();
+                }
+                audit_allowed_end(&ask.info, decision, ok);
+            }
+
+            // If a tab closed while its approval card was still open, cancel
+            // the WebView2 deferral immediately and audit the cancellation.
+            let closed_asks = PENDING_AGENT.with_borrow_mut(|list| {
+                let mut closed = Vec::new();
+                let mut i = 0;
+                while i < list.len() {
+                    if !(list[i].tab_alive)() {
+                        closed.push(list.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                closed
+            });
+            for mut ask in closed_asks {
+                ask.cancel_and_complete();
+                audit_refusal(
+                    &ask.info,
+                    AuditDecision::Cancelled,
+                    Some(&BridgeError::user_cancelled()),
+                );
+            }
+
+            let pending = PENDING_SAVE.with_borrow_mut(std::mem::take);
+            for mut ask in pending {
+                let accepted = accept_deferred_download(
+                    &ask.args,
+                    ask.op.clone(),
+                    ask.hwnd,
+                    &ask.suggested,
+                    &ask.uri,
+                    ask.private,
+                );
+                if accepted {
+                    ask.complete_accepted();
+                } else {
+                    ask.cancel_and_complete();
+                }
+            }
+        }
+
+        /// Cancel and complete every deferred download belonging to a closing
+        /// window so WebView2 never holds a deferral past teardown.
+        pub fn cancel_for_window(window_id: WindowId) {
+            let asks = PENDING_AGENT.with_borrow_mut(|list| {
+                let mut mine = Vec::new();
+                let mut i = 0;
+                while i < list.len() {
+                    if list[i].window_id == window_id {
+                        mine.push(list.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                mine
+            });
+            for mut ask in asks {
+                ask.cancel_and_complete();
+                audit_refusal(
+                    &ask.info,
+                    AuditDecision::Cancelled,
+                    Some(&BridgeError::user_cancelled()),
+                );
+            }
+            let saves = PENDING_SAVE.with_borrow_mut(|list| {
+                let mut mine = Vec::new();
+                let mut i = 0;
+                while i < list.len() {
+                    if list[i].window_id == window_id {
+                        mine.push(list.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                mine
+            });
+            for mut save in saves {
+                save.cancel_and_complete();
             }
         }
 
@@ -2191,10 +2525,18 @@ mod platform {
         }
 
         pub fn shutdown() {
+            let pending_agent = PENDING_AGENT.with_borrow_mut(std::mem::take);
+            for mut ask in pending_agent {
+                ask.cancel_and_complete();
+                audit_refusal(
+                    &ask.info,
+                    AuditDecision::Cancelled,
+                    Some(&BridgeError::user_cancelled()),
+                );
+            }
             let pending = PENDING_SAVE.with_borrow_mut(std::mem::take);
-            for ask in pending {
-                let _ = unsafe { ask.args.SetCancel(true) };
-                let _ = unsafe { ask.deferral.Complete() };
+            for mut ask in pending {
+                ask.cancel_and_complete();
             }
             let active_ids = LIST.with_borrow(|list| {
                 list.iter()
@@ -2467,7 +2809,10 @@ mod tests {
         );
         // String value -> JSON-quoted string (matches NSJSONSerialization FragmentsAllowed).
         assert_eq!(
-            parse_cdp_eval_reply(true, r#"{"result":{"type":"string","value":"https://a.test"}}"#),
+            parse_cdp_eval_reply(
+                true,
+                r#"{"result":{"type":"string","value":"https://a.test"}}"#
+            ),
             CdpEvalOutcome::Value(r#""https://a.test""#.into())
         );
         // Boolean and number primitives.
@@ -2579,11 +2924,9 @@ mod tests {
         assert_eq!(cdp_viewport_point(50.0, 25.0, 0.0), (50.0, 25.0));
         assert_eq!(cdp_viewport_point(50.0, 25.0, f64::NAN), (50.0, 25.0));
 
-        for (zoom, expected_x, expected_y) in [
-            (0.5, 50.0, 20.0),
-            (1.0, 100.0, 40.0),
-            (1.5, 150.0, 60.0),
-        ] {
+        for (zoom, expected_x, expected_y) in
+            [(0.5, 50.0, 20.0), (1.0, 100.0, 40.0), (1.5, 150.0, 60.0)]
+        {
             let steps = cdp_click_steps(100.0, 40.0, zoom);
             assert_eq!(steps.len(), 3);
             let types: Vec<String> = steps

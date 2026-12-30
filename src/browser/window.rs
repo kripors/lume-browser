@@ -4491,23 +4491,109 @@ impl Shared {
                 id,
                 Box::new(move || {
                     let arc = weak_dl.upgrade()?;
-                    let state = arc.lock().unwrap();
-                    let tab = state.model.get(id)?;
-                    let hwnd = state.window.as_ref()?.hwnd();
-                    let agent_tab = !tab.owner.is_user();
-                    let agent_last = state
-                        .pages
-                        .get(&id)
-                        .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
-                    let driven = state.driver_shared.is_driven(id)
-                        || state.driver_pending.iter().any(|p| p.cmd.tab == id);
-                    Some((
-                        super::downloads::Origin {
+                    let (origin, hwnd, shown_in, raw) = {
+                        let state = arc.lock().unwrap();
+                        let tab = state.model.get(id)?;
+                        let hwnd = state.window.as_ref()?.hwnd();
+                        let opener = state
+                            .pages
+                            .get(&id)
+                            .filter(|p| !p.committed && !p.showing_error)
+                            .and_then(|p| p.opener);
+                        let opener_has_view = opener
+                            .and_then(|o| state.pages.get(&o))
+                            .is_some_and(|p| p.view.is_some());
+                        let shown_in = opener.filter(|_| opener_has_view).unwrap_or(id);
+                        let agent_tab = !tab.owner.is_user();
+                        let agent_last = state
+                            .pages
+                            .get(&id)
+                            .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
+                        let driven = state.driver_shared.is_driven(id)
+                            || state.driver_pending.iter().any(|p| p.cmd.tab == id);
+                        let agent = agent_tab || agent_last || driven;
+                        let origin = super::downloads::Origin {
                             private: state.kind == WindowKind::Private,
-                            agent: agent_tab || agent_last || driven,
-                        },
+                            agent,
+                        };
+                        let raw = if agent {
+                            let owner_session = match tab.owner {
+                                super::tabs::TabOwner::Agent(session) => Some(session),
+                                _ => None,
+                            };
+                            let page_conv =
+                                state.pages.get(&id).and_then(|p| p.bridge_conversation);
+                            let title = state
+                                .model
+                                .get(shown_in)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_default();
+                            let current_conv = state
+                                .acp_client
+                                .as_ref()
+                                .filter(|c| !c.is_ended())
+                                .and_then(|c| c.conversation());
+                            Some((
+                                state.bridge_hub.clone(),
+                                current_conv,
+                                owner_session,
+                                page_conv,
+                                title,
+                            ))
+                        } else {
+                            None
+                        };
+                        (origin, hwnd, shown_in, raw)
+                    };
+                    let agent = if origin.agent {
+                        match raw {
+                            Some((Some(hub), current_conv, owner_session, page_conv, title)) => {
+                                let resolved = match owner_session {
+                                    Some(session) => hub.conversation_for(session),
+                                    None => page_conv,
+                                };
+                                // Only the live conversation of this window may ask.
+                                let conversation = resolved.filter(|c| Some(*c) == current_conv);
+                                let agent_name = conversation
+                                    .map(|c| hub.agent_name(c))
+                                    .unwrap_or_else(|| Shared(arc.clone()).current_agent().1);
+                                let stops = conversation.and_then(|c| hub.stops(c)).unwrap_or(0);
+                                Some(super::downloads::AgentDownload {
+                                    hub,
+                                    conversation,
+                                    stops,
+                                    tab: shown_in,
+                                    title,
+                                    agent: agent_name,
+                                })
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let weak_alive = Arc::downgrade(&arc);
+                    let tab_alive: Box<dyn Fn() -> bool> = Box::new(move || {
+                        let Some(arc) = weak_alive.upgrade() else {
+                            return false;
+                        };
+                        let state = arc.lock().unwrap();
+                        if state.window.is_none() {
+                            return false;
+                        }
+                        let shown_ok = state.model.get(shown_in).is_some()
+                            && state.pages.get(&shown_in).is_some_and(|p| p.view.is_some());
+                        let source_ok = id == shown_in
+                            || (state.model.get(id).is_some()
+                                && state.pages.get(&id).is_some_and(|p| p.view.is_some()));
+                        shown_ok && source_ok
+                    });
+                    Some(super::windows::downloads::DownloadClassification {
+                        origin,
                         hwnd,
-                    ))
+                        agent,
+                        tab_alive,
+                    })
                 }),
             );
             let _ = size;
@@ -11528,9 +11614,7 @@ impl Shared {
                             let target = {
                                 let state = self.0.lock().unwrap();
                                 state.pages.get(&cmd.tab).and_then(|p| {
-                                    p.view
-                                        .as_ref()
-                                        .map(|v| (v.webview(), p.nav_flags.clone()))
+                                    p.view.as_ref().map(|v| (v.webview(), p.nav_flags.clone()))
                                 })
                             };
                             if let Some((wv, nav_flags)) = target {
@@ -11612,9 +11696,7 @@ impl Shared {
                     let target = {
                         let state = self.0.lock().unwrap();
                         state.pages.get(&cmd.tab).and_then(|p| {
-                            p.view
-                                .as_ref()
-                                .map(|v| (v.webview(), p.nav_flags.clone()))
+                            p.view.as_ref().map(|v| (v.webview(), p.nav_flags.clone()))
                         })
                     };
                     if let Some((wv, nav_flags)) = target {
@@ -12259,7 +12341,10 @@ impl Drop for BrowserWindow {
         #[cfg(target_os = "macos")]
         drop(self.appearance_observer.take());
         #[cfg(windows)]
-        super::windows::forget_keyboard_focus(self.window.id());
+        {
+            super::windows::downloads::cancel_for_window(self.window.id());
+            super::windows::forget_keyboard_focus(self.window.id());
+        }
         // Quit path: flush the debounced snapshot before the writer joins,
         // so relaunch sees the last state (kill -9 bound: ~1s, see session.rs).
         self.shared.flush_pending();

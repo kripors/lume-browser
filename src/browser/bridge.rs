@@ -2095,7 +2095,9 @@ impl ConversationHub {
         };
         #[cfg(target_os = "macos")]
         let file = super::downloads::safe_name(&ask.file_name);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let file = super::downloads::safe_windows_name(&ask.file_name);
+        #[cfg(not(any(target_os = "macos", windows)))]
         let file = clean_title(&ask.file_name, 60);
         let key = GateKey::Action {
             class: ActionClass::Download,
