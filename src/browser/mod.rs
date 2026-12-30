@@ -4,6 +4,7 @@ pub mod address;
 // Plan 05-03 connects the audit log to the gate and the panel.
 #[allow(dead_code)]
 pub mod audit;
+pub mod bookmarks_menu;
 pub mod bridge;
 pub mod chats;
 pub mod chrome_ipc;

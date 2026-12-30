@@ -22,6 +22,8 @@ pub enum ShortcutAction {
     ToggleAgentChat,
     ToggleTabLayout,
     ToggleBookmark,
+    ToggleBookmarksBar,
+    OpenBookmarks,
     OpenHistory,
     OpenDownloads,
     OpenSettings,
@@ -64,6 +66,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     s(ShortcutAction::ZoomOut, "Zoom Out", "⌘−"),
     s(ShortcutAction::ActualSize, "Actual Size", "⌘0"),
     s(ShortcutAction::ToggleBookmark, "Bookmark This Page", "⌘D"),
+    s(
+        ShortcutAction::ToggleBookmarksBar,
+        "Show Bookmarks Bar",
+        "⌘⇧B",
+    ),
+    s(ShortcutAction::OpenBookmarks, "Manage Bookmarks", "⌘⌥B"),
     s(ShortcutAction::OpenHistory, "History", "⌘Y"),
     s(ShortcutAction::OpenDownloads, "Downloads", "⌘⇧J"),
     s(ShortcutAction::OpenSettings, "Settings", "⌘,"),
@@ -113,9 +121,19 @@ pub fn cheat_sheet_rows() -> Vec<CheatSheetRow> {
 /// Host-side Command-key lookup. `key` is the unmodified character the
 /// host mapped from the physical key (e.g. `t`, `9`, `[`, `+`, `/`).
 /// Without the Command modifier nothing fires.
-pub fn lookup(key: char, command: bool, shift: bool) -> Option<ShortcutAction> {
+pub fn lookup(key: char, command: bool, shift: bool, alt: bool) -> Option<ShortcutAction> {
     if !command {
         return None;
+    }
+    if alt {
+        let action = match key.to_ascii_lowercase() {
+            'b' if !shift => ShortcutAction::OpenBookmarks,
+            _ => return None,
+        };
+        return SHORTCUTS
+            .iter()
+            .any(|sc| sc.action == action)
+            .then_some(action);
     }
     let action = match key.to_ascii_lowercase() {
         't' => {
@@ -142,6 +160,7 @@ pub fn lookup(key: char, command: bool, shift: bool) -> Option<ShortcutAction> {
         '-' | '_' => ShortcutAction::ZoomOut,
         '0' => ShortcutAction::ActualSize,
         'd' => ShortcutAction::ToggleBookmark,
+        'b' if shift => ShortcutAction::ToggleBookmarksBar,
         'y' => ShortcutAction::OpenHistory,
         'j' if shift => ShortcutAction::OpenDownloads,
         ',' => ShortcutAction::OpenSettings,
@@ -161,7 +180,13 @@ pub fn lookup(key: char, command: bool, shift: bool) -> Option<ShortcutAction> {
 /// Scrolling, Esc, copy and app shortcuts only look at it. `key_code` is
 /// the macOS virtual key code, `key` the character without modifiers.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn key_acts_on_page(key_code: u16, key: Option<char>, command: bool, shift: bool) -> bool {
+pub fn key_acts_on_page(
+    key_code: u16,
+    key: Option<char>,
+    command: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
     // Esc, Home, Page Up, End, Page Down, arrows.
     if matches!(key_code, 53 | 115 | 116 | 119 | 121 | 123..=126) {
         return false;
@@ -169,7 +194,8 @@ pub fn key_acts_on_page(key_code: u16, key: Option<char>, command: bool, shift: 
     match key {
         // ⌘C/⌘A copy; ⌘Q/⌘H/⌘M are the system's.
         Some(c) if command => {
-            lookup(c, true, shift).is_none() && !"caqhm".contains(c.to_ascii_lowercase())
+            lookup(c, true, shift, alt).is_none()
+                && !(!alt && "caqhm".contains(c.to_ascii_lowercase()))
         }
         _ => true,
     }
@@ -193,6 +219,8 @@ mod tests {
             ("⌘−", "Zoom Out"),
             ("⌘0", "Actual Size"),
             ("⌘D", "Bookmark This Page"),
+            ("⌘⇧B", "Show Bookmarks Bar"),
+            ("⌘⌥B", "Manage Bookmarks"),
             ("⌘Y", "History"),
             ("⌘⇧J", "Downloads"),
             ("⌘,", "Settings"),
@@ -238,63 +266,85 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_table_has_no_duplicates() {
+        let mut glyphs = std::collections::HashSet::new();
+        let mut actions = Vec::new();
+        for sc in SHORTCUTS {
+            assert!(glyphs.insert(sc.glyph), "duplicate glyph: {}", sc.glyph);
+            assert!(
+                !actions.contains(&sc.action),
+                "duplicate action: {:?}",
+                sc.action
+            );
+            actions.push(sc.action);
+        }
+    }
+
+    #[test]
     fn lookup_covers_the_table() {
         use ShortcutAction::*;
-        assert_eq!(lookup('t', true, false), Some(NewTab));
-        assert_eq!(lookup('w', true, false), Some(CloseTab));
-        assert_eq!(lookup('l', true, false), Some(FocusAddressBar));
-        assert_eq!(lookup('r', true, false), Some(Reload));
-        assert_eq!(lookup('1', true, false), Some(SwitchToTab(1)));
-        assert_eq!(lookup('9', true, false), Some(SwitchToTab(9)));
-        assert_eq!(lookup('[', true, false), Some(PreviousTab));
-        assert_eq!(lookup(']', true, false), Some(NextTab));
-        assert_eq!(lookup('+', true, true), Some(ZoomIn));
-        assert_eq!(lookup('-', true, false), Some(ZoomOut));
-        assert_eq!(lookup('0', true, false), Some(ActualSize));
-        assert_eq!(lookup('d', true, false), Some(ToggleBookmark));
-        assert_eq!(lookup('y', true, false), Some(OpenHistory));
-        assert_eq!(lookup('j', true, true), Some(OpenDownloads));
-        assert_eq!(lookup('j', true, false), None);
-        assert_eq!(lookup(',', true, false), Some(OpenSettings));
-        assert_eq!(lookup('n', true, true), Some(NewPrivateWindow));
-        assert_eq!(lookup('/', true, false), Some(ToggleCheatSheet));
-        assert_eq!(lookup('s', true, true), Some(SummarizeThisPage));
-        assert_eq!(lookup('a', true, true), Some(ToggleAgentChat));
-        assert_eq!(lookup('l', true, true), Some(ToggleTabLayout));
-        assert_eq!(lookup('s', true, false), None);
-        assert_eq!(lookup('a', true, false), None);
+        assert_eq!(lookup('t', true, false, false), Some(NewTab));
+        assert_eq!(lookup('w', true, false, false), Some(CloseTab));
+        assert_eq!(lookup('l', true, false, false), Some(FocusAddressBar));
+        assert_eq!(lookup('r', true, false, false), Some(Reload));
+        assert_eq!(lookup('1', true, false, false), Some(SwitchToTab(1)));
+        assert_eq!(lookup('9', true, false, false), Some(SwitchToTab(9)));
+        assert_eq!(lookup('[', true, false, false), Some(PreviousTab));
+        assert_eq!(lookup(']', true, false, false), Some(NextTab));
+        assert_eq!(lookup('+', true, true, false), Some(ZoomIn));
+        assert_eq!(lookup('-', true, false, false), Some(ZoomOut));
+        assert_eq!(lookup('0', true, false, false), Some(ActualSize));
+        assert_eq!(lookup('d', true, false, false), Some(ToggleBookmark));
+        assert_eq!(lookup('b', true, true, false), Some(ToggleBookmarksBar));
+        assert_eq!(lookup('b', true, false, true), Some(OpenBookmarks));
+        assert_eq!(lookup('b', true, false, false), None);
+        assert_eq!(lookup('b', true, true, true), None);
+        assert_eq!(lookup('y', true, false, false), Some(OpenHistory));
+        assert_eq!(lookup('j', true, true, false), Some(OpenDownloads));
+        assert_eq!(lookup('j', true, false, false), None);
+        assert_eq!(lookup(',', true, false, false), Some(OpenSettings));
+        assert_eq!(lookup('n', true, true, false), Some(NewPrivateWindow));
+        assert_eq!(lookup('/', true, false, false), Some(ToggleCheatSheet));
+        assert_eq!(lookup('s', true, true, false), Some(SummarizeThisPage));
+        assert_eq!(lookup('a', true, true, false), Some(ToggleAgentChat));
+        assert_eq!(lookup('l', true, true, false), Some(ToggleTabLayout));
+        assert_eq!(lookup('s', true, false, false), None);
+        assert_eq!(lookup('a', true, false, false), None);
     }
 
     #[test]
     fn typing_and_pasting_act_on_the_page_but_looking_does_not() {
-        for (code, key, command, shift, acts) in [
-            (0, Some('a'), false, false, true),
-            (36, Some('\r'), false, false, true),
-            (9, Some('v'), true, false, true),
-            (7, Some('x'), true, false, true),
-            (36, Some('\r'), true, false, true),
-            (0, None, false, false, true), // dead key
-            (8, Some('c'), true, false, false),
-            (18, Some('1'), true, false, false),
-            (13, Some('w'), true, false, false),
-            (12, Some('Q'), true, true, false),
-            (125, Some('\u{f701}'), false, false, false),
-            (121, None, false, false, false),
-            (53, Some('\u{1b}'), false, false, false),
+        for (code, key, command, shift, alt, acts) in [
+            (0, Some('a'), false, false, false, true),
+            (36, Some('\r'), false, false, false, true),
+            (9, Some('v'), true, false, false, true),
+            (7, Some('x'), true, false, false, true),
+            (36, Some('\r'), true, false, false, true),
+            (0, None, false, false, false, true), // dead key
+            (8, Some('c'), true, false, false, false),
+            (18, Some('1'), true, false, false, false),
+            (13, Some('w'), true, false, false, false),
+            (12, Some('Q'), true, true, false, false),
+            (11, Some('b'), true, true, false, false),
+            (11, Some('b'), true, false, true, false),
+            (125, Some('\u{f701}'), false, false, false, false),
+            (121, None, false, false, false, false),
+            (53, Some('\u{1b}'), false, false, false, false),
         ] {
             assert_eq!(
-                key_acts_on_page(code, key, command, shift),
+                key_acts_on_page(code, key, command, shift, alt),
                 acts,
-                "code {code} key {key:?} command {command}"
+                "code {code} key {key:?} command {command} shift {shift} alt {alt}"
             );
         }
     }
 
     #[test]
     fn lookup_requires_command_and_ignores_unknown() {
-        assert_eq!(lookup('t', false, false), None);
-        assert_eq!(lookup('9', false, false), None);
-        assert_eq!(lookup('x', true, false), None);
-        assert_eq!(lookup('n', true, false), None);
+        assert_eq!(lookup('t', false, false, false), None);
+        assert_eq!(lookup('9', false, false, false), None);
+        assert_eq!(lookup('x', true, false, false), None);
+        assert_eq!(lookup('n', true, false, false), None);
+        assert_eq!(lookup('t', true, false, true), None);
     }
 }

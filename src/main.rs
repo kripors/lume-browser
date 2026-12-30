@@ -14,6 +14,10 @@ use tao::keyboard::{KeyCode, ModifiersState};
 const MENU_CHEAT_SHEET: &str = "lume-cheat-sheet";
 // muda checkable item id for View > Tabs on the side (⌘⇧L).
 const MENU_TAB_LAYOUT: &str = "lume-tab-layout";
+// muda item ids for the Bookmarks submenu.
+const MENU_BOOKMARK_PAGE: &str = "lume-bookmark-page";
+const MENU_BOOKMARKS_BAR: &str = "lume-bookmarks-bar";
+const MENU_MANAGE_BOOKMARKS: &str = "lume-manage-bookmarks";
 // muda checkable item id for the D-09 external-access toggle.
 const MENU_EXTERNAL_ACCESS: &str = "lume-external-access";
 #[cfg(target_os = "macos")]
@@ -50,6 +54,8 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
         ShortcutAction::ZoomOut => (Modifiers::META, Code::Minus),
         ShortcutAction::ActualSize => (Modifiers::META, Code::Digit0),
         ShortcutAction::ToggleBookmark => (Modifiers::META, Code::KeyD),
+        ShortcutAction::ToggleBookmarksBar => (Modifiers::META | Modifiers::SHIFT, Code::KeyB),
+        ShortcutAction::OpenBookmarks => (Modifiers::META | Modifiers::ALT, Code::KeyB),
         ShortcutAction::OpenHistory => (Modifiers::META, Code::KeyY),
         ShortcutAction::OpenDownloads => (Modifiers::META | Modifiers::SHIFT, Code::KeyJ),
         ShortcutAction::OpenSettings => (Modifiers::META, Code::Comma),
@@ -67,6 +73,7 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
 /// and its activation routes through the same toggle path.
 fn build_menu() -> (
     muda::Menu,
+    muda::CheckMenuItem,
     muda::CheckMenuItem,
     muda::CheckMenuItem,
     Vec<muda::CheckMenuItem>,
@@ -122,10 +129,41 @@ fn build_menu() -> (
         .expect("view submenu items are valid");
     let _ = menu.append(&view);
 
+    let bookmark_page = muda::MenuItem::with_id(
+        MENU_BOOKMARK_PAGE,
+        tr("Bookmark This Page"),
+        true,
+        Some(accelerator(ShortcutAction::ToggleBookmark)),
+    );
+    let bookmarks_bar = muda::CheckMenuItem::with_id(
+        MENU_BOOKMARKS_BAR,
+        tr("Show Bookmarks Bar"),
+        true,
+        browser::window::bookmarks_bar_enabled(),
+        Some(accelerator(ShortcutAction::ToggleBookmarksBar)),
+    );
+    let manage_bookmarks = muda::MenuItem::with_id(
+        MENU_MANAGE_BOOKMARKS,
+        tr("Manage Bookmarks"),
+        true,
+        Some(accelerator(ShortcutAction::OpenBookmarks)),
+    );
+    let bookmarks_menu = muda::Submenu::with_items(
+        tr("Bookmarks"),
+        true,
+        &[&bookmark_page, &bookmarks_bar, &manage_bookmarks],
+    )
+    .expect("bookmarks submenu items are valid");
+    let _ = menu.append(&bookmarks_menu);
+
     let tabs_menu = muda::Submenu::new(tr("Tabs"), true);
     for (i, sc) in SHORTCUTS.iter().enumerate() {
         let label = match sc.action {
-            ShortcutAction::ToggleCheatSheet | ShortcutAction::ToggleTabLayout => continue,
+            ShortcutAction::ToggleCheatSheet
+            | ShortcutAction::ToggleTabLayout
+            | ShortcutAction::ToggleBookmark
+            | ShortcutAction::ToggleBookmarksBar
+            | ShortcutAction::OpenBookmarks => continue,
             ShortcutAction::SwitchToTab(n) => trf("Tab {n}", &[("n", &n.to_string())]),
             _ => tr(sc.label).to_string(),
         };
@@ -165,7 +203,7 @@ fn build_menu() -> (
 
     #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
-    (menu, external, tab_layout, extension_items)
+    (menu, external, tab_layout, bookmarks_bar, extension_items)
 }
 
 /// Map a tao physical key to the unmodified character `shortcuts::lookup`
@@ -178,6 +216,7 @@ fn shortcut_key(code: KeyCode, shift: bool) -> Option<char> {
         KeyCode::KeyR => 'r',
         KeyCode::KeyN => 'n',
         KeyCode::KeyD => 'd',
+        KeyCode::KeyB => 'b',
         KeyCode::KeyY => 'y',
         KeyCode::KeyJ => 'j',
         KeyCode::Comma => ',',
@@ -285,7 +324,7 @@ fn main() -> Result<()> {
     browser::window::init_settings();
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    let (_menu, external_item, tab_layout_item, extension_items) = build_menu();
+    let (_menu, external_item, tab_layout_item, bookmarks_bar_item, extension_items) = build_menu();
     // Sheet answers land here and are applied on the main loop.
     let (confirm_tx, confirm_rx) = std::sync::mpsc::channel::<bool>();
     // Debug-only headless flip: a thread mirrors
@@ -596,8 +635,9 @@ fn main() -> Result<()> {
                 // a shortcut. Fires even with a page text field focused.
                 if modifiers.super_key() || modifiers.control_key() {
                     let shift = modifiers.shift_key();
+                    let alt = modifiers.alt_key();
                     if let Some(ch) = shortcut_key(key.physical_key, shift)
-                        && let Some(action) = lookup(ch, true, shift)
+                        && let Some(action) = lookup(ch, true, shift, alt)
                     {
                         // ⌘⇧N needs the event-loop target to build a whole
                         // new tao window; every other action is scoped to
@@ -649,6 +689,34 @@ fn main() -> Result<()> {
                         continue;
                     }
                     #[cfg(target_os = "macos")]
+                    if let Some(what) = ev.id.0.strip_prefix(browser::bookmarks_menu::MENU_PREFIX) {
+                        let target = browser::bookmarks_menu::take_target_window()
+                            .and_then(|id| by_id(&windows, id))
+                            .and_then(|idx| windows.get(idx))
+                            .or_else(|| windows.iter().find(|w| w.is_focused()))
+                            .or_else(|| windows.last());
+                        if let (Some(win), Some(action)) =
+                            (target, browser::bookmarks_menu::parse_menu_action(what))
+                        {
+                            match action {
+                                browser::bookmarks_menu::BookmarkMenuAction::Open(id) => {
+                                    let new_tab = browser::bookmarks_menu::command_key_held();
+                                    win.open_bookmark_by_id(id, new_tab);
+                                }
+                                browser::bookmarks_menu::BookmarkMenuAction::OpenNewTab(id) => {
+                                    win.open_bookmark_by_id(id, true);
+                                }
+                                browser::bookmarks_menu::BookmarkMenuAction::Delete(id) => {
+                                    win.delete_bookmark_by_id(id);
+                                }
+                                browser::bookmarks_menu::BookmarkMenuAction::Manage => {
+                                    win.execute_action(ShortcutAction::OpenBookmarks);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    #[cfg(target_os = "macos")]
                     if let Some(what) = ev.id.0.strip_prefix(browser::downloads::MENU_PREFIX) {
                         if what == "all:0" {
                             if let Some(win) = windows
@@ -689,6 +757,12 @@ fn main() -> Result<()> {
                         Some(ShortcutAction::ToggleCheatSheet)
                     } else if ev.id.0 == MENU_TAB_LAYOUT {
                         Some(ShortcutAction::ToggleTabLayout)
+                    } else if ev.id.0 == MENU_BOOKMARK_PAGE {
+                        Some(ShortcutAction::ToggleBookmark)
+                    } else if ev.id.0 == MENU_BOOKMARKS_BAR {
+                        Some(ShortcutAction::ToggleBookmarksBar)
+                    } else if ev.id.0 == MENU_MANAGE_BOOKMARKS {
+                        Some(ShortcutAction::OpenBookmarks)
                     } else {
                         ev.id
                             .0
@@ -777,6 +851,10 @@ fn main() -> Result<()> {
                     // Clicking the item flips its own mark, so compare with that.
                     if is_side != tab_layout_item.is_checked() {
                         tab_layout_item.set_checked(is_side);
+                    }
+                    let bar_on = browser::window::bookmarks_bar_enabled();
+                    if bar_on != bookmarks_bar_item.is_checked() {
+                        bookmarks_bar_item.set_checked(bar_on);
                     }
                 }
             }
