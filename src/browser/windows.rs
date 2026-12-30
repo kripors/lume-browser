@@ -111,7 +111,7 @@ mod platform {
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
 
     use anyhow::Result;
@@ -945,9 +945,37 @@ mod platform {
     pub struct PageNavFlags {
         loading: AtomicBool,
         failed: AtomicBool,
+        /// WebView2 id of the newest navigation.
+        latest: AtomicU64,
+        /// The newest navigation shows Lume's own text, not a site.
+        own_text: AtomicBool,
     }
 
     impl PageNavFlags {
+        pub fn started(&self, id: u64, uri: &str) {
+            self.latest.store(id, Ordering::Release);
+            self.own_text.store(
+                uri.starts_with("data:") || uri.starts_with("about:"),
+                Ordering::Release,
+            );
+            self.loading.store(true, Ordering::Release);
+            self.failed.store(false, Ordering::Release);
+        }
+
+        /// False when another load took over: every tab starts with the "New
+        /// Tab" text, and waking it cancels that text, not the site.
+        pub fn completed(&self, id: u64, ok: bool, failed: bool) -> bool {
+            if id != self.latest.load(Ordering::Acquire)
+                || (!ok && self.own_text.load(Ordering::Acquire))
+            {
+                return false;
+            }
+            self.loading.store(false, Ordering::Release);
+            if failed {
+                self.failed.store(true, Ordering::Release);
+            }
+            true
+        }
         pub fn is_loading(&self) -> bool {
             self.loading.load(Ordering::Acquire)
         }
@@ -976,9 +1004,15 @@ mod platform {
         let nav_start = nav.clone();
         let _ = unsafe {
             wv.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
-                    nav_start.loading.store(true, Ordering::Release);
-                    nav_start.failed.store(false, Ordering::Release);
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut id = 0u64;
+                    let _ = args.NavigationId(&mut id);
+                    let mut uri = PWSTR::null();
+                    let _ = args.Uri(&mut uri);
+                    nav_start.started(id, &take_pwstr(uri));
                     Ok(())
                 })),
                 &mut token,
@@ -989,8 +1023,9 @@ mod platform {
         let _ = unsafe {
             wv.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                    nav_done.loading.store(false, Ordering::Release);
                     if let Some(args) = args {
+                        let mut id = 0u64;
+                        let _ = args.NavigationId(&mut id);
                         let mut ok = BOOL(0);
                         let _ = args.IsSuccess(&mut ok);
                         let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
@@ -1002,11 +1037,12 @@ mod platform {
                         {
                             let _ = args2.HttpStatusCode(&mut http);
                         }
-                        if !ok.as_bool()
+                        let ok = ok.as_bool();
+                        let failed = !ok
                             && http == 0
-                            && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
-                        {
-                            nav_done.failed.store(true, Ordering::Release);
+                            && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
+                        if !nav_done.completed(id, ok, failed) {
+                            return Ok(());
                         }
                     }
                     finished();
@@ -1732,6 +1768,26 @@ pub use platform::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_navigation_never_shows_the_error_page() {
+        let nav = PageNavFlags::default();
+        // Waking a tab: the "New Tab" text is cancelled by the site's load,
+        // whichever of the two events comes first.
+        nav.started(1, "data:text/html;charset=utf-8;base64,PGgxPg==");
+        assert!(!nav.completed(1, false, true));
+        nav.started(2, "https://example.com/");
+        assert!(!nav.completed(1, false, true));
+        assert!(nav.is_loading() && !nav.take_failed());
+        assert!(nav.completed(2, true, false));
+        assert!(!nav.is_loading() && !nav.take_failed());
+
+        // A real failure of the newest load still counts, once.
+        nav.started(3, "https://nope.invalid/");
+        assert!(nav.completed(3, false, true));
+        assert!(nav.take_failed() && !nav.take_failed());
+    }
 
     fn phys(r: Rect) -> (i32, i32, i32, i32) {
         let p = r.position.to_physical::<i32>(1.0);

@@ -8385,7 +8385,8 @@ mod tests {
             1,
             json!({"id": 1, "tool": "snapshot", "args": {"tab": 82}}),
         );
-        std::thread::sleep(Duration::from_millis(25));
+        // The call must be waiting before the clock moves; CI Macs are slow.
+        std::thread::sleep(Duration::from_millis(500));
         advance(&now, PAUSE_WAIT_LIMIT);
         hub.gate_tick(conv);
         let v = h_exp.join().unwrap();
@@ -8393,7 +8394,7 @@ mod tests {
 
         // 2) Stop while paused releases waiters at once and clears pause.
         let h_stop = spawn_click(&fake, &hub, 1, 82);
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(500));
         hub.clear_turn_on_stop(conv);
         assert!(!hub.is_paused(conv), "Stop clears pause");
         assert_eq!(h_stop.join().unwrap()["error"]["code"], "user_cancelled");
@@ -8409,7 +8410,7 @@ mod tests {
             1,
             json!({"id": 2, "tool": "snapshot", "args": {"tab": 82}}),
         );
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(500));
         hub.end_turn(conv, 2);
         assert!(!hub.is_paused(conv), "end_turn clears pause");
         assert_eq!(h_end.join().unwrap()["error"]["code"], "user_cancelled");
