@@ -15,8 +15,14 @@ pub mod context_menu;
 pub mod driver;
 #[cfg(target_os = "macos")]
 pub mod extensions;
+// Plan 06-04 connects it to the window.
+#[allow(dead_code)]
+pub mod library;
 pub mod panel_ipc;
 pub mod session;
+// Plan 06-04 connects it to the window.
+#[allow(dead_code)]
+pub mod settings;
 pub mod shortcuts;
 pub mod sleep;
 pub mod tabs;
