@@ -15,11 +15,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --bins --locked
-      - name: Pack Lume folder and zip
+      - name: Pack Lume folder
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $dir = 'Lume'
+          $dir = 'out/Lume'
           if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
           New-Item -ItemType Directory -Path $dir | Out-Null
           $files = @(
@@ -44,14 +44,9 @@ jobs:
             $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
             Write-Host ("{0}: {1} bytes, SHA-256 {2}" -f $f.Dst, $item.Length, $hash)
           }
-          $zip = 'Lume-windows-x64.zip'
-          if (Test-Path $zip) { Remove-Item -Force $zip }
-          Compress-Archive -Path $dir -DestinationPath $zip
-          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) {
-            throw "Missing zip: $zip"
-          }
       - uses: actions/upload-artifact@v4
         with:
           name: Lume-windows-x64
-          path: Lume-windows-x64.zip
+          # GitHub zips this itself; the archive holds one Lume folder.
+          path: out
           if-no-files-found: error
