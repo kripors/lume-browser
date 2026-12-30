@@ -1,18 +1,29 @@
 use url::{Host, Url};
 
-const SEARCH_BASE: &str = "https://duckduckgo.com/";
+pub const GOOGLE_SEARCH: &str = "https://www.google.com/search";
 
-fn search_url(input: &str) -> String {
-    Url::parse_with_params(SEARCH_BASE, [("q", input)])
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| SEARCH_BASE.to_string())
+fn search_base(engine: &str) -> &'static str {
+    match engine {
+        "duckduckgo" => "https://duckduckgo.com/",
+        "bing" => "https://www.bing.com/search",
+        "brave" => "https://search.brave.com/search",
+        _ => GOOGLE_SEARCH,
+    }
 }
 
-/// D-10: scheme / localhost / IP / dotted host => URL; otherwise DuckDuckGo search.
-pub fn resolve_input(input: &str) -> String {
+fn search_url(input: &str, engine: &str) -> String {
+    let base = search_base(engine);
+    Url::parse_with_params(base, [("q", input)])
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| base.to_string())
+}
+
+/// D-10: scheme / localhost / IP / dotted host => URL; otherwise the chosen
+/// search engine (Google by default).
+pub fn resolve_input_with(input: &str, engine: &str) -> String {
     let input = input.trim();
     if input.is_empty() || input.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return search_url(input);
+        return search_url(input, engine);
     }
 
     let lower = input.to_ascii_lowercase();
@@ -22,10 +33,10 @@ pub fn resolve_input(input: &str) -> String {
         {
             return url.to_string();
         }
-        return search_url(input);
+        return search_url(input, engine);
     }
     if input.contains("://") {
-        return search_url(input);
+        return search_url(input, engine);
     }
 
     // Scheme-less candidate: let the url crate parse `https://{input}`.
@@ -44,7 +55,13 @@ pub fn resolve_input(input: &str) -> String {
             return url.to_string();
         }
     }
-    search_url(input)
+    search_url(input, engine)
+}
+
+/// Default search engine (Google), kept for callers without settings.
+#[allow(dead_code)]
+pub fn resolve_input(input: &str) -> String {
+    resolve_input_with(input, "google")
 }
 
 /// D-11: unfocused display strips `https://` and a leading `www.`.
@@ -113,7 +130,10 @@ mod tests {
             "",
         ] {
             let out = resolve_input(input);
-            assert!(out.starts_with(SEARCH_BASE), "{input} -> {out}");
+            assert!(
+                out.starts_with("https://www.google.com/search"),
+                "{input} -> {out}"
+            );
             assert_eq!(
                 search_query(&out).as_deref(),
                 Some(input.trim()),
@@ -124,6 +144,31 @@ mod tests {
         let out = resolve_input("a&b=c d");
         assert_eq!(search_query(&out).as_deref(), Some("a&b=c d"));
         assert!(Url::parse(&out).unwrap().query() == Some("q=a%26b%3Dc+d"));
+    }
+
+    #[test]
+    fn four_search_engines_with_special_characters() {
+        for (engine, base) in [
+            ("google", "https://www.google.com/search"),
+            ("duckduckgo", "https://duckduckgo.com/"),
+            ("bing", "https://www.bing.com/search"),
+            ("brave", "https://search.brave.com/search"),
+            ("unknown", "https://www.google.com/search"),
+        ] {
+            let input = "a&b=c d?ç #";
+            let out = resolve_input_with(input, engine);
+            assert!(out.starts_with(base), "{engine}: {out}");
+            assert_eq!(
+                search_query(&out).as_deref(),
+                Some(input),
+                "{engine}: {out}"
+            );
+            assert!(!out.contains("a&b"), "{engine}: {out}");
+            assert_eq!(
+                resolve_input_with("example.com/x", engine),
+                "https://example.com/x"
+            );
+        }
     }
 
     #[test]

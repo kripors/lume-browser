@@ -276,21 +276,11 @@ const PT: &[(&str, &str)] = &[
         "Modelo rápido antigo para tarefas simples.",
     ),
     (
-        "Stop the current reply before switching agent",
-        "Pare a resposta atual antes de trocar de agente",
-    ),
-    (
         "New conversation — wait for the current reply to finish",
         "Nova conversa: espere a resposta atual terminar",
     ),
     ("Close agent chat", "Fechar chat com o agente"),
     ("Close agent chat (Esc)", "Fechar chat com o agente (Esc)"),
-    (
-        "Start a new conversation with {agent}? The current conversation will end.",
-        "Começar uma nova conversa com {agent}? A conversa atual será encerrada.",
-    ),
-    ("Start new conversation", "Começar nova conversa"),
-    ("Keep {agent}", "Continuar com {agent}"),
     // Chat: messages
     ("Conversation", "Conversa"),
     ("Chat with {agent}", "Converse com {agent}"),
@@ -732,6 +722,18 @@ const PT: &[(&str, &str)] = &[
         "Não foi possível importar do Comet: {error}",
     ),
     ("Remove site", "Remover site"),
+    (
+        "Changes the next new conversation.",
+        "Vale para a próxima conversa nova.",
+    ),
+    (
+        "Applies to pages opened after the change.",
+        "Vale para páginas abertas depois da mudança.",
+    ),
+    (
+        "Extensions use their own data. Clearing site data does not sign you out of them.",
+        "As extensões usam dados próprios. Limpar dados de sites não desconecta você delas.",
+    ),
     ("Bookmark This Page", "Favoritar Esta Página"),
     ("Bookmark this page", "Favoritar esta página"),
     ("Bookmark this page (⌘D)", "Favoritar esta página (⌘D)"),

@@ -75,15 +75,6 @@ pub enum PanelCommand {
     ResizePanel {
         width: f64,
     },
-    /// Agent picker changed (host decides silent switch vs the
-    /// switch warning bar; the picker is not authoritative).
-    PickAgent {
-        id: String,
-        /// Picked on the start view, where no conversation is on screen:
-        /// nothing to warn about.
-        #[serde(default)]
-        fresh: bool,
-    },
     /// The model list was opened and nothing is known yet: the host
     /// starts the agent to ask it and answers with `Models`.
     ListModels,
@@ -91,11 +82,10 @@ pub enum PanelCommand {
     PickModel {
         value: String,
     },
-    /// Warning-bar confirmation: end the current agent process
-    /// group and start the picked agent's conversation.
-    ConfirmSwitch,
-    /// Warning-bar cancel (Keep button or Esc): keep the conversation.
-    CancelSwitch,
+    /// Open the Lume Settings page, optionally at a known anchor.
+    OpenSettings {
+        section: String,
+    },
 }
 
 /// One picker option, rendered from the host's AgentDef registry.
@@ -271,13 +261,10 @@ pub enum PanelEvent {
         name: String,
         options: Option<Vec<crate::acp::client::ModelItem>>,
     },
-    /// Inline switch warning: the conversation has messages, so the
-    /// switch needs confirmation before anything ends.
-    SwitchWarning {
-        from_id: String,
-        to_id: String,
-        from_name: String,
-        to_name: String,
+    /// Interface color theme and new-tab wallpaper.
+    Appearance {
+        color_theme: String,
+        wallpaper: String,
     },
 }
 
@@ -315,6 +302,16 @@ mod tests {
         assert_eq!(
             parse_panel_command(r#"{"type":"stop"}"#),
             Some(PanelCommand::Stop)
+        );
+        assert_eq!(
+            parse_panel_command(r#"{"type":"open_settings","section":"agent"}"#),
+            Some(PanelCommand::OpenSettings {
+                section: "agent".into()
+            })
+        );
+        assert_eq!(
+            parse_panel_command(r#"{"type":"pick_agent","id":"codex"}"#),
+            None
         );
         let wire = serde_json::to_string(&PanelEvent::TurnStopped { killed: true }).unwrap();
         assert_eq!(wire, r#"{"type":"turn_stopped","killed":true}"#);

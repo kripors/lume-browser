@@ -51,6 +51,8 @@ pub enum ClearWhat {
     History,
     Cookies,
     Cache,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +63,8 @@ pub enum ClearPeriod {
     Week,
     Month,
     All,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Page -> host commands.
@@ -168,6 +172,12 @@ pub struct AgentItem {
 pub enum PageEvent {
     Section {
         name: Section,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<String>,
+    },
+    Appearance {
+        color_theme: String,
+        wallpaper: String,
     },
     History {
         query: String,
@@ -310,6 +320,24 @@ mod tests {
     }
 
     #[test]
+    fn unknown_clear_values_parse_as_unknown_for_ok_false() {
+        assert_eq!(
+            parse_command(r#"{"type":"clear_data","what":["history","weird"],"period":"all"}"#),
+            Some(PageCommand::ClearData {
+                what: vec![ClearWhat::History, ClearWhat::Unknown],
+                period: ClearPeriod::All,
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"clear_data","what":["cache"],"period":"decade"}"#),
+            Some(PageCommand::ClearData {
+                what: vec![ClearWhat::Cache],
+                period: ClearPeriod::Unknown,
+            })
+        );
+    }
+
+    #[test]
     fn unknown_types_wrong_fields_and_extra_fields_rejected() {
         for body in [
             r#"{"type":"__pwned"}"#,
@@ -320,7 +348,6 @@ mod tests {
             r#"{"type":"open","url":"https://x/","new_tab":true,"extra":1}"#,
             r#"{"type":"bookmark_move","id":1,"parent":null,"index":"0"}"#,
             r#"{"type":"download_action","id":1,"action":"delete"}"#,
-            r#"{"type":"clear_data","what":["bookmarks"],"period":"all"}"#,
             "not json",
             "",
         ] {
@@ -332,9 +359,28 @@ mod tests {
     fn events_have_contract_shapes() {
         let json = serde_json::to_string(&PageEvent::Section {
             name: Section::Bookmarks,
+            anchor: None,
         })
         .unwrap();
         assert_eq!(json, r#"{"type":"section","name":"bookmarks"}"#);
+        let json = serde_json::to_string(&PageEvent::Section {
+            name: Section::Settings,
+            anchor: Some("agent".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"section","name":"settings","anchor":"agent"}"#
+        );
+        let json = serde_json::to_string(&PageEvent::Appearance {
+            color_theme: "forest".into(),
+            wallpaper: "mist".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"appearance","color_theme":"forest","wallpaper":"mist"}"#
+        );
         let json = serde_json::to_string(&PageEvent::HistoryChanged).unwrap();
         assert_eq!(json, r#"{"type":"history_changed"}"#);
         let json = serde_json::to_string(&PageEvent::ImportDone {

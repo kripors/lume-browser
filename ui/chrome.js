@@ -73,6 +73,13 @@ function applyPanelWaiting() {
     chatBtn.title = tr(panelWaiting ? "Agent chat: waiting for your answer (⌘⇧A)" : "Agent chat (⌘⇧A)");
   }
 }
+const COLOR_THEMES = new Set(["lume", "graphite", "forest", "sunset", "rose"]);
+function applyAppearance(event) {
+  const color = typeof event.color_theme === "string" && COLOR_THEMES.has(event.color_theme)
+    ? event.color_theme
+    : "lume";
+  document.documentElement.dataset.color = color;
+}
 function applyPrivate(isPrivate) {
   document.body.classList.toggle("private", !!isPrivate);
   if (privatePill) privatePill.hidden = !isPrivate;
@@ -486,6 +493,9 @@ window.__lume_receive = (event) => {
     }
     case "summarize_state":
       applySummarizeState(!!event.enabled, event.reason || null);
+      break;
+    case "appearance":
+      applyAppearance(event);
       break;
   }
 };

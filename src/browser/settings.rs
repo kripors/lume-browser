@@ -1,7 +1,7 @@
 //! User settings, stored as one JSON object. Each key is validated on its
 //! own, so a broken value never takes the other settings down with it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use url::{Host, Url};
@@ -242,6 +242,48 @@ pub fn load(path: &Path) -> Settings {
         .unwrap_or_default()
 }
 
+/// Load `settings_path`, or move the old `layout.txt` and blocker exception
+/// list into it once. Old files are removed only after the new file was
+/// written; if writing fails they stay for the next try.
+pub fn load_or_migrate(
+    settings_path: &Path,
+    legacy_layout: &Path,
+    legacy_adblock_off: &Path,
+) -> Settings {
+    if settings_path.exists() {
+        return load(settings_path);
+    }
+    let mut settings = Settings::default();
+    match std::fs::read_to_string(legacy_layout) {
+        Ok(text) => settings.tabs_side = text.trim() == "side",
+        Err(_) => settings.tabs_side = false,
+    }
+    let mut sites = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(legacy_adblock_off) {
+        for line in text.lines() {
+            if let Some(site) = site(line) {
+                sites.push(site);
+            }
+        }
+    }
+    sites.sort();
+    sites.dedup();
+    sites.truncate(MAX_SITES);
+    settings.ads_allowed_sites = sites;
+    match save(settings_path, &settings) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(legacy_layout);
+            let _ = std::fs::remove_file(legacy_adblock_off);
+        }
+        Err(e) => tracing::warn!("settings not saved after moving old files: {e}"),
+    }
+    settings
+}
+
+fn legacy_paths(dir: &Path) -> (PathBuf, PathBuf) {
+    (dir.join("layout.txt"), dir.join("adblock").join("off.txt"))
+}
+
 /// Write a temporary file next to the target, then rename it over the target.
 pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -445,5 +487,72 @@ mod tests {
         ] {
             assert_eq!(site(bad), None, "input={bad}");
         }
+    }
+    #[test]
+    fn old_layout_and_adblock_files_move_into_settings_once() {
+        let dir = std::env::temp_dir().join(format!("lume-settings-mig-{}", uuid::Uuid::new_v4()));
+        let (layout, off) = legacy_paths(&dir);
+        std::fs::create_dir_all(off.parent().unwrap()).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&layout, "side\n").unwrap();
+        std::fs::write(&off, "example.com\nbad site\nsub.example.org\n").unwrap();
+        let s = load_or_migrate(&path, &layout, &off);
+        assert!(s.tabs_side);
+        assert_eq!(
+            s.ads_allowed_sites,
+            vec!["example.com".to_string(), "sub.example.org".to_string()]
+        );
+        assert!(path.exists());
+        assert!(!layout.exists());
+        assert!(!off.exists());
+        // Recreated old files are not read again.
+        std::fs::write(&layout, "top\n").unwrap();
+        std::fs::write(&off, "other.example\n").unwrap();
+        let s2 = load_or_migrate(&path, &layout, &off);
+        assert!(s2.tabs_side);
+        assert_eq!(s2.ads_allowed_sites, s.ads_allowed_sites);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_files_stay_when_settings_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("lume-settings-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (layout, off) = legacy_paths(&dir);
+        std::fs::create_dir_all(off.parent().unwrap()).unwrap();
+        std::fs::write(&layout, "side\n").unwrap();
+        std::fs::write(&off, "example.com\n").unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("settings.json");
+        let s = load_or_migrate(&path, &layout, &off);
+        assert!(s.tabs_side);
+        assert_eq!(s.ads_allowed_sites, vec!["example.com".to_string()]);
+        assert!(layout.exists());
+        assert!(off.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn broken_or_old_settings_file_gives_defaults_per_key() {
+        let dir = std::env::temp_dir().join(format!("lume-settings-old-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (layout, off) = legacy_paths(&dir);
+        std::fs::create_dir_all(off.parent().unwrap()).unwrap();
+        std::fs::write(&layout, "side\n").unwrap();
+        std::fs::write(&off, "example.com\n").unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ broken").unwrap();
+        let s = load_or_migrate(&path, &layout, &off);
+        assert_eq!(s, Settings::default());
+        // Old files were not read when settings.json exists, even broken.
+        assert!(layout.exists());
+        std::fs::write(&path, r#"{"theme":"dark","reopen_tabs":false}"#).unwrap();
+        let s = load_or_migrate(&path, &layout, &off);
+        assert_eq!(s.theme, "dark");
+        assert!(!s.reopen_tabs);
+        assert_eq!(s.search_engine, "google");
+        assert_eq!(s.sleep_minutes, 10);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

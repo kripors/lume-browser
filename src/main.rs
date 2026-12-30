@@ -234,6 +234,7 @@ fn set_dock_icon() {}
 fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     i18n::init();
+    browser::window::init_settings();
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let (_menu, external_item, tab_layout_item, extension_items) = build_menu();
@@ -331,6 +332,7 @@ fn main() -> Result<()> {
             set_dock_icon();
             #[cfg(target_os = "macos")]
             browser::adblock::start();
+            browser::window::apply_startup_settings();
             #[cfg(target_os = "macos")]
             {
                 browser::extensions::start();

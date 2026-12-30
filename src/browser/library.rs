@@ -1555,8 +1555,11 @@ mod tests {
         let base = now_ms();
         let (lib, dir, path) = store("purge");
         lib.visit("https://a.com/", "A");
+        std::thread::sleep(Duration::from_millis(2));
         lib.visit("https://b.com/", "B");
+        std::thread::sleep(Duration::from_millis(2));
         lib.visit("https://c.com/", "C");
+        std::thread::sleep(Duration::from_millis(2));
         let rows = lib.history("", None, 10);
         assert_eq!(rows.len(), 3);
         let deleted = rows[1].id;

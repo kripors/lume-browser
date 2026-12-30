@@ -12,8 +12,8 @@ use std::ptr::null_mut;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::NSWorkspace;
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2_app_kit::{NSModalResponseOK, NSSavePanel, NSWindow, NSWorkspace};
 use objc2_foundation::{
     NSArray, NSData, NSError, NSProgressReporting, NSRunLoop, NSString, NSTimer, NSURL,
     NSURLResponse,
@@ -274,18 +274,35 @@ pub fn decide_ready() {
 }
 
 fn accept(download: &WKDownload, suggested: &str, answer: &Answer, origin: Origin) {
+    if super::window::settings_snapshot().ask_where_to_save
+        && let Some(window) = with_entry(download, |e| e.webview.clone()).and_then(|wv| wv.window())
+    {
+        show_save_panel(download, &window, suggested, answer, origin);
+        return;
+    }
+    match place_in_folder(suggested) {
+        Some(path) => finish_accept(download, path, answer, origin),
+        None => {
+            end(download, State::Failed);
+            answer.call((null_mut(),));
+        }
+    }
+}
+
+fn place_in_folder(suggested: &str) -> Option<PathBuf> {
     let taken = LIST.with_borrow(|list| list.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
-    let place = folder().and_then(|dir| {
+    folder().and_then(|dir| {
         std::fs::create_dir_all(&dir).ok()?;
         Some(free_path(&dir, &safe_name(suggested), |p| {
             taken.iter().any(|t| t == p) || p.symlink_metadata().is_ok()
         }))
-    });
-    let path = place.clone().unwrap_or_default();
-    let name = path.file_name().map_or_else(
-        || safe_name(suggested),
-        |n| n.to_string_lossy().into_owned(),
-    );
+    })
+}
+
+fn finish_accept(download: &WKDownload, path: PathBuf, answer: &Answer, origin: Origin) {
+    let name = path
+        .file_name()
+        .map_or_else(|| "download".into(), |n| n.to_string_lossy().into_owned());
     let id = if origin.private {
         NEXT_PRIVATE.replace(NEXT_PRIVATE.get() - 1)
     } else {
@@ -304,23 +321,101 @@ fn accept(download: &WKDownload, suggested: &str, answer: &Answer, origin: Origi
         e.id = id;
         e.path = path.clone();
     });
-    match place {
-        Some(path) => {
-            let url = NSURL::fileURLWithPath_isDirectory(
-                &NSString::from_str(&path.to_string_lossy()),
-                false,
-            );
-            answer.call((Retained::as_ptr(&url).cast_mut(),));
+    let url =
+        NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path.to_string_lossy()), false);
+    answer.call((Retained::as_ptr(&url).cast_mut(),));
+}
+
+fn show_save_panel(
+    download: &WKDownload,
+    window: &NSWindow,
+    suggested: &str,
+    answer: &Answer,
+    origin: Origin,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        end(download, State::Cancelled);
+        answer.call((null_mut(),));
+        return;
+    };
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setNameFieldStringValue(&NSString::from_str(&safe_name(suggested)));
+    if let Some(dir) = folder() {
+        let dir_url =
+            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
+        panel.setDirectoryURL(Some(&dir_url));
+    }
+    let download = download.retain();
+    let answer = answer.copy();
+    let panel_keep = panel.clone();
+    let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+        let _ = &panel_keep;
+        if response == NSModalResponseOK
+            && let Some(url) = panel_keep.URL()
+            && let Some(path) = url.path().map(|p| PathBuf::from(p.to_string()))
+            && let Some(path) = sanitize_panel_path(&path)
+        {
+            finish_accept(&download, path, &answer, origin);
+            return;
         }
-        None => {
-            end(download, State::Failed);
-            answer.call((null_mut(),));
+        end(&download, State::Cancelled);
+        answer.call((null_mut(),));
+    });
+    panel.beginSheetModalForWindow_completionHandler(window, &handler);
+}
+
+fn sanitize_panel_path(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let raw = path.file_name()?.to_string_lossy();
+    let safe = safe_name(&raw);
+    let target = parent.join(&safe);
+    if safe == raw || target.symlink_metadata().is_err() {
+        Some(target)
+    } else {
+        Some(free_path(parent, &safe, |p| p.symlink_metadata().is_ok()))
+    }
+}
+
+pub(crate) fn resolve_download_folder(
+    configured: &str,
+    default: Option<PathBuf>,
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if !configured.is_empty() {
+        let dir = PathBuf::from(configured);
+        if dir.is_absolute() && usable(&dir) {
+            return Some(dir);
         }
+    }
+    default
+}
+
+fn folder_usable(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        !std::fs::metadata(path)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(true)
     }
 }
 
 fn folder() -> Option<PathBuf> {
-    dirs::download_dir()
+    let settings = super::window::settings_snapshot();
+    resolve_download_folder(&settings.download_dir, dirs::download_dir(), folder_usable)
+}
+
+pub(crate) fn effective_download_folder() -> Option<PathBuf> {
+    folder()
 }
 
 /// Received bytes and, when the server told, the size.
@@ -738,5 +833,45 @@ mod tests {
         assert_eq!(overall(&[(5, None)]), None);
         assert_eq!(overall(&[(5, None), (50, Some(200))]), Some(0.25));
         assert_eq!(overall(&[(300, Some(200)), (0, Some(200))]), Some(0.5));
+    }
+    #[test]
+    fn download_folder_falls_back_when_configured_is_missing_or_unusable() {
+        let dir = std::env::temp_dir().join(format!("lume-dl-dir-{}", uuid::Uuid::new_v4()));
+        let good = dir.join("chosen");
+        let fallback = dir.join("Downloads");
+        assert_eq!(
+            resolve_download_folder(good.to_str().unwrap(), Some(fallback.clone()), |p| p
+                == good),
+            Some(good.clone())
+        );
+        assert_eq!(
+            resolve_download_folder(
+                dir.join("gone").to_str().unwrap(),
+                Some(fallback.clone()),
+                |p| p == good
+            ),
+            Some(fallback.clone())
+        );
+        assert_eq!(
+            resolve_download_folder("", Some(fallback.clone()), |_| false),
+            Some(fallback.clone())
+        );
+        assert_eq!(
+            resolve_download_folder("relative/path", Some(fallback.clone()), |_| true),
+            Some(fallback)
+        );
+    }
+
+    #[test]
+    fn panel_path_is_stripped_and_never_overwrites_a_renamed_file() {
+        let dir = std::env::temp_dir().join(format!("lume-dl-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("a.pdf");
+        assert_eq!(sanitize_panel_path(&raw), Some(raw.clone()));
+        let bad = dir.join(".hidden");
+        assert_eq!(sanitize_panel_path(&bad), Some(dir.join("hidden")));
+        std::fs::write(dir.join("hidden"), b"x").unwrap();
+        assert_eq!(sanitize_panel_path(&bad), Some(dir.join("hidden (1)")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

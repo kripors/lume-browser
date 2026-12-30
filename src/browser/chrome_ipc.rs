@@ -186,6 +186,11 @@ pub enum ChromeEvent {
         visible: bool,
         bookmarked: bool,
     },
+    /// Interface color theme and new-tab wallpaper (panel/chrome/page).
+    Appearance {
+        color_theme: String,
+        wallpaper: String,
+    },
     /// Buttons of the extensions that are on.
     #[cfg(target_os = "macos")]
     ExtensionsChanged {
