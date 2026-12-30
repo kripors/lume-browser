@@ -2308,6 +2308,12 @@ fn error_card_data_for_def(
 ) -> Option<ErrorCardData> {
     use crate::acp::client::StartError;
     let named = |text| trf(text, &[("agent", agent)]);
+    // lume-agent's own reasons are English; the service's pass through.
+    let reason = if def.is_api() {
+        reason.map(|r| tr(&r).to_string())
+    } else {
+        reason
+    };
     match StartError::classify(def, code, reason.as_deref()) {
         Some(StartError::KeychainFailed) => {
             return Some(ErrorCardData {

@@ -119,14 +119,19 @@ impl ChatMessage {
 
 /// Replace the oldest tool results while the message texts pass 300,000
 /// characters, until under 150,000. User and assistant text stay intact and
-/// the call/result pair stays valid.
+/// the call/result pair stays valid. The newest result always stays: the
+/// model has not read it yet.
 pub fn prune_messages(messages: &mut [ChatMessage]) {
     let mut total: usize = messages.iter().map(ChatMessage::text_len).sum();
     if total <= PRUNE_TRIGGER_CHARS {
         return;
     }
     let placeholder_len = OLDER_PAGE_CONTENT_REMOVED.chars().count();
-    for message in messages.iter_mut() {
+    let newest = messages
+        .iter()
+        .rposition(|m| matches!(m, ChatMessage::Tool { .. }))
+        .unwrap_or(0);
+    for message in &mut messages[..newest] {
         if total < PRUNE_TARGET_CHARS {
             break;
         }
@@ -624,9 +629,7 @@ pub async fn stream_chat<F: FnMut(&str) + Send>(
     tools: &[ToolSpec],
     mut on_text: F,
 ) -> Result<AssistantReply, ApiError> {
-    let mut outgoing = messages.to_vec();
-    prune_messages(&mut outgoing);
-    let messages_json: Vec<Value> = outgoing.iter().map(ChatMessage::to_json).collect();
+    let messages_json: Vec<Value> = messages.iter().map(ChatMessage::to_json).collect();
     let mut body = json!({
         "model": model,
         "messages": messages_json,
@@ -739,13 +742,9 @@ mod tests {
             _ => panic!(),
         }
         match &messages[5] {
-            ChatMessage::Tool { content, .. } => {
-                assert_eq!(content, OLDER_PAGE_CONTENT_REMOVED)
-            }
+            ChatMessage::Tool { content, .. } => assert_eq!(*content, big),
             _ => panic!(),
         }
-        let total: usize = messages.iter().map(ChatMessage::text_len).sum();
-        assert!(total < PRUNE_TARGET_CHARS);
     }
 
     #[test]

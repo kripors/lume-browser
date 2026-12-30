@@ -861,6 +861,70 @@ const PT: &[(&str, &str)] = &[
         "Lume couldn't find its API agent helper.",
         "O Lume não encontrou o auxiliar do agente de API.",
     ),
+    (
+        "The service did not accept the API key.",
+        "O serviço não aceitou a chave de API.",
+    ),
+    (
+        "The service is rate limiting requests. Try again later.",
+        "O serviço está limitando os pedidos. Tente mais tarde.",
+    ),
+    (
+        "The service does not have that model.",
+        "O serviço não tem esse modelo.",
+    ),
+    (
+        "The service redirected the request, which is not allowed.",
+        "O serviço redirecionou o pedido, e isso não é permitido.",
+    ),
+    (
+        "The service had a problem. Try again later.",
+        "O serviço teve um problema. Tente mais tarde.",
+    ),
+    (
+        "The service refused the request.",
+        "O serviço recusou o pedido.",
+    ),
+    (
+        "The service took too long to answer.",
+        "O serviço demorou demais para responder.",
+    ),
+    (
+        "The service could not be reached.",
+        "Não foi possível falar com o serviço.",
+    ),
+    (
+        "The connection to the service failed.",
+        "A conexão com o serviço falhou.",
+    ),
+    (
+        "The service returned an empty reply.",
+        "O serviço enviou uma resposta vazia.",
+    ),
+    (
+        "The service sent a reply Lume could not read.",
+        "O serviço enviou uma resposta que o Lume não conseguiu ler.",
+    ),
+    (
+        "The service model list was not valid.",
+        "A lista de modelos do serviço não é válida.",
+    ),
+    (
+        "The service model list was not valid JSON.",
+        "A lista de modelos do serviço não é válida.",
+    ),
+    (
+        "The service offered no models.",
+        "O serviço não ofereceu nenhum modelo.",
+    ),
+    (
+        "The service reported an error.",
+        "O serviço informou um erro.",
+    ),
+    (
+        "The browser tools could not be started.",
+        "Não foi possível iniciar as ações do navegador.",
+    ),
     ("The key was refused", "A chave foi recusada"),
     (
         "Check or replace the key in Settings.",

@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 use super::config::{ApiConfig, ApiError, ApiErrorKind, acp_error};
 use super::history::{self, StoredMessage};
 use super::http::{
-    self, AssistantReply, ChatMessage, ModelEntry, ToolSpec, fetch_models, stream_chat,
+    self, AssistantReply, ChatMessage, ModelEntry, ToolSpec, fetch_models, prune_messages,
+    stream_chat,
 };
 use super::mcp::McpSet;
 
@@ -472,6 +473,8 @@ async fn run_turn_inner(
     let tools = session.tools();
     let mut tool_count = 0usize;
     loop {
+        // In place: a later request must not remove different results again.
+        prune_messages(&mut working);
         let model = session.current_model.lock().unwrap().clone();
         let message_id = uuid::Uuid::new_v4().to_string();
         let log_for_stream = log.clone();
