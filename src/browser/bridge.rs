@@ -8082,7 +8082,7 @@ mod tests {
 
         // Also refuses a call already queued in execution (slow_ms).
         hub.set_read_only(conv, false);
-        state.slow_ms.store(120, Ordering::Relaxed);
+        state.slow_ms.store(1000, Ordering::Relaxed);
         let h_exec = spawn_click(&fake, &hub, 1, 41);
         std::thread::sleep(Duration::from_millis(25));
         hub.set_read_only(conv, true);
