@@ -1313,6 +1313,7 @@ struct State {
     size: PhysicalSize<u32>,
     tab_layout: TabLayout,
     bookmarks_bar: bool,
+    bookmarks_side_open: bool,
     theme: tao::window::Theme,
     window_fullscreen: bool,
     #[cfg(target_os = "macos")]
@@ -1546,6 +1547,7 @@ struct SettingsChanges {
     colors: bool,
     layout: bool,
     bookmarks_bar: bool,
+    bookmarks_side_open: bool,
     agent: bool,
     api_connections: bool,
     ads: bool,
@@ -1563,6 +1565,7 @@ impl SettingsChanges {
             || self.colors
             || self.layout
             || self.bookmarks_bar
+            || self.bookmarks_side_open
             || self.agent
             || self.api_connections
             || self.ads
@@ -1582,6 +1585,7 @@ fn diff_settings(old: &Settings, new: &Settings) -> SettingsChanges {
         colors: old.color_theme != new.color_theme || old.wallpaper != new.wallpaper,
         layout: old.tabs_side != new.tabs_side,
         bookmarks_bar: old.bookmarks_bar != new.bookmarks_bar,
+        bookmarks_side_open: old.bookmarks_side_open != new.bookmarks_side_open,
         agent: old.agent != new.agent,
         api_connections: old.api_connections != new.api_connections,
         ads: old.block_ads != new.block_ads || old.ads_allowed_sites != new.ads_allowed_sites,
@@ -2628,6 +2632,7 @@ impl Shared {
             size,
             tab_layout,
             bookmarks_bar,
+            bookmarks_side_open: settings_snapshot().bookmarks_side_open,
             theme,
             window_fullscreen: false,
             #[cfg(target_os = "macos")]
@@ -4034,6 +4039,16 @@ impl Shared {
 
     fn toggle_bookmarks_bar(&self) {
         update_settings(|s| s.bookmarks_bar = !s.bookmarks_bar);
+    }
+
+    fn set_bookmarks_side_open(&self, open: bool) {
+        let private = self.0.lock().unwrap().kind == WindowKind::Private;
+        if private {
+            self.0.lock().unwrap().bookmarks_side_open = open;
+            self.emit(&ChromeEvent::BookmarksSideOpen { open });
+        } else {
+            update_settings(|s| s.bookmarks_side_open = open);
+        }
     }
 
     fn open_bookmark_by_id(&self, id: i64, new_tab: bool) {
@@ -5567,6 +5582,12 @@ impl Shared {
         }
         if let Some((visible, items)) = bookmarks_bar {
             self.sync_bookmarks_bar(*visible, items);
+        }
+        if changes.bookmarks_side_open {
+            self.0.lock().unwrap().bookmarks_side_open = new.bookmarks_side_open;
+            self.emit(&ChromeEvent::BookmarksSideOpen {
+                open: new.bookmarks_side_open,
+            });
         }
         if changes.theme || old.color_theme != new.color_theme {
             self.apply_interface_look(new);
@@ -8666,17 +8687,19 @@ impl Shared {
                 self.emit_tabs();
                 self.emit_active();
                 self.emit_external_access();
-                let (open, fullscreen, side) = {
+                let (open, fullscreen, side, side_bm_open) = {
                     let state = self.0.lock().unwrap();
                     (
                         state.panel_shown(),
                         state.window_fullscreen,
                         state.effective_layout() == TabLayout::Side,
+                        state.bookmarks_side_open,
                     )
                 };
                 self.emit(&ChromeEvent::PanelOpenChanged { open });
                 self.emit(&ChromeEvent::WindowFullscreenChanged { fullscreen });
                 self.emit(&ChromeEvent::LayoutChanged { side });
+                self.emit(&ChromeEvent::BookmarksSideOpen { open: side_bm_open });
                 let (bar_visible, bar_items) = fetch_bookmarks_bar_state();
                 self.sync_bookmarks_bar(bar_visible, &bar_items);
                 #[cfg(target_os = "macos")]
@@ -8832,6 +8855,7 @@ impl Shared {
             ChromeCommand::ToggleTabLayout => self.toggle_tab_layout(),
             ChromeCommand::ToggleBookmark => self.toggle_bookmark(),
             ChromeCommand::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
+            ChromeCommand::SetBookmarksSideOpen { open } => self.set_bookmarks_side_open(open),
             ChromeCommand::OpenBookmarks => self.open_page_section(Section::Bookmarks),
             ChromeCommand::BookmarkOpen { id, new_tab } => self.open_bookmark_by_id(id, new_tab),
             #[cfg(target_os = "macos")]
@@ -11516,6 +11540,7 @@ mod tests {
             ("colors", |s| s.wallpaper = "mist".into()),
             ("layout", |s| s.tabs_side = true),
             ("bookmarks_bar", |s| s.bookmarks_bar = false),
+            ("bookmarks_side_open", |s| s.bookmarks_side_open = true),
             ("agent", |s| s.agent = "codex".into()),
             ("ads", |s| s.block_ads = false),
             ("ads", |s| s.ads_allowed_sites = vec!["example.com".into()]),
@@ -11539,6 +11564,7 @@ mod tests {
                 ("colors", diff.colors),
                 ("layout", diff.layout),
                 ("bookmarks_bar", diff.bookmarks_bar),
+                ("bookmarks_side_open", diff.bookmarks_side_open),
                 ("agent", diff.agent),
                 ("ads", diff.ads),
                 ("cookies", diff.cookies),

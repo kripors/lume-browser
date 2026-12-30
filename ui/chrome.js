@@ -19,6 +19,7 @@ const notSecure = $("not-secure-label");
 const zoomBtn = $("zoom-indicator");
 const bookmarkBtn = $("bookmark-btn");
 const bookmarksBarEl = $("bookmarks-bar");
+const bookmarksSideToggle = $("bookmarks-side-toggle");
 const bookmarksListEl = $("bookmarks-list");
 const bookmarksOverflowBtn = $("bookmarks-overflow-btn");
 const privatePill = $("private-pill");
@@ -36,9 +37,27 @@ let panelWaiting = false;
 let sideMode = false;
 let suggestOpen = false; // applyLayout reads it while this script starts
 let bookmarksVisible = false;
+let bookmarksSideOpen = false;
 let bookmarkItems = [];
 let bookmarkOverflowIds = [];
 let bmFocusIndex = 0;
+function syncBookmarksSideVisibility() {
+  if (bookmarksSideToggle) {
+    bookmarksSideToggle.setAttribute("aria-expanded", bookmarksSideOpen ? "true" : "false");
+  }
+  if (bookmarksListEl) {
+    bookmarksListEl.hidden = sideMode && !bookmarksSideOpen;
+  }
+  if (bookmarksBarEl) {
+    if (sideMode) bookmarksBarEl.removeAttribute("role");
+    else bookmarksBarEl.setAttribute("role", "toolbar");
+  }
+}
+function applyBookmarksSideOpen(open) {
+  bookmarksSideOpen = !!open;
+  syncBookmarksSideVisibility();
+  syncBookmarkTabIndex();
+}
 function applyBookmarksBarVisible(visible) {
   bookmarksVisible = !!visible;
   document.body.classList.toggle("has-bookmarks-bar", bookmarksVisible);
@@ -66,6 +85,7 @@ function applyLayout(isSide) {
   insertEl.style.top = "";
   const activeEl = tabsEl.querySelector(".tab.active");
   if (activeEl) activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  syncBookmarksSideVisibility();
   layoutBookmarksOverflow();
   if (suggestOpen) {
     positionSuggestions();
@@ -280,6 +300,13 @@ function visibleBookmarkControls() {
 }
 
 function syncBookmarkTabIndex() {
+  if (!bookmarksListEl) return;
+  if (sideMode) {
+    for (const el of bookmarksListEl.children) {
+      el.tabIndex = 0;
+    }
+    return;
+  }
   const controls = visibleBookmarkControls();
   if (!controls.length) {
     bmFocusIndex = 0;
@@ -404,12 +431,13 @@ function renderBookmarks(visible, items) {
     });
     bookmarksListEl.appendChild(btn);
   }
+  syncBookmarksSideVisibility();
   layoutBookmarksOverflow();
   requestAnimationFrame(layoutBookmarksOverflow);
   if (bookmarksVisible) {
     if (prevFocusedId) {
       const target = bookmarksListEl.querySelector(`[data-bm-id="${CSS.escape(prevFocusedId)}"]`);
-      if (target && !target.hidden) target.focus();
+      if (!bookmarksListEl.hidden && target && !target.hidden) target.focus();
       else if (!bookmarksOverflowBtn.hidden) bookmarksOverflowBtn.focus();
     } else if (prevFocusedOverflow && !bookmarksOverflowBtn.hidden) {
       bookmarksOverflowBtn.focus();
@@ -900,6 +928,9 @@ window.__lume_receive = (event) => {
     case "bookmarks":
       renderBookmarks(!!event.visible, event.items || []);
       break;
+    case "bookmarks_side_open":
+      applyBookmarksSideOpen(!!event.open);
+      break;
     case "downloads_state": {
       const percent = event.progress == null ? null : Math.floor(event.progress * 100);
       const text = !event.running ? tr("Downloads")
@@ -1076,6 +1107,13 @@ for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, 
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
 if (bookmarkBtn) bookmarkBtn.addEventListener("click", () => send({ type: "toggle_bookmark" }));
+if (bookmarksSideToggle) {
+  bookmarksSideToggle.addEventListener("click", () => {
+    const next = !bookmarksSideOpen;
+    applyBookmarksSideOpen(next);
+    send({ type: "set_bookmarks_side_open", open: next });
+  });
+}
 if (bookmarksOverflowBtn) {
   bookmarksOverflowBtn.addEventListener("click", () => {
     if (!bookmarkOverflowIds.length) return;
@@ -1089,6 +1127,7 @@ if (bookmarksOverflowBtn) {
 }
 if (bookmarksBarEl) {
   bookmarksBarEl.addEventListener("focusin", (e) => {
+    if (sideMode) return;
     const controls = visibleBookmarkControls();
     const idx = controls.indexOf(e.target);
     if (idx >= 0) {
@@ -1097,11 +1136,7 @@ if (bookmarksBarEl) {
     }
   });
   bookmarksBarEl.addEventListener("keydown", (e) => {
-    const controls = visibleBookmarkControls();
-    if (!controls.length) return;
-    const cur = controls.indexOf(document.activeElement);
-    if (cur < 0) return;
-    if ((e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) && document.activeElement.dataset.bmId) {
+    if ((e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) && document.activeElement && document.activeElement.dataset && document.activeElement.dataset.bmId) {
       e.preventDefault();
       const r = document.activeElement.getBoundingClientRect();
       send({
@@ -1111,27 +1146,23 @@ if (bookmarksBarEl) {
       });
       return;
     }
+    if (sideMode) return;
+    const controls = visibleBookmarkControls();
+    if (!controls.length) return;
+    const cur = controls.indexOf(document.activeElement);
+    if (cur < 0) return;
     let next = -1;
-    if (sideMode) {
-      if (e.key === "ArrowRight") next = Math.min(controls.length - 1, cur + 1);
-      else if (e.key === "ArrowLeft") next = Math.max(0, cur - 1);
-      else if (e.key === "ArrowDown") next = cur + 3 < controls.length ? cur + 3 : cur;
-      else if (e.key === "ArrowUp") next = cur - 3 >= 0 ? cur - 3 : cur;
-      else if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = controls.length - 1;
-    } else {
-      if (e.key === "ArrowRight") next = (cur + 1) % controls.length;
-      else if (e.key === "ArrowLeft") next = (cur - 1 + controls.length) % controls.length;
-      else if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = controls.length - 1;
-      else if (e.key === "ArrowDown") {
-        const el = controls[cur];
-        if (el === bookmarksOverflowBtn || el.dataset.bmFolder === "1") {
-          e.preventDefault();
-          el.click();
-        }
-        return;
+    if (e.key === "ArrowRight") next = (cur + 1) % controls.length;
+    else if (e.key === "ArrowLeft") next = (cur - 1 + controls.length) % controls.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = controls.length - 1;
+    else if (e.key === "ArrowDown") {
+      const el = controls[cur];
+      if (el === bookmarksOverflowBtn || el.dataset.bmFolder === "1") {
+        e.preventDefault();
+        el.click();
       }
+      return;
     }
     if (next >= 0) {
       e.preventDefault();

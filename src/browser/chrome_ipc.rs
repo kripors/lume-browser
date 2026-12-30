@@ -70,6 +70,10 @@ pub enum ChromeCommand {
     ToggleBookmark,
     /// Show or hide the bookmarks bar (⌘⇧B).
     ToggleBookmarksBar,
+    /// Expand or collapse the Bookmarks list in the side layout.
+    SetBookmarksSideOpen {
+        open: bool,
+    },
     /// Open the Bookmarks manager section (⌘⌥B).
     OpenBookmarks,
     /// Open a bookmark by library id (host looks up and validates URL).
@@ -228,6 +232,10 @@ pub enum ChromeEvent {
         visible: bool,
         items: Vec<BookmarkBarItem>,
     },
+    /// Whether the collapsible Bookmarks list in the side layout is open.
+    BookmarksSideOpen {
+        open: bool,
+    },
     /// Interface color theme and new-tab wallpaper (panel/chrome/page).
     Appearance {
         color_theme: String,
@@ -340,6 +348,10 @@ mod tests {
             Some(ChromeCommand::ToggleBookmarksBar)
         );
         assert_eq!(
+            parse_command(r#"{"type":"set_bookmarks_side_open","open":true}"#),
+            Some(ChromeCommand::SetBookmarksSideOpen { open: true })
+        );
+        assert_eq!(
             parse_command(r#"{"type":"open_bookmarks"}"#),
             Some(ChromeCommand::OpenBookmarks)
         );
@@ -397,6 +409,8 @@ mod tests {
             json,
             r#"{"type":"bookmarks","visible":true,"items":[{"id":1,"title":"Rust","is_folder":false,"icon":"https://rust-lang.org/favicon.ico"}]}"#
         );
+        let json = serde_json::to_string(&ChromeEvent::BookmarksSideOpen { open: true }).unwrap();
+        assert_eq!(json, r#"{"type":"bookmarks_side_open","open":true}"#);
         let json = serde_json::to_string(&ChromeEvent::Suggestions {
             id: 4,
             items: vec![super::super::suggest::SuggestionItem {

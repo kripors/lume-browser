@@ -146,6 +146,7 @@ body.fullscreen #tab-strip { padding-left: 12px; }
   padding: 0 12px 4px; overflow: hidden;
 }
 #bookmarks-bar[hidden] { display: none; }
+#bookmarks-side-toggle { display: none; }
 #bookmarks-list {
   display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0;
   overflow: hidden;
@@ -364,43 +365,72 @@ body.side #nav-group {
 body.side #bookmarks-bar {
   order: 4;
   height: auto;
-  max-height: min(182px, 35vh);
   flex: 0 0 auto;
-  display: block;
-  padding: 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 0;
+  overflow: visible;
+}
+body.side #bookmarks-bar[hidden] { display: none; }
+body.side #bookmarks-side-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 28px;
+  flex: none;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+body.side #bookmarks-side-toggle:hover { background: var(--hover); color: var(--text); }
+body.side #bookmarks-side-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+body.side #bookmarks-side-toggle .bm-chevron {
+  flex: none;
+  transition: transform 0.12s ease;
+}
+body.side #bookmarks-side-toggle[aria-expanded="true"] .bm-chevron {
+  transform: rotate(90deg);
+}
+body.side #bookmarks-list {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  flex: 0 1 auto;
+  max-height: min(293px, 40vh);
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: thin;
 }
-body.side #bookmarks-bar[hidden] { display: none; }
-body.side #bookmarks-list {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  overflow: visible;
-}
+body.side #bookmarks-list[hidden] { display: none; }
 body.side .bm-item {
-  height: 40px;
+  height: 34px;
   width: 100%;
   max-width: none;
-  padding: 0;
-  justify-content: center;
+  padding: 0 10px;
+  gap: 8px;
+  justify-content: flex-start;
   border-radius: 9px;
-  border: 1px solid transparent;
-  background: var(--secondary);
-  color: var(--text);
+  font-size: 13px;
+  text-align: left;
 }
-body.side .bm-item:hover {
-  border-color: var(--separator);
-  box-shadow: var(--tab-shadow);
-}
-body.side .bm-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-body.side .bm-item .favicon { width: 18px; height: 18px; }
-body.side .bm-item .favicon img, body.side .bm-item .favicon svg { width: 18px; height: 18px; }
+body.side .bm-item .favicon { width: 16px; height: 16px; }
+body.side .bm-item .favicon img, body.side .bm-item .favicon svg { width: 16px; height: 16px; }
 body.side .bm-item .favicon .letter-tile {
-  width: 18px; height: 18px; font-size: 11px; line-height: 16px;
+  width: 16px; height: 16px; font-size: 11px; line-height: 16px;
 }
-body.side .bm-title { display: none; }
+body.side .bm-title { flex: 1; }
 body.side .bm-overflow { display: none; }
 body.side #tab-strip {
   order: 5;
@@ -502,4 +532,5 @@ body.side.suggest-open #tools-group { max-width: 216px; }
 @media (prefers-reduced-motion: reduce) {
   #progress-fill { transition: none; animation: none; }
   .spinner { animation: none; }
+  body.side #bookmarks-side-toggle .bm-chevron { transition: none; }
 }
