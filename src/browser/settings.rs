@@ -8,6 +8,140 @@ use url::{Host, Url};
 
 const MAX_SITES: usize = 500;
 const MAX_TEXT_CHARS: usize = 200;
+pub const MAX_API_CONNECTIONS: usize = 20;
+const MAX_API_URL_CHARS: usize = 2048;
+
+pub const BUILTIN_AGENTS: &[&str] = &["claude", "codex", "opencode"];
+
+/// One saved OpenAI-compatible API connection. Never stores the API key
+/// (that lives in the macOS Keychain under service `lume-api`, account = `id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiConnection {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+pub fn new_api_connection_id() -> String {
+    format!("api-{}", uuid::Uuid::new_v4())
+}
+
+pub fn is_valid_api_connection_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("api-") else {
+        return false;
+    };
+    rest.len() == 36
+        && rest.is_ascii()
+        && uuid::Uuid::parse_str(rest)
+            .is_ok_and(|u| u.hyphenated().to_string().eq_ignore_ascii_case(rest))
+}
+
+/// Validate and normalize an API base URL per 06.1-CONTRACT:
+/// - `https`, or `http` only when host is `localhost`, `127.0.0.0/8` or `::1`
+/// - No user/password, query or fragment
+/// - Trimmed of spaces and trailing slashes.
+pub fn validate_api_base_url(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.is_empty()
+        || s.chars().count() > MAX_API_URL_CHARS
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (_, after_scheme) = s.split_once("://")?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let url = Url::parse(s).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    match url.scheme() {
+        "https" => {
+            url.host()?;
+        }
+        "http" => {
+            let loopback = match url.host()? {
+                Host::Domain(domain) => domain == "localhost",
+                Host::Ipv4(ip) => ip.is_loopback(),
+                Host::Ipv6(ip) => ip.is_loopback(),
+            };
+            if !loopback {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let normalized = url.as_str().trim_end_matches('/').to_string();
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Scheme + host + effective port origin of a validated API base URL.
+pub fn api_origin(base_url: &str) -> Option<String> {
+    let url = Url::parse(base_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+fn clean_conn_text(input: &str, allow_empty: bool) -> Option<String> {
+    let trimmed = input.trim();
+    if (!allow_empty && trimmed.is_empty())
+        || trimmed.chars().count() > MAX_TEXT_CHARS
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+impl ApiConnection {
+    /// Keychain account of this connection's key. The origin is part of it,
+    /// so a key saved for one server can never be read for another.
+    pub fn key_account(&self) -> String {
+        format!(
+            "{} {}",
+            self.id,
+            api_origin(&self.base_url).unwrap_or_default()
+        )
+    }
+
+    pub fn validate(id: &str, name: &str, base_url: &str, model: &str) -> Option<Self> {
+        if !is_valid_api_connection_id(id) {
+            return None;
+        }
+        let name = clean_conn_text(name, false)?;
+        let base_url = validate_api_base_url(base_url)?;
+        let model = clean_conn_text(model, true)?;
+        Some(Self {
+            id: id.to_string(),
+            name,
+            base_url,
+            model,
+        })
+    }
+
+    fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let id = obj.get("id")?.as_str()?;
+        let name = obj.get("name")?.as_str()?;
+        let base_url = obj.get("base_url")?.as_str()?;
+        let model = match obj.get("model") {
+            None => "",
+            Some(v) => v.as_str()?,
+        };
+        Self::validate(id, name, base_url, model)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Settings {
@@ -20,6 +154,7 @@ pub struct Settings {
     pub sleep_minutes: i64,
     pub never_sleep: Vec<String>,
     pub agent: String,
+    pub api_connections: Vec<ApiConnection>,
     pub block_ads: bool,
     pub ads_allowed_sites: Vec<String>,
     pub block_autoplay: bool,
@@ -40,6 +175,7 @@ impl Default for Settings {
             sleep_minutes: 10,
             never_sleep: Vec::new(),
             agent: "claude".into(),
+            api_connections: Vec::new(),
             block_ads: true,
             ads_allowed_sites: Vec::new(),
             block_autoplay: false,
@@ -54,7 +190,20 @@ impl<'de> Deserialize<'de> for Settings {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
         let mut settings = Self::default();
-        if let serde_json::Value::Object(map) = value {
+        if let serde_json::Value::Object(mut map) = value {
+            // Load api_connections first so `agent` can validate against them.
+            if let Some(serde_json::Value::Array(items)) = map.remove("api_connections") {
+                for item in &items {
+                    if settings.api_connections.len() >= MAX_API_CONNECTIONS {
+                        break;
+                    }
+                    if let Some(conn) = ApiConnection::from_json_value(item)
+                        && !settings.api_connections.iter().any(|c| c.id == conn.id)
+                    {
+                        settings.api_connections.push(conn);
+                    }
+                }
+            }
             for (key, value) in map {
                 settings.set(&key, value);
             }
@@ -89,7 +238,19 @@ impl Settings {
                 true
             }
             "never_sleep" => set_sites(&mut self.never_sleep, value),
-            "agent" => set_choice(&mut self.agent, value, &["claude", "codex", "opencode"]),
+            "agent" => {
+                let serde_json::Value::String(choice) = value else {
+                    return false;
+                };
+                if BUILTIN_AGENTS.contains(&choice.as_str())
+                    || self.api_connections.iter().any(|c| c.id == choice)
+                {
+                    self.agent = choice;
+                    true
+                } else {
+                    false
+                }
+            }
             "block_ads" => set_bool(&mut self.block_ads, value),
             "ads_allowed_sites" => set_sites(&mut self.ads_allowed_sites, value),
             "block_autoplay" => set_bool(&mut self.block_autoplay, value),
@@ -107,6 +268,45 @@ impl Settings {
             "ask_where_to_save" => set_bool(&mut self.ask_where_to_save, value),
             _ => false,
         }
+    }
+
+    pub fn api_connection(&self, id: &str) -> Option<&ApiConnection> {
+        self.api_connections.iter().find(|c| c.id == id)
+    }
+
+    pub fn add_api_connection(&mut self, conn: ApiConnection) -> bool {
+        if self.api_connections.len() >= MAX_API_CONNECTIONS
+            || !is_valid_api_connection_id(&conn.id)
+            || self.api_connections.iter().any(|c| c.id == conn.id)
+        {
+            return false;
+        }
+        self.api_connections.push(conn);
+        true
+    }
+
+    /// Replace an existing connection by id. Returns `Some(origin_changed)`.
+    pub fn update_api_connection(&mut self, updated: ApiConnection) -> Option<bool> {
+        let slot = self
+            .api_connections
+            .iter_mut()
+            .find(|c| c.id == updated.id)?;
+        let origin_changed = api_origin(&slot.base_url) != api_origin(&updated.base_url);
+        *slot = updated;
+        Some(origin_changed)
+    }
+
+    /// Remove a connection by id. If it was selected as `agent`, go back to `claude`.
+    pub fn remove_api_connection(&mut self, id: &str) -> bool {
+        let before = self.api_connections.len();
+        self.api_connections.retain(|c| c.id != id);
+        if self.api_connections.len() == before {
+            return false;
+        }
+        if self.agent == id {
+            self.agent = "claude".into();
+        }
+        true
     }
 }
 
@@ -337,6 +537,7 @@ mod tests {
         assert_eq!(s.sleep_minutes, 10);
         assert!(s.never_sleep.is_empty());
         assert_eq!(s.agent, "claude");
+        assert!(s.api_connections.is_empty());
         assert!(s.block_ads);
         assert!(s.ads_allowed_sites.is_empty());
         assert!(!s.block_autoplay);
@@ -350,7 +551,7 @@ mod tests {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        assert_eq!(keys.len(), 15);
+        assert_eq!(keys.len(), 16);
     }
 
     #[test]
@@ -597,5 +798,173 @@ mod tests {
             "sub.www.com",
             "www.com"
         ));
+    }
+
+    #[test]
+    fn api_base_url_validation_matches_contract() {
+        assert_eq!(
+            validate_api_base_url("  https://opencode.ai/inference/go/openai/v1///  ").as_deref(),
+            Some("https://opencode.ai/inference/go/openai/v1")
+        );
+        assert_eq!(
+            validate_api_base_url("http://localhost:11434/v1/").as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(
+            validate_api_base_url("http://127.0.0.1:11434/v1").as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            validate_api_base_url("http://127.42.0.1:8080/v1/").as_deref(),
+            Some("http://127.42.0.1:8080/v1")
+        );
+        assert_eq!(
+            validate_api_base_url("http://[::1]:11434/v1/").as_deref(),
+            Some("http://[::1]:11434/v1")
+        );
+        for bad in [
+            "",
+            "   ",
+            "opencode.ai/v1",
+            "ftp://example.com/v1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ws://localhost:11434/v1",
+            "http://opencode.ai/v1",
+            "http://example.com/v1",
+            "http://192.168.1.10:11434/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://localhost.evil.com/v1",
+            "http://127.0.0.1.evil.com/v1",
+            "http://evil-localhost/v1",
+            "https://user:pass@opencode.ai/v1",
+            "https://user@opencode.ai/v1",
+            "https://@opencode.ai/v1",
+            "http://user:pass@localhost:11434/v1",
+            "https://opencode.ai/v1?key=1",
+            "https://opencode.ai/v1?",
+            "https://opencode.ai/v1#frag",
+            "https://opencode.ai/v1#",
+            "https://opencode.ai/v1 bad",
+        ] {
+            assert_eq!(validate_api_base_url(bad), None, "input={bad}");
+        }
+    }
+
+    #[test]
+    fn api_origin_detects_scheme_host_and_port_changes() {
+        assert_eq!(
+            api_origin("https://opencode.ai/v1"),
+            api_origin("https://opencode.ai/v2")
+        );
+        assert_eq!(
+            api_origin("https://opencode.ai:443/v1"),
+            api_origin("https://opencode.ai/v1")
+        );
+        assert_ne!(
+            api_origin("https://opencode.ai/v1"),
+            api_origin("https://opencode.ai:8443/v1")
+        );
+        assert_ne!(
+            api_origin("http://localhost:11434/v1"),
+            api_origin("http://127.0.0.1:11434/v1")
+        );
+        assert_ne!(
+            api_origin("http://localhost:11434/v1"),
+            api_origin("https://localhost:11434/v1")
+        );
+        assert_ne!(
+            api_origin("http://127.0.0.1:11434/v1"),
+            api_origin("http://127.0.0.1:11435/v1")
+        );
+    }
+
+    #[test]
+    fn api_connections_round_trip_one_bad_entry_limit_and_set_guard() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        let id1 = new_api_connection_id();
+        let id2 = new_api_connection_id();
+        assert!(is_valid_api_connection_id(&id1));
+        assert!(!is_valid_api_connection_id("claude"));
+        assert!(!is_valid_api_connection_id("api-not-a-uuid"));
+        assert!(!is_valid_api_connection_id("api-../escape"));
+
+        let mut s = Settings::default();
+        // Page must not set api_connections through generic settings_set.
+        assert!(!s.set(
+            "api_connections",
+            json!([{"id": id1, "name": "Go", "base_url": "https://opencode.ai/v1", "model": ""}])
+        ));
+        assert!(s.api_connections.is_empty());
+
+        let c1 = ApiConnection::validate(
+            &id1,
+            " OpenCode Go ",
+            " https://opencode.ai/inference/go/openai/v1/ ",
+            " deepseek-v4.1-flash ",
+        )
+        .unwrap();
+        let c2 = ApiConnection::validate(&id2, "Ollama", "http://127.0.0.1:11434/v1/", "").unwrap();
+        assert!(s.add_api_connection(c1.clone()));
+        assert!(s.add_api_connection(c2.clone()));
+        assert!(s.set("agent", json!(id1)));
+        assert!(!s.set("agent", json!(new_api_connection_id())));
+
+        save(&path, &s).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("\"key\""));
+        assert_eq!(load(&path), s);
+
+        // One bad entry is dropped without affecting valid entries or other keys;
+        // `agent` appearing before `api_connections` still validates.
+        std::fs::write(
+            &path,
+            json!({
+                "agent": id2,
+                "api_connections": [
+                    {"id": id1, "name": "Bad host", "base_url": "http://localhost.evil.com/v1", "model": ""},
+                    {"id": "api-bad", "name": "Bad id", "base_url": "https://example.com/v1", "model": ""},
+                    {"id": id2, "name": "Ollama", "base_url": "http://127.0.0.1:11434/v1/", "model": ""},
+                    {"id": id2, "name": "Dup", "base_url": "http://127.0.0.1:11434/v1", "model": ""}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.api_connections, vec![c2.clone()]);
+        assert_eq!(loaded.agent, id2);
+
+        // Max 20 connections enforced.
+        let mut full = Settings::default();
+        for i in 0..MAX_API_CONNECTIONS {
+            let c = ApiConnection::validate(
+                &new_api_connection_id(),
+                &format!("Conn {i}"),
+                "https://example.com/v1",
+                "",
+            )
+            .unwrap();
+            assert!(full.add_api_connection(c));
+        }
+        let extra = ApiConnection::validate(
+            &new_api_connection_id(),
+            "Extra",
+            "https://example.com/v1",
+            "",
+        )
+        .unwrap();
+        assert!(!full.add_api_connection(extra));
+        assert_eq!(full.api_connections.len(), MAX_API_CONNECTIONS);
+
+        // Removing selected connection falls back to claude.
+        let mut rem = s.clone();
+        assert_eq!(rem.agent, id1);
+        assert!(rem.remove_api_connection(&id1));
+        assert_eq!(rem.agent, "claude");
+        assert_eq!(rem.api_connections, vec![c2]);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

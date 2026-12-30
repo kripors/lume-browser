@@ -46,12 +46,41 @@ pub enum StartError {
     DownloadFailed,
     /// The agent answered `Authentication required` (-32000).
     NotSignedIn,
+    /// Keychain read for an API connection was denied or failed.
+    KeychainFailed,
+    /// `lume-agent` helper binary is missing for an API connection.
+    ApiMissingHelper,
+    /// API service refused the key (`data.lumeApi == "auth"`).
+    ApiAuth,
+    /// Another API error (`rate_limit`, `model`, `unreachable`, `bad_response`, `service`).
+    ApiOther(String),
 }
 
 impl StartError {
     /// Classify a wire error code (+ sanitized reason) for `def`.
     /// `None` = not a start failure (crash/refusal paths own it).
     pub fn classify(def: &AgentDef, code: &str, reason: Option<&str>) -> Option<StartError> {
+        if code == "keychain_failed" {
+            return Some(StartError::KeychainFailed);
+        }
+        if let Some(kind) = code.strip_prefix("lume_api:") {
+            return Some(if kind == "auth" {
+                StartError::ApiAuth
+            } else {
+                StartError::ApiOther(kind.to_string())
+            });
+        }
+        if def.is_api() {
+            if code.starts_with("missing_binary:") {
+                return Some(StartError::ApiMissingHelper);
+            }
+            if code == "agent_error_-32000"
+                && reason.is_some_and(|r| r.contains("Authentication required"))
+            {
+                return Some(StartError::ApiAuth);
+            }
+            return None;
+        }
         if let Some(name) = code.strip_prefix("missing_binary:") {
             return Some(if name == "node" || name == "npx" {
                 StartError::MissingNode
@@ -821,6 +850,9 @@ pub struct AcpConfig {
     /// opencode config dir is `<app_data>/opencode-config`).
     /// `None` = `<data_dir>/lume`.
     pub app_data_dir: Option<PathBuf>,
+    /// Test seam: key store override for API connections. `None` uses the
+    /// process default (`MacKeychain` in production, `MemoryKeyStore` in tests).
+    pub key_store: Option<Arc<dyn super::keychain::KeyStore>>,
 }
 
 enum ClientCommand {
@@ -1087,7 +1119,41 @@ fn is_lume_tool(rule: PermissionRule, request: &RequestPermissionRequest) -> boo
             approved && server == Some("lume")
         }
         PermissionRule::OpencodeNamePrefix => name.starts_with("lume_"),
+        PermissionRule::DenyAll => false,
     }
+}
+
+/// Extract `data.lumeApi` classification from an ACP error returned by `lume-agent`.
+fn lume_api_error_code(error: &agent_client_protocol::Error) -> Option<String> {
+    let kind = error.data.as_ref()?.get("lumeApi")?.as_str()?;
+    match kind {
+        "auth" | "rate_limit" | "model" | "unreachable" | "bad_response" | "service" => {
+            Some(format!("lume_api:{kind}"))
+        }
+        _ => None,
+    }
+}
+
+/// Build the `_meta` object for `session/new` and `session/resume` per 06.1-CONTRACT.
+pub(crate) fn api_session_meta(
+    api: &crate::browser::settings::ApiConnection,
+    key: Option<&super::keychain::SecretKey>,
+    model_override: Option<&str>,
+    sessions_dir: &std::path::Path,
+) -> agent_client_protocol::v1::schema::Meta {
+    let model = model_override
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(api.model.as_str());
+    let value = serde_json::json!({
+        "lumeApi": {
+            "baseUrl": api.base_url.trim_end_matches('/'),
+            "key": key.map_or("", |s| s.expose()),
+            "model": model,
+            "sessionsDir": sessions_dir.to_string_lossy(),
+        }
+    });
+    value.as_object().cloned().unwrap_or_default()
 }
 
 /// Host permission policy (Task 3): allow_once by kind for Lume's own
@@ -1273,7 +1339,14 @@ async fn run_client_inner(
         seq: 0,
         text: trf(
             "Finding {name}…",
-            &[("name", def.command.first().map_or("", String::as_str))],
+            &[(
+                "name",
+                if def.is_api() {
+                    def.display_name.as_str()
+                } else {
+                    def.command.first().map_or("", String::as_str)
+                },
+            )],
         ),
     });
     let resolved = match resolve_command(&def) {
@@ -1327,13 +1400,36 @@ async fn run_client_inner(
         opencode_config_dir,
         codex_home,
     };
-    let session_request = match (def.session_options)(&params) {
+    let mut session_request = match (def.session_options)(&params) {
         Ok(r) => r,
         Err(e) => {
             emit_error(e);
             return;
         }
     };
+    if let Some(api) = &def.api {
+        let store = config
+            .key_store
+            .clone()
+            .unwrap_or_else(super::keychain::default_key_store);
+        let account = api.key_account();
+        // Run off the async executor (and off the main thread) because macOS
+        // Keychain may display an authorization prompt.
+        let secret = match tokio::task::spawn_blocking(move || store.get(&account)).await {
+            Ok(Ok(secret)) => secret,
+            Ok(Err(_)) | Err(_) => {
+                emit_error(AcpError::KeychainFailed);
+                return;
+            }
+        };
+        let sessions_dir = app_data.join("api-sessions");
+        session_request.meta = Some(api_session_meta(
+            api,
+            secret.as_ref(),
+            config.model.as_deref(),
+            &sessions_dir,
+        ));
+    }
     let mut cmd = tokio::process::Command::new(&resolved.argv[0]);
     cmd.args(&resolved.argv[1..]);
     cmd.env("PATH", &resolved.path_env);
@@ -1368,7 +1464,7 @@ async fn run_client_inner(
     };
     events.send_blocking(AcpEvent::StartingPhase {
         seq: 0,
-        text: trf("Starting {agent}…", &[("agent", def.display_name)]),
+        text: trf("Starting {agent}…", &[("agent", def.display_name.as_str())]),
     });
     let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
     let perm_def = def.clone();
@@ -1377,7 +1473,7 @@ async fn run_client_inner(
     let accum_notif = accum.clone();
     let accum_main = accum.clone();
     let accum_perm = accum.clone();
-    let display_name_main = def.display_name;
+    let display_name_main = def.display_name.clone();
     let supports_model_fallback = def.supports_model_fallback;
     let exited = Arc::new(AtomicBool::new(false));
     let exited_outer = exited.clone();
@@ -1489,7 +1585,7 @@ async fn run_client_inner(
                     seq: 0,
                     text: trf(
                         "Waiting for {agent} to be ready…",
-                        &[("agent", display_name_main)],
+                        &[("agent", display_name_main.as_str())],
                     ),
                 },
             )
@@ -1527,7 +1623,7 @@ async fn run_client_inner(
                                 seq: 0,
                                 text: trf(
                                     "{agent} could not reopen this conversation. It does not remember the messages above.",
-                                    &[("agent", display_name_main)],
+                                    &[("agent", display_name_main.as_str())],
                                 ),
                             },
                         )
@@ -1560,12 +1656,14 @@ async fn run_client_inner(
                             &tx_main,
                             AcpEvent::AgentError {
                                 seq: 0,
-                                // Not signed in shows up here first.
-                                code: if i32::from(e.code) == -32000 {
-                                    "agent_error_-32000".to_string()
-                                } else {
-                                    AcpError::SessionNewFailed.code().to_string()
-                                },
+                                // API errors carry data.lumeApi; CLI auth errors use -32000.
+                                code: lume_api_error_code(&e).unwrap_or_else(|| {
+                                    if i32::from(e.code) == -32000 {
+                                        "agent_error_-32000".to_string()
+                                    } else {
+                                        AcpError::SessionNewFailed.code().to_string()
+                                    }
+                                }),
                                 reason: sanitize_reason(&e.message),
                             },
                         )
@@ -1597,7 +1695,7 @@ async fn run_client_inner(
                                     seq: 0,
                                     text: trf(
                                         "{agent} couldn't switch to {model}.",
-                                        &[("agent", display_name_main), ("model", &name)],
+                                        &[("agent", display_name_main.as_str()), ("model", &name)],
                                     ),
                                 },
                             )
@@ -1875,7 +1973,7 @@ async fn run_client_inner(
                                     text: trf(
                                         "{agent} can't use {current} with your account. Using {next}.",
                                         &[
-                                            ("agent", display_name_main),
+                                            ("agent", display_name_main.as_str()),
                                             ("current", &current_model),
                                             ("next", &next_model),
                                         ],
@@ -1953,7 +2051,8 @@ async fn run_client_inner(
                             &tx_main,
                             AcpEvent::AgentError {
                                 seq: 0,
-                                code: format!("agent_error_{}", e.code.value()),
+                                code: lume_api_error_code(&e)
+                                    .unwrap_or_else(|| format!("agent_error_{}", e.code.value())),
                                 reason: sanitize_reason(&e.message),
                             },
                         )

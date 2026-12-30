@@ -632,10 +632,12 @@ function renderErrorCard(event) {
   primary.type = "button";
   primary.textContent = event.primary_label || tr("Try again");
   primary.addEventListener("click", () => {
-    const wasCrash = event.kind === "crash";
+    const kind = event.kind;
     removeErrorCard();
-    if (wasCrash) {
+    if (kind === "crash") {
       send({ type: "restart_agent" });
+    } else if (kind === "settings") {
+      send({ type: "open_settings", section: "agent" });
     } else {
       setRunning(true);
       showThinking();

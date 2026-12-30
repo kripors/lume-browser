@@ -31,7 +31,8 @@ use super::address::{display_url, is_secure, resolve_input_with};
 use super::chrome_ipc::{ChromeCommand, ChromeEvent, ShortcutRow, TabInfo, parse_command};
 use super::driver::js::{CONTENT_WORLD_NAME, DriverCommand, PRELUDE_JS, RECORDER_JS};
 use super::pages_ipc::{
-    self, AgentItem, BookmarkItem, DownloadAction, ExtensionItem, PageCommand, PageEvent, Section,
+    self, AgentItem, ApiConnectionItem, BookmarkItem, DownloadAction, ExtensionItem, PageCommand,
+    PageEvent, Section,
 };
 use super::session::{
     Debouncer, SessionSnapshot, SessionWriter, TabRow, default_db_path, load_snapshot_from,
@@ -1261,7 +1262,7 @@ struct State {
     /// (id, display name) of the agent the live `acp_client` was
     /// spawned with: text emitted for that client's in-flight events
     /// keeps naming that agent, never a newly picked one.
-    acp_client_agent: Option<(&'static str, &'static str)>,
+    acp_client_agent: Option<(String, String)>,
     connection: ConnectionState,
     /// What each agent offers and uses, by agent id, once it was asked.
     models: HashMap<String, crate::acp::client::Models>,
@@ -1458,10 +1459,12 @@ fn settings_file_path() -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|d| d.join("lume").join("settings.json"))
 }
 
+#[cfg(not(test))]
 fn legacy_layout_path() -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|d| d.join("lume").join("layout.txt"))
 }
 
+#[cfg(not(test))]
 fn legacy_adblock_off_path() -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|d| d.join("lume").join("adblock").join("off.txt"))
 }
@@ -1471,6 +1474,9 @@ static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
 fn settings_mutex() -> &'static Mutex<Settings> {
     static SETTINGS: std::sync::OnceLock<Mutex<Settings>> = std::sync::OnceLock::new();
     SETTINGS.get_or_init(|| {
+        #[cfg(test)]
+        let loaded = Settings::default();
+        #[cfg(not(test))]
         let loaded = settings_file_path()
             .map(|p| {
                 let layout = legacy_layout_path().unwrap_or_default();
@@ -1502,6 +1508,7 @@ struct SettingsChanges {
     colors: bool,
     layout: bool,
     agent: bool,
+    api_connections: bool,
     ads: bool,
     cookies: bool,
     search: bool,
@@ -1517,6 +1524,7 @@ impl SettingsChanges {
             || self.colors
             || self.layout
             || self.agent
+            || self.api_connections
             || self.ads
             || self.cookies
             || self.search
@@ -1534,6 +1542,7 @@ fn diff_settings(old: &Settings, new: &Settings) -> SettingsChanges {
         colors: old.color_theme != new.color_theme || old.wallpaper != new.wallpaper,
         layout: old.tabs_side != new.tabs_side,
         agent: old.agent != new.agent,
+        api_connections: old.api_connections != new.api_connections,
         ads: old.block_ads != new.block_ads || old.ads_allowed_sites != new.ads_allowed_sites,
         cookies: old.cookies_blocked_sites != new.cookies_blocked_sites,
         search: old.search_engine != new.search_engine,
@@ -1842,11 +1851,11 @@ static AGENTS: Mutex<AgentsCache> = Mutex::new(AgentsCache {
 });
 
 fn default_agent_items() -> Vec<AgentItem> {
-    crate::acp::agent::agent_registry()
+    crate::acp::agent::builtin_agent_registry()
         .into_iter()
         .map(|def| AgentItem {
-            id: def.id.to_string(),
-            name: def.display_name.to_string(),
+            id: def.id,
+            name: def.display_name,
             found: false,
         })
         .collect()
@@ -1862,12 +1871,12 @@ fn agent_items() -> Vec<AgentItem> {
         let (tx, rx) = std::sync::mpsc::channel();
         cache.rx = Some(rx);
         std::thread::spawn(move || {
-            let items = crate::acp::agent::agent_registry()
+            let items = crate::acp::agent::builtin_agent_registry()
                 .into_iter()
                 .map(|def| AgentItem {
                     found: crate::acp::agent::resolve_command(&def).is_ok(),
-                    id: def.id.to_string(),
-                    name: def.display_name.to_string(),
+                    id: def.id,
+                    name: def.display_name,
                 })
                 .collect::<Vec<_>>();
             let _ = tx.send(items);
@@ -1875,6 +1884,192 @@ fn agent_items() -> Vec<AgentItem> {
         });
     }
     default_agent_items()
+}
+
+enum ApiKeyJob {
+    CheckAll {
+        connections: Vec<super::settings::ApiConnection>,
+    },
+    Save {
+        window_id: String,
+        tab_id: TabId,
+        is_edit: bool,
+        conn: super::settings::ApiConnection,
+        old_account: Option<String>,
+        new_key: Option<crate::acp::keychain::SecretKey>,
+        clear_key: bool,
+    },
+    Delete(super::settings::ApiConnection),
+}
+
+enum ApiKeyResult {
+    StatusUpdated,
+    Saved {
+        window_id: String,
+        tab_id: TabId,
+        is_edit: bool,
+        conn: super::settings::ApiConnection,
+        origin_changed: bool,
+        key_cleared: bool,
+    },
+    SaveFailed {
+        window_id: String,
+        tab_id: TabId,
+        error: String,
+    },
+}
+
+static API_KEY_STATUS: std::sync::OnceLock<Mutex<HashMap<String, bool>>> =
+    std::sync::OnceLock::new();
+static API_KEY_RESULTS: Mutex<Vec<ApiKeyResult>> = Mutex::new(Vec::new());
+
+fn api_key_status_map() -> &'static Mutex<HashMap<String, bool>> {
+    API_KEY_STATUS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn push_api_key_result(result: ApiKeyResult) {
+    API_KEY_RESULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(result);
+    wake_loop();
+}
+
+fn take_api_key_results() -> Vec<ApiKeyResult> {
+    std::mem::take(&mut *API_KEY_RESULTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Keychain update for saving an API connection, off the main thread.
+/// `old_account` is the key's previous place when the origin changed: the new
+/// key is stored first, then the old one goes. Returns `(has_key, key_cleared)`.
+fn apply_api_key_mutation(
+    store: &dyn crate::acp::keychain::KeyStore,
+    account: &str,
+    old_account: Option<&str>,
+    new_key: Option<&crate::acp::keychain::SecretKey>,
+    clear_key: bool,
+) -> Result<(bool, bool), crate::acp::keychain::KeychainError> {
+    if let Some(secret) = new_key {
+        store.set(account, secret)?;
+    } else if clear_key {
+        store.delete(account)?;
+    }
+    if let Some(old) = old_account {
+        store.delete(old)?;
+    }
+    if new_key.is_some() {
+        return Ok((true, false));
+    }
+    if clear_key || old_account.is_some() {
+        return Ok((false, true));
+    }
+    Ok((store.has(account).unwrap_or(false), false))
+}
+
+fn api_key_worker() -> &'static std::sync::mpsc::Sender<ApiKeyJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<ApiKeyJob>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ApiKeyJob>();
+        std::thread::Builder::new()
+            .name("lume-keychain".into())
+            .spawn(move || {
+                let store = crate::acp::keychain::default_key_store();
+                for job in rx {
+                    match job {
+                        ApiKeyJob::CheckAll { connections } => {
+                            let next: HashMap<_, _> = connections
+                                .into_iter()
+                                .map(|c| {
+                                    let has = store.has(&c.key_account()).unwrap_or(false);
+                                    (c.id, has)
+                                })
+                                .collect();
+                            let mut status = api_key_status_map()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if *status != next {
+                                *status = next;
+                                drop(status);
+                                push_api_key_result(ApiKeyResult::StatusUpdated);
+                            }
+                        }
+                        ApiKeyJob::Save {
+                            window_id,
+                            tab_id,
+                            is_edit,
+                            conn,
+                            old_account,
+                            new_key,
+                            clear_key,
+                        } => {
+                            match apply_api_key_mutation(
+                                store.as_ref(),
+                                &conn.key_account(),
+                                old_account.as_deref(),
+                                new_key.as_ref(),
+                                clear_key,
+                            ) {
+                                Ok((has_key, key_cleared)) => {
+                                    api_key_status_map()
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(conn.id.clone(), has_key);
+                                    push_api_key_result(ApiKeyResult::Saved {
+                                        window_id,
+                                        tab_id,
+                                        is_edit,
+                                        conn,
+                                        origin_changed: old_account.is_some(),
+                                        key_cleared,
+                                    });
+                                }
+                                Err(_) => {
+                                    push_api_key_result(ApiKeyResult::SaveFailed {
+                                        window_id,
+                                        tab_id,
+                                        error: tr("Couldn't save the key in Keychain.").into(),
+                                    });
+                                }
+                            }
+                        }
+                        ApiKeyJob::Delete(conn) => {
+                            if store.delete(&conn.key_account()).is_err() {
+                                tracing::error!("keychain: could not delete a key");
+                            }
+                            api_key_status_map()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&conn.id);
+                            push_api_key_result(ApiKeyResult::StatusUpdated);
+                        }
+                    }
+                }
+            })
+            .expect("spawn keychain thread");
+        tx
+    })
+}
+
+fn request_api_key_status(connections: &[super::settings::ApiConnection]) {
+    let _ = api_key_worker().send(ApiKeyJob::CheckAll {
+        connections: connections.to_vec(),
+    });
+}
+
+fn api_connection_items(connections: &[super::settings::ApiConnection]) -> Vec<ApiConnectionItem> {
+    let status = api_key_status_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    connections
+        .iter()
+        .map(|c| ApiConnectionItem {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            base_url: c.base_url.clone(),
+            model: c.model.clone(),
+            has_key: status.get(&c.id).copied().unwrap_or(false),
+        })
+        .collect()
 }
 
 fn agents_updated() -> bool {
@@ -2090,11 +2285,82 @@ fn error_card_data(
     agent: &str,
     agent_id: &str,
 ) -> Option<ErrorCardData> {
+    let def = crate::acp::agent::agent_def_by_id(agent_id).unwrap_or_else(|| {
+        if agent_id.starts_with("api-") {
+            crate::acp::agent::api_agent_def(&super::settings::ApiConnection {
+                id: agent_id.to_string(),
+                name: agent.to_string(),
+                base_url: "https://example.invalid".to_string(),
+                model: String::new(),
+            })
+        } else {
+            crate::acp::agent::claude_code()
+        }
+    });
+    error_card_data_for_def(&def, code, reason, agent)
+}
+
+fn error_card_data_for_def(
+    def: &crate::acp::agent::AgentDef,
+    code: &str,
+    reason: Option<String>,
+    agent: &str,
+) -> Option<ErrorCardData> {
     use crate::acp::client::StartError;
     let named = |text| trf(text, &[("agent", agent)]);
-    let def =
-        crate::acp::agent::agent_def_by_id(agent_id).unwrap_or_else(crate::acp::agent::claude_code);
-    match StartError::classify(&def, code, reason.as_deref()) {
+    // lume-agent's own reasons are English; the service's pass through.
+    let reason = if def.is_api() {
+        reason.map(|r| tr(&r).to_string())
+    } else {
+        reason
+    };
+    match StartError::classify(def, code, reason.as_deref()) {
+        Some(StartError::KeychainFailed) => {
+            return Some(ErrorCardData {
+                kind: "retry",
+                heading: tr("Couldn't read the key from Keychain.").into(),
+                body: tr("Allow Keychain access for Lume, then try again.").into(),
+                reason: None,
+                primary_label: tr("Try again").into(),
+                link: None,
+            });
+        }
+        Some(StartError::ApiMissingHelper) => {
+            return Some(ErrorCardData {
+                kind: "retry",
+                heading: named("{agent} couldn't start."),
+                body: tr("Lume couldn't find its API agent helper.").into(),
+                reason: None,
+                primary_label: tr("Try again").into(),
+                link: None,
+            });
+        }
+        Some(StartError::ApiAuth) => {
+            return Some(ErrorCardData {
+                kind: "settings",
+                heading: tr("The key was refused").into(),
+                body: tr("Check or replace the key in Settings.").into(),
+                reason,
+                primary_label: tr("Open Settings").into(),
+                link: None,
+            });
+        }
+        Some(StartError::ApiOther(kind)) => {
+            let heading = match kind.as_str() {
+                "rate_limit" => named("{agent} hit a rate limit."),
+                "unreachable" => named("Couldn't reach {agent}."),
+                "model" => named("{agent} couldn't use that model."),
+                _ => named("{agent} couldn't do that."),
+            };
+            return Some(ErrorCardData {
+                kind: "retry",
+                heading,
+                body: tr("Check the connection or try again.").into(),
+                reason,
+                primary_label: tr("Try again").into(),
+                link: None,
+            });
+        }
         Some(StartError::MissingNode) => {
             return Some(ErrorCardData {
                 kind: "retry",
@@ -2133,7 +2399,7 @@ fn error_card_data(
             });
         }
         Some(StartError::NotSignedIn) => {
-            let cmd = sign_in_command(agent_id);
+            let cmd = sign_in_command(&def.id);
             let body = if cmd.is_empty() {
                 named(
                     "Sign in with {agent}'s own command in Terminal, then try again. Lume never asks for your password or key.",
@@ -2155,7 +2421,7 @@ fn error_card_data(
         }
         None => {}
     }
-    // An adapter-less agent (opencode) that never answers initialize
+    // An adapter-less agent (opencode, API agent) that never answers initialize
     // is a crash, not a failed download.
     if code == "initialize_failed" || (code == "session_new_failed" && reason.is_none()) {
         return Some(crash_card_data(agent));
@@ -2546,7 +2812,14 @@ impl Shared {
             .into_iter()
             .map(|c| super::panel_ipc::ChatItem {
                 agent: crate::acp::agent::agent_def_by_id(&c.agent_id)
-                    .map_or(c.agent_id, |def| def.display_name.to_string()),
+                    .map(|def| def.display_name)
+                    .unwrap_or_else(|| {
+                        if c.agent_id.starts_with("api-") {
+                            tr("Removed connection").to_string()
+                        } else {
+                            c.agent_id
+                        }
+                    }),
                 id: c.id,
                 title: c.title,
                 updated_at: c.updated_at,
@@ -3572,6 +3845,7 @@ impl Shared {
         let download_dir_shown = effective_download_dir();
         let extensions = extension_items();
         let agents = agent_items();
+        let api_connections = api_connection_items(&values.api_connections);
         {
             let mut state = self.0.lock().unwrap();
             if state.lume_page.map(|(tab, _)| tab) == Some(id) {
@@ -3585,6 +3859,7 @@ impl Shared {
                 download_dir_shown,
                 extensions,
                 agents,
+                api_connections,
             },
         );
     }
@@ -4119,6 +4394,9 @@ impl Shared {
                     },
                 );
                 let settings = settings_snapshot();
+                if !settings.api_connections.is_empty() {
+                    request_api_key_status(&settings.api_connections);
+                }
                 self.emit_page_appearance(&settings);
                 self.send_page_settings_to_current();
                 self.send_page_bookmarks_to_current();
@@ -4268,6 +4546,27 @@ impl Shared {
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = (ext_id, on);
+            }
+            PageCommand::ApiConnectionSave {
+                id: conn_id,
+                name,
+                base_url,
+                model,
+                key,
+                clear_key,
+            } => {
+                self.handle_api_connection_save(id, conn_id, name, base_url, model, key, clear_key);
+            }
+            PageCommand::ApiConnectionDelete { id: conn_id } => {
+                let old = settings_snapshot().api_connection(&conn_id).cloned();
+                let removed = update_settings(|settings| {
+                    settings.remove_api_connection(&conn_id);
+                });
+                if let Some(conn) = old.filter(|_| removed) {
+                    let _ = api_key_worker().send(ApiKeyJob::Delete(conn));
+                } else {
+                    self.send_page_settings_to_current();
+                }
             }
             PageCommand::ChooseDownloadDir => self.choose_download_dir(),
             PageCommand::SitesGet => self.request_sites(),
@@ -4432,8 +4731,194 @@ impl Shared {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_api_connection_save(
+        &self,
+        tab_id: TabId,
+        conn_id: Option<String>,
+        name: String,
+        base_url: String,
+        model: String,
+        key: Option<crate::acp::keychain::SecretKey>,
+        clear_key: bool,
+    ) {
+        use super::settings::{
+            ApiConnection, MAX_API_CONNECTIONS, new_api_connection_id, validate_api_base_url,
+        };
+        let fail = |msg: &str| {
+            self.send_page_event_to(
+                tab_id,
+                &PageEvent::ApiConnectionResult {
+                    ok: false,
+                    error: Some(tr(msg).into()),
+                    origin_changed: false,
+                    key_cleared: false,
+                },
+            );
+        };
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty()
+            || trimmed_name.chars().count() > 200
+            || trimmed_name.chars().any(|c| c.is_control())
+        {
+            fail("Enter a name.");
+            return;
+        }
+        if validate_api_base_url(&base_url).is_none() {
+            fail("Enter an https:// address (or http:// for localhost).");
+            return;
+        }
+        let trimmed_model = model.trim();
+        if trimmed_model.chars().count() > 200 || trimmed_model.chars().any(|c| c.is_control()) {
+            fail("Enter a valid model name.");
+            return;
+        }
+        let clean_key = match key {
+            None => None,
+            Some(secret) => {
+                let trimmed = secret.expose().trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.chars().any(|c| c.is_control()) {
+                    fail("Key contains invalid characters.");
+                    return;
+                } else {
+                    Some(crate::acp::keychain::SecretKey::new(trimmed.to_string()))
+                }
+            }
+        };
+        let snapshot = settings_snapshot();
+        let (is_edit, target_id, old) = match conn_id {
+            None => {
+                if snapshot.api_connections.len() >= MAX_API_CONNECTIONS {
+                    fail("You can add at most 20 connections.");
+                    return;
+                }
+                (false, new_api_connection_id(), None)
+            }
+            Some(existing_id) => {
+                let Some(old) = snapshot.api_connection(&existing_id) else {
+                    fail("Connection no longer exists.");
+                    self.send_page_settings_to_current();
+                    return;
+                };
+                (true, existing_id, Some(old.clone()))
+            }
+        };
+        let Some(conn) =
+            ApiConnection::validate(&target_id, trimmed_name, &base_url, trimmed_model)
+        else {
+            fail("Check the connection details.");
+            return;
+        };
+        let old_account = old
+            .map(|c| c.key_account())
+            .filter(|account| *account != conn.key_account());
+        let window_id = self.0.lock().unwrap().window_id.clone();
+        let _ = api_key_worker().send(ApiKeyJob::Save {
+            window_id,
+            tab_id,
+            is_edit,
+            conn,
+            old_account,
+            new_key: clean_key,
+            clear_key,
+        });
+    }
+
     fn poll_lume_page(&self) {
         let agents_changed = agents_updated();
+        let key_results = take_api_key_results();
+        for res in key_results {
+            match res {
+                ApiKeyResult::StatusUpdated => {
+                    for win in all_windows() {
+                        win.send_page_settings_to_current();
+                    }
+                }
+                ApiKeyResult::Saved {
+                    window_id,
+                    tab_id,
+                    is_edit,
+                    conn,
+                    origin_changed,
+                    key_cleared,
+                } => {
+                    let conn_id = conn.id.clone();
+                    let saved = conn.clone();
+                    let changed = update_settings(|settings| {
+                        if is_edit {
+                            let _ = settings.update_api_connection(conn);
+                        } else {
+                            let _ = settings.add_api_connection(conn);
+                        }
+                    });
+                    if settings_snapshot().api_connection(&conn_id).is_none() {
+                        // Removed while the key was being saved.
+                        let _ = api_key_worker().send(ApiKeyJob::Delete(saved));
+                    }
+                    if !changed {
+                        for win in all_windows() {
+                            let idle_client = {
+                                let mut state = win.0.lock().unwrap();
+                                state.models.remove(&conn_id);
+                                if !state.connection.has_messages
+                                    && !state.acp_runs.running()
+                                    && state
+                                        .acp_client_agent
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| id == &conn_id)
+                                {
+                                    state.acp_client_agent = None;
+                                    state.last_failed_prompt = None;
+                                    state.acp_client.take()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(client) = idle_client {
+                                client.shutdown();
+                                drop(client);
+                            }
+                            win.emit_models();
+                            win.send_page_settings_to_current();
+                        }
+                    }
+                    for win in all_windows() {
+                        if win.0.lock().unwrap().window_id == window_id {
+                            win.send_page_event_to(
+                                tab_id,
+                                &PageEvent::ApiConnectionResult {
+                                    ok: true,
+                                    error: None,
+                                    origin_changed,
+                                    key_cleared,
+                                },
+                            );
+                        }
+                    }
+                }
+                ApiKeyResult::SaveFailed {
+                    window_id,
+                    tab_id,
+                    error,
+                } => {
+                    for win in all_windows() {
+                        if win.0.lock().unwrap().window_id == window_id {
+                            win.send_page_event_to(
+                                tab_id,
+                                &PageEvent::ApiConnectionResult {
+                                    ok: false,
+                                    error: Some(error.clone()),
+                                    origin_changed: false,
+                                    key_cleared: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let window_id = self.0.lock().unwrap().window_id.clone();
         let results = take_site_results(&window_id);
         let open = self.0.lock().unwrap().lume_open.take();
@@ -4441,6 +4926,11 @@ impl Shared {
             && self.lume_page_id() == Some(id)
         {
             self.load_into(id, url, false);
+        }
+        if agents_changed {
+            for win in all_windows() {
+                win.send_page_settings_to_current();
+            }
         }
         let Some(id) = self.lume_page_id() else {
             return;
@@ -4461,9 +4951,6 @@ impl Shared {
         let active = self.active_id() == Some(id);
         if active {
             self.follow_page_section(id);
-        }
-        if agents_changed {
-            self.send_page_settings_to_current();
         }
         let section = {
             let state = self.0.lock().unwrap();
@@ -4812,6 +5299,64 @@ impl Shared {
         }
     }
 
+    fn on_api_connections_changed(
+        &self,
+        old: &[super::settings::ApiConnection],
+        new: &[super::settings::ApiConnection],
+    ) {
+        let mut invalidated: Vec<String> = Vec::new();
+        for prev in old {
+            match new.iter().find(|c| c.id == prev.id) {
+                None => invalidated.push(prev.id.clone()),
+                Some(cur) if cur.base_url != prev.base_url || cur.model != prev.model => {
+                    invalidated.push(prev.id.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        let (idle_client, at_home) = {
+            let mut state = self.0.lock().unwrap();
+            for id in &invalidated {
+                state.models.remove(id);
+                state.picked_models.remove(id);
+                if let Some(chats) = &state.chats {
+                    chats.delete_model(id.clone());
+                }
+            }
+            // Changes apply to the next new conversation; an open conversation
+            // keeps its process. Only an idle model-listing client (no messages)
+            // for an invalidated connection is dropped.
+            let idle_client = if !state.connection.has_messages
+                && !state.acp_runs.running()
+                && state
+                    .acp_client_agent
+                    .as_ref()
+                    .is_some_and(|(id, _)| invalidated.contains(id))
+            {
+                state.acp_client_agent = None;
+                state.last_failed_prompt = None;
+                state.acp_client.take()
+            } else {
+                None
+            };
+            (idle_client, state.home.is_some())
+        };
+        if let Some(client) = idle_client {
+            client.shutdown();
+            drop(client);
+        }
+        let active = self.0.lock().unwrap().connection.active_id.clone();
+        if invalidated.contains(&active) && !new.iter().any(|c| c.id == active) {
+            // Its connection is gone: never go on with another agent unseen.
+            self.new_conversation();
+            return;
+        }
+        self.emit_agent_list();
+        if at_home {
+            self.emit_chats();
+        }
+    }
+
     fn apply_settings(&self, old: &Settings, new: &Settings, changes: SettingsChanges) {
         if changes.layout {
             self.apply_layout_state(new.tabs_side);
@@ -4824,6 +5369,9 @@ impl Shared {
         }
         if changes.agent {
             self.on_agent_setting_changed(&new.agent);
+        }
+        if changes.api_connections {
+            self.on_api_connections_changed(&old.api_connections, &new.api_connections);
         }
         if changes.ads {
             #[cfg(target_os = "macos")]
@@ -6092,7 +6640,7 @@ impl Shared {
     /// when the mapping has one, else the inline refusal line.
     fn emit_error(&self, code: &str, reason: Option<String>) {
         let (agent_id, agent_name) = self.current_agent();
-        match error_card_data(code, reason, agent_name, agent_id) {
+        match error_card_data(code, reason, &agent_name, &agent_id) {
             Some(card) => self.emit_panel(&super::panel_ipc::PanelEvent::ErrorCard {
                 kind: card.kind.to_string(),
                 heading: card.heading,
@@ -6105,7 +6653,7 @@ impl Shared {
             None => self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
                 text: trf(
                     "{agent} refused this request. Try again later, or pick another agent above.",
-                    &[("agent", agent_name)],
+                    &[("agent", agent_name.as_str())],
                 ),
                 allow_line_id: None,
             }),
@@ -6115,10 +6663,10 @@ impl Shared {
     /// (id, name) for text emitted now: the live client's agent when
     /// one exists (its in-flight events keep its name), else the
     /// picked agent.
-    fn current_agent(&self) -> (&'static str, &'static str) {
+    fn current_agent(&self) -> (String, String) {
         let state = self.0.lock().unwrap();
-        if let Some(agent) = state.acp_client_agent {
-            return agent;
+        if let Some(agent) = &state.acp_client_agent {
+            return agent.clone();
         }
         let def = crate::acp::agent::agent_def_by_id(&state.connection.active_id)
             .unwrap_or_else(crate::acp::agent::claude_code);
@@ -6135,10 +6683,10 @@ impl Shared {
     fn emit_agent_list(&self) {
         let active_id = self.0.lock().unwrap().connection.active_id.clone();
         let options = crate::acp::agent::agent_registry()
-            .iter()
+            .into_iter()
             .map(|def| super::panel_ipc::AgentOption {
-                id: def.id.to_string(),
-                name: def.display_name.to_string(),
+                id: def.id,
+                name: def.display_name,
             })
             .collect();
         self.emit_panel(&super::panel_ipc::PanelEvent::AgentList { options, active_id });
@@ -6229,17 +6777,17 @@ impl Shared {
         {
             let mut state = self.0.lock().unwrap();
             let state = &mut *state;
-            let Some((id, _)) = state.acp_client_agent else {
+            let Some((id, _)) = state.acp_client_agent.clone() else {
                 return;
             };
             if changed && let Some(item) = models.options.iter().find(|o| o.value == models.current)
             {
-                state.picked_models.insert(id.to_string(), item.clone());
+                state.picked_models.insert(id.clone(), item.clone());
                 if let Some(chats) = &state.chats {
-                    chats.save_model(id.to_string(), item.clone());
+                    chats.save_model(id.clone(), item.clone());
                 }
             }
-            state.models.insert(id.to_string(), models);
+            state.models.insert(id, models);
         }
         self.emit_models();
     }
@@ -6639,10 +7187,11 @@ impl Shared {
                         self.emit_panel(&super::panel_ipc::PanelEvent::AllowTabConfirmed {
                             line_id,
                         });
+                        let agent_name = self.current_agent().1;
                         self.emit_panel(&super::panel_ipc::PanelEvent::SystemLine {
                             text: trf(
                                 "You allowed {agent} to change “{title}” in this conversation.",
-                                &[("agent", self.current_agent().1), ("title", &title)],
+                                &[("agent", agent_name.as_str()), ("title", &title)],
                             ),
                             allow_line_id: None,
                         });
@@ -7360,16 +7909,16 @@ impl Shared {
         let workdir = crate::acp::agent::lume_workdir().ok()?;
         let wake: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(wake_loop));
         let def = self.active_agent_def();
-        let agent_display_name = def.display_name;
+        let agent_display_name = def.display_name.clone();
         let (resume, model, read_only) = {
             let mut state = self.0.lock().unwrap();
-            state.acp_client_agent = Some((def.id, def.display_name));
+            state.acp_client_agent = Some((def.id.clone(), def.display_name.clone()));
             let resume = state
                 .chat
                 .as_ref()
                 .filter(|_| state.resume_chat)
                 .and_then(|c| c.session_id.clone());
-            let model = state.picked_models.get(def.id).map(|m| m.value.clone());
+            let model = state.picked_models.get(&def.id).map(|m| m.value.clone());
             (resume, model, state.pending_read_only)
         };
         let client = crate::acp::client::AcpClient::new(
@@ -7386,6 +7935,7 @@ impl Shared {
                 resume,
                 model,
                 app_data_dir: None,
+                key_store: None,
             },
         );
         if let Some(conv) = client.conversation() {
@@ -7541,10 +8091,18 @@ impl Shared {
             }
             if let AcpEvent::AgentError { code, reason, .. } = &ev {
                 self.emit_error(code, reason.clone());
+                if code == "lume_api:auth" {
+                    // The process holds the refused key. End it: the next
+                    // message starts with the saved key and resumes the chat.
+                    saw_exit = true;
+                    let mut state = self.0.lock().unwrap();
+                    state.resume_chat = state.chat.as_ref().is_some_and(|c| c.session_id.is_some());
+                }
                 continue;
             }
             if let AcpEvent::AgentExited { .. } = &ev {
-                let card = crash_card_data(self.current_agent().1);
+                let agent_name = self.current_agent().1;
+                let card = crash_card_data(&agent_name);
                 self.emit_panel(&super::panel_ipc::PanelEvent::ErrorCard {
                     kind: card.kind.to_string(),
                     heading: card.heading,
@@ -7564,9 +8122,10 @@ impl Shared {
             {
                 let plain = crate::acp::markdown::plain_text_of(nodes);
                 let collapsed: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+                let agent_name = self.current_agent().1;
                 Some(trf(
                     "{agent} replied. {text}",
-                    &[("agent", self.current_agent().1), ("text", &collapsed)],
+                    &[("agent", agent_name.as_str()), ("text", &collapsed)],
                 ))
             } else {
                 None
@@ -9976,6 +10535,132 @@ mod tests {
             assert!(!all.contains("curl"), "{all}");
             assert!(!all.contains("| bash") && !all.contains("|bash"), "{all}");
         }
+    }
+
+    #[test]
+    fn api_error_cards_map_lume_api_and_omit_terminal_copy() {
+        let conn = super::super::settings::ApiConnection::validate(
+            &super::super::settings::new_api_connection_id(),
+            "OpenCode Go",
+            "https://opencode.ai/inference/go/openai/v1",
+            "deepseek-v4.1-flash",
+        )
+        .unwrap();
+        let def = crate::acp::agent::api_agent_def(&conn);
+
+        let auth = error_card_data_for_def(
+            &def,
+            "lume_api:auth",
+            Some("api_key_expired: create a new key".into()),
+            &conn.name,
+        )
+        .expect("api auth card");
+        assert_eq!(auth.kind, "settings");
+        assert_eq!(auth.heading, "The key was refused");
+        assert_eq!(
+            auth.reason.as_deref(),
+            Some("api_key_expired: create a new key")
+        );
+        assert_eq!(auth.primary_label, "Open Settings");
+
+        let mut cards = vec![auth];
+        for (kind, reason) in [
+            ("rate_limit", "Too many requests"),
+            ("model", "Unknown model"),
+            ("unreachable", "Connection refused"),
+            ("bad_response", "Invalid JSON"),
+            ("service", "Upstream 503"),
+        ] {
+            let card = error_card_data_for_def(
+                &def,
+                &format!("lume_api:{kind}"),
+                Some(reason.into()),
+                &conn.name,
+            )
+            .expect("api other card");
+            assert_eq!(card.kind, "retry");
+            assert_eq!(card.reason.as_deref(), Some(reason));
+            assert_eq!(card.primary_label, "Try again");
+            cards.push(card);
+        }
+
+        let kc = error_card_data_for_def(&def, "keychain_failed", None, &conn.name)
+            .expect("keychain card");
+        assert_eq!(kc.kind, "retry");
+        assert!(kc.heading.contains("Keychain"), "{}", kc.heading);
+        assert_eq!(kc.primary_label, "Try again");
+        cards.push(kc);
+
+        // Even a generic -32000 Authentication required or missing binary on an
+        // API connection (or a removed api-<uuid>) must never show Terminal copy.
+        let generic_auth = error_card_data(
+            "agent_error_-32000",
+            Some("Authentication required".into()),
+            "OpenCode Go",
+            &conn.id,
+        )
+        .expect("api generic auth");
+        assert_eq!(generic_auth.kind, "settings");
+        assert_eq!(generic_auth.heading, "The key was refused");
+        cards.push(generic_auth);
+
+        let missing_helper =
+            error_card_data_for_def(&def, "missing_binary:lume-agent", None, &conn.name)
+                .expect("missing helper card");
+        cards.push(missing_helper);
+
+        for card in &cards {
+            let all = format!("{} {} {}", card.heading, card.body, card.primary_label);
+            assert!(!all.contains("Terminal"), "Terminal copy leaked: {all}");
+            assert!(
+                !all.contains("never asks for your password")
+                    && !all.contains("never asks for your key"),
+                "CLI no-key copy leaked: {all}"
+            );
+        }
+    }
+
+    #[test]
+    fn api_key_belongs_to_one_origin() {
+        use super::super::settings::ApiConnection;
+        use crate::acp::keychain::{KeyStore, MemoryKeyStore, SecretKey};
+
+        let id = super::super::settings::new_api_connection_id();
+        let conn = |url| ApiConnection::validate(&id, "Go", url, "").unwrap();
+        let first = conn("https://a.example/v1").key_account();
+        assert_eq!(first, conn("https://a.example/v2").key_account());
+        let second = conn("https://a.example:8443/v1").key_account();
+        let store = MemoryKeyStore::new();
+        let (one, two) = (SecretKey::new("k1".into()), SecretKey::new("k2".into()));
+        let save = |account: &str, old: Option<&str>, key, clear| {
+            apply_api_key_mutation(&store, account, old, key, clear)
+        };
+
+        assert_eq!(save(&first, None, Some(&one), false), Ok((true, false)));
+        assert_eq!(save(&first, None, None, false), Ok((true, false)));
+        // New origin without a key: nothing is carried over.
+        assert_eq!(save(&second, Some(&first), None, false), Ok((false, true)));
+        assert_eq!(
+            (store.get(&first), store.get(&second)),
+            (Ok(None), Ok(None))
+        );
+        // New origin with a key: the old address never sees it.
+        assert_eq!(save(&first, None, Some(&one), false), Ok((true, false)));
+        assert_eq!(
+            save(&second, Some(&first), Some(&two), false),
+            Ok((true, false))
+        );
+        assert_eq!(
+            (store.get(&first), store.get(&second)),
+            (Ok(None), Ok(Some(two.clone())))
+        );
+        assert_eq!(save(&second, None, None, true), Ok((false, true)));
+        assert_eq!(store.get(&second), Ok(None));
+        // A failed save leaves the old key in place.
+        assert_eq!(save(&first, None, Some(&one), false), Ok((true, false)));
+        store.set_fail_writes(true);
+        assert!(save(&second, Some(&first), Some(&one), false).is_err());
+        assert_eq!(store.get(&first), Ok(Some(one)));
     }
 
     #[test]

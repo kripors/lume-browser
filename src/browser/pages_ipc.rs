@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::settings::Settings;
+use crate::acp::keychain::SecretKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,7 +69,7 @@ pub enum ClearPeriod {
 }
 
 /// Page -> host commands.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PageCommand {
     Ready,
@@ -121,6 +122,19 @@ pub enum PageCommand {
         id: String,
         on: bool,
     },
+    ApiConnectionSave {
+        id: Option<String>,
+        name: String,
+        base_url: String,
+        model: String,
+        #[serde(default)]
+        key: Option<SecretKey>,
+        #[serde(default)]
+        clear_key: bool,
+    },
+    ApiConnectionDelete {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,6 +179,17 @@ pub struct AgentItem {
     pub found: bool,
 }
 
+/// API connection summary sent to the Settings page. Never includes the key,
+/// only `has_key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiConnectionItem {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub has_key: bool,
+}
+
 /// Host -> page events, delivered as `window.__lume_receive(event)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -201,6 +226,16 @@ pub enum PageEvent {
         download_dir_shown: String,
         extensions: Vec<ExtensionItem>,
         agents: Vec<AgentItem>,
+        api_connections: Vec<ApiConnectionItem>,
+    },
+    ApiConnectionResult {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default)]
+        origin_changed: bool,
+        #[serde(default)]
+        key_cleared: bool,
     },
     Sites {
         items: Vec<String>,
@@ -423,5 +458,41 @@ mod tests {
         );
         let json = serde_json::to_string(&PageEvent::DataCleared { ok: true }).unwrap();
         assert_eq!(json, r#"{"type":"data_cleared","ok":true}"#);
+    }
+
+    #[test]
+    fn api_connection_commands_and_redacted_debug_and_settings_event() {
+        let cmd = parse_command(
+            r#"{"type":"api_connection_save","id":null,"name":"Go","base_url":"https://opencode.ai/inference/go/openai/v1","model":"","key":"sk-secret-page-cmd"}"#,
+        )
+        .expect("api_connection_save parses");
+        let dbg = format!("{cmd:?}");
+        assert!(
+            !dbg.contains("sk-secret-page-cmd"),
+            "leaked in Debug: {dbg}"
+        );
+        assert!(dbg.contains("REDACTED"), "{dbg}");
+
+        assert_eq!(
+            parse_command(r#"{"type":"api_connection_delete","id":"api-1"}"#),
+            Some(PageCommand::ApiConnectionDelete { id: "api-1".into() })
+        );
+
+        let ev = PageEvent::Settings {
+            values: Settings::default(),
+            download_dir_shown: String::new(),
+            extensions: vec![],
+            agents: vec![],
+            api_connections: vec![ApiConnectionItem {
+                id: "api-550e8400-e29b-41d4-a716-446655440000".into(),
+                name: "Go".into(),
+                base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+                model: "deepseek-v4.1-flash".into(),
+                has_key: true,
+            }],
+        };
+        let wire = serde_json::to_string(&ev).unwrap();
+        assert!(wire.contains(r#""has_key":true"#), "{wire}");
+        assert!(!wire.contains(r#""key":"#), "{wire}");
     }
 }
