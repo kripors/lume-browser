@@ -45,6 +45,7 @@ CANCEL_LABELS = ("Cancel", "Cancelar")
 DL_PAYLOAD = b"lume-windows-agent-smoke-payload\n"
 
 REPORTS = []
+LUME_STDERR = ""
 REPORTS_LOCK = threading.Lock()
 
 TEST_PAGES = {
@@ -384,6 +385,12 @@ def make_agent_shim(tmp_dir):
 
 
 def print_lume_log_tail(lume_data_dir, lines=60):
+    for path in (LUME_STDERR, os.environ.get("FAKE_REMOTE_LOG", "")):
+        if path and os.path.exists(path):
+            print(f"--- tail {path} ---", flush=True)
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f.read().splitlines()[-lines:]:
+                    print(line[:400], flush=True)
     candidates = [
         os.path.join(lume_data_dir, "lume.log"),
         os.path.join(lume_data_dir, "logs", "lume.log"),
@@ -462,11 +469,17 @@ def run_smoke(lume_exe, out_dir):
     def start_fresh_turn(hwnd, driver, label):
         prev = driver.turn_count()
         win32.focus_window(hwnd)
+        # The first tab is the New Tab page: there this key puts the cursor in the chat.
+        win32.press_combo(win32.VK_CONTROL, 0x31)
+        time.sleep(1.0)
+        win32.press_combo(win32.VK_CONTROL, win32.VK_SHIFT, win32.VK_A)
+        time.sleep(1.0)
         win32.send_unicode_text(f"turn {label}")
         win32.press_combo(win32.VK_RETURN)
         ok = driver.wait_for_turn(prev + 1, timeout=20.0)
         if not ok:
             check(f"{label}_turn_start", False, f"turn count stayed {driver.turn_count()}")
+            shot(f"fail_{label}_turn", hwnd)
         return ok
 
     def end_turn_quiet(driver):
@@ -499,16 +512,17 @@ def run_smoke(lume_exe, out_dir):
     env["FAKE_ACP_MODE"] = "remote"
     env["FAKE_REMOTE"] = remote_base
 
-    proc = subprocess.Popen([lume_exe], env=env)
+    global LUME_STDERR
+    LUME_STDERR = os.path.join(out_dir, "lume-stderr.log")
+    lume_err = open(LUME_STDERR, "wb")
+    os.environ["FAKE_REMOTE_LOG"] = remote_base + ".log"
+    proc = subprocess.Popen([lume_exe], env=env, stdout=lume_err, stderr=lume_err)
     driver = RemoteDriver(remote_base)
     try:
         hwnd = win32.find_main_window(proc.pid, timeout=25.0)
+        time.sleep(20)  # the first WebView2 start on a fresh machine is slow
         win32.focus_window(hwnd)
         shot("01_launched", hwnd)
-
-        # Open agent panel (Ctrl+Shift+A).
-        win32.press_combo(win32.VK_CONTROL, win32.VK_SHIFT, win32.VK_A)
-        time.sleep(0.8)
 
         # --- Case (a): snapshot + isolation ---
         try:
