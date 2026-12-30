@@ -486,7 +486,7 @@
     return hit;
   }
   // Verify that the innermost element under the point matches expected facts and is not an alien iframe.
-  function verifyHitTarget(el, p, expected) {
+  function verifyHitTarget(el, p, expected, opts) {
     const exp = (expected !== undefined && expected !== null) ? expected : null;
     if (exp && !factsEqual(computeActionFacts(el), exp)) return { err: 'action_changed', hit: null };
     const hit = deepHitElement(topDocOf(el), p.x, p.y, el);
@@ -494,6 +494,15 @@
     if (hit.tagName === 'IFRAME' && hit !== el) return { err: 'obscured:iframe', hit };
     if (hit.ownerDocument && el.ownerDocument && hit.ownerDocument !== el.ownerDocument && hit !== el) {
       return { err: 'obscured:iframe', hit };
+    }
+    // A label hitting its own control (e.g. wrapping a checkbox or button) is the intended target.
+    const ctrl = el.tagName === 'LABEL' ? labelControl(el) : null;
+    if (ctrl && (hit === ctrl || actionTarget(hit) === ctrl)) {
+      return { err: null, hit };
+    }
+    // Filling a contenteditable editor may hit an inline child (e.g. a link) at its centre.
+    if (opts && opts.forFill && el.isContentEditable && el.contains(hit)) {
+      return { err: null, hit };
     }
     if (hit !== el && actionTarget(hit) !== actionTarget(el)) return { err: 'action_changed', hit };
     if (exp && !factsEqual(computeActionFacts(hit), exp)) return { err: 'action_changed', hit };
@@ -649,6 +658,11 @@
     if (el.tagName === 'INPUT') return BUTTON_INPUT_TYPES.has((el.type || '').toLowerCase());
     return false;
   }
+  function isRoleButton(el) {
+    if (!el || !el.getAttribute) return false;
+    const r = clean(el.getAttribute('role'));
+    return !!r && r.split(' ')[0].toLowerCase() === 'button';
+  }
   function joinActionParts(rawParts) {
     const uniq = [];
     const seen = new _Set();
@@ -729,7 +743,7 @@
     if (!el) return { name: '', visible_name: '' };
     const tag = el.tagName;
     const itype = tag === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
-    const isTypedField = !!el.isContentEditable || tag === 'TEXTAREA'
+    const isTypedField = (!!el.isContentEditable && role !== 'button') || tag === 'TEXTAREA'
       || (tag === 'INPUT' && itype !== 'submit' && itype !== 'button' && itype !== 'reset' && itype !== 'image' && itype !== 'checkbox' && itype !== 'radio');
     if (isTypedField) {
       // Never read typed text or values from editable fields.
@@ -754,8 +768,9 @@
       }
       const ph = clean(el.getAttribute && el.getAttribute('placeholder'));
       const title = clean(el.getAttribute && el.getAttribute('title'));
-      const primary = aria || lbText || lblText || ph || title || '';
-      return { name: primary, visible_name: primary };
+      // Exclude placeholder from `name` so placeholder-only focus updates never trigger action_changed.
+      const stable = aria || lbText || lblText || title || '';
+      return { name: stable, visible_name: stable || ph || '' };
     }
     const aria = clean(el.getAttribute && el.getAttribute('aria-label'));
     let lbText = '';
@@ -956,13 +971,26 @@
     }
     return base;
   }
+  function isTypedFieldFacts(f) {
+    if (!f || f.role === 'button' || f.tag === 'button') return false;
+    if (f.tag === 'textarea') return true;
+    if (f.tag === 'input') {
+      return !BUTTON_INPUT_TYPES.has(f.input_type)
+        && f.input_type !== 'checkbox'
+        && f.input_type !== 'radio'
+        && f.input_type !== 'file';
+    }
+    return !!f.multiline;
+  }
   function factsEqual(a, b) {
     if (!a || !b) return false;
+    // Placeholder-only updates on a typed field change visible_name while name stays empty.
+    const ignorePlaceholderOnly = isTypedFieldFacts(a) && isTypedFieldFacts(b) && a.name === '' && b.name === '';
     return a.tag === b.tag
       && a.input_type === b.input_type
       && a.role === b.role
       && a.name === b.name
-      && (a.visible_name || '') === (b.visible_name || '')
+      && (ignorePlaceholderOnly || (a.visible_name || '') === (b.visible_name || ''))
       && !!a.is_http_link === !!b.is_http_link
       && !!a.is_file_picker === !!b.is_file_picker
       && !!a.submits_form === !!b.submits_form
@@ -974,7 +1002,48 @@
       && !!a.form_has_text_fields === !!b.form_has_text_fields
       && !!a.multiline === !!b.multiline;
   }
-  const GUARD_EVENTS = ['mousedown', 'mouseup', 'click', 'keydown'];
+  const GUARD_EVENTS = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'keydown'];
+  function sameOriginAncestorWindows(startWin) {
+    const wins = [];
+    const seen = new _Set();
+    let cur = startWin || window;
+    for (let depth = 0; depth < 24 && cur && !seen.has(cur); depth++) {
+      seen.add(cur);
+      wins.push(cur);
+      let parent = null;
+      try {
+        if (cur.parent && cur.parent !== cur) {
+          void cur.parent.document;
+          parent = cur.parent;
+        }
+      } catch (e) { parent = null; }
+      cur = parent;
+    }
+    return wins;
+  }
+  function toTopViewportCoords(evWin, clientX, clientY) {
+    let x = clientX, y = clientY;
+    let cur = evWin || window;
+    for (let depth = 0; depth < 24 && cur; depth++) {
+      let frame = null;
+      try { frame = cur.frameElement; } catch (e) { break; }
+      if (!frame) break;
+      const pr = rectOf(frame);
+      let padL = 0, padT = 0;
+      try {
+        const cs = styleOf(frame);
+        padL = parseFloat(cs.paddingLeft) || 0;
+        padT = parseFloat(cs.paddingTop) || 0;
+      } catch (e) {}
+      x += pr.x + (frame.clientLeft || 0) + padL;
+      y += pr.y + (frame.clientTop || 0) + padT;
+      let parentWin = null;
+      try { parentWin = frame.ownerDocument && frame.ownerDocument.defaultView; } catch (e) { break; }
+      if (!parentWin || parentWin === cur) break;
+      cur = parentWin;
+    }
+    return { x, y };
+  }
   function disarmTrustedGuard() {
     const g = trustedGuard;
     if (!g) return false;
@@ -991,19 +1060,9 @@
     }
     if (!e || !e.isTrusted) return;
     const t = e.type;
-    const isMouse = t === 'mousedown' || t === 'mouseup' || t === 'click';
+    const isMouse = t === 'pointerdown' || t === 'pointerup' || t === 'mousedown' || t === 'mouseup' || t === 'click';
     const isKey = t === 'keydown';
     if (!isMouse && !isKey) return;
-    if (isMouse) {
-      if (g.mode !== 'click') return;
-      const ex = typeof e.clientX === 'number' ? e.clientX : NaN;
-      const ey = typeof e.clientY === 'number' ? e.clientY : NaN;
-      // Do not block a real user click outside the approved point (2 px tolerance).
-      if (Number.isNaN(ex) || Number.isNaN(ey)) return;
-      if (Math.abs(ex - g.x) > 2 || Math.abs(ey - g.y) > 2) return;
-    } else if (isKey) {
-      if (g.mode !== 'type') return;
-    }
     let realTarget = null;
     try {
       const path = (nativeComposedPath && nativeComposedPath.call(e)) || (e.composedPath && e.composedPath());
@@ -1011,12 +1070,33 @@
     } catch (err) {}
     if (!realTarget) realTarget = e.target || null;
     if (realTarget && realTarget.nodeType === 3) realTarget = realTarget.parentElement || null;
+    if (isMouse) {
+      if (g.mode !== 'click') return;
+      const ex = typeof e.clientX === 'number' ? e.clientX : NaN;
+      const ey = typeof e.clientY === 'number' ? e.clientY : NaN;
+      if (Number.isNaN(ex) || Number.isNaN(ey)) return;
+      // Compare top-level viewport coordinates against the posted point so a shifted frame cannot leave the box.
+      const evWin = e.view
+        || (realTarget && realTarget.ownerDocument && realTarget.ownerDocument.defaultView)
+        || (e.currentTarget && e.currentTarget.document ? e.currentTarget : window);
+      const topPt = toTopViewportCoords(evWin, ex, ey);
+      if (Math.abs(topPt.x - g.x) > 2 || Math.abs(topPt.y - g.y) > 2) return;
+    } else if (isKey) {
+      if (g.mode !== 'type') return;
+    }
     let ok = false;
     if (realTarget && realTarget.nodeType === 1 && g.targetEl && g.targetEl.isConnected) {
       const hitAct = actionTarget(realTarget);
-      const sameTarget = hitAct === g.actionEl || realTarget === g.targetEl;
-      if (sameTarget && factsEqual(computeActionFacts(realTarget), g.expected)) {
-        ok = true;
+      const gCtrl = g.targetEl.tagName === 'LABEL' ? labelControl(g.targetEl) : null;
+      const isOwnLabelControl = !!gCtrl && (realTarget === gCtrl || hitAct === gCtrl);
+      const isInsideEditable = g.mode === 'type' && !!g.targetEl.isContentEditable && g.targetEl.contains(realTarget);
+      if (isOwnLabelControl || isInsideEditable) {
+        if (factsEqual(computeActionFacts(g.targetEl), g.expected)) ok = true;
+      } else {
+        const sameTarget = hitAct === g.actionEl || realTarget === g.targetEl;
+        if (sameTarget && factsEqual(computeActionFacts(realTarget), g.expected)) {
+          ok = true;
+        }
       }
     }
     if (!ok) {
@@ -1028,24 +1108,27 @@
     }
   }
   function installTrustedGuard(win) {
-    if (!win || guardedWindows.has(win) || typeof win.addEventListener !== 'function') return;
-    guardedWindows.add(win);
-    for (const evType of GUARD_EVENTS) {
-      try { win.addEventListener(evType, onTrustedGuardEvent, true); } catch (e) {}
+    for (const w of sameOriginAncestorWindows(win)) {
+      if (!w || guardedWindows.has(w) || typeof w.addEventListener !== 'function') continue;
+      guardedWindows.add(w);
+      for (const evType of GUARD_EVENTS) {
+        try { w.addEventListener(evType, onTrustedGuardEvent, true); } catch (e) {}
+      }
     }
   }
-  function armTrustedGuard(mode, el, expected, localX, localY) {
+  function armTrustedGuard(mode, el, expected, topX, topY) {
     disarmTrustedGuard();
     const exp = (expected !== undefined && expected !== null) ? expected : computeActionFacts(el);
     const view = (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
     installTrustedGuard(view);
+    installTrustedGuard(window);
     const g = {
       mode,
       targetEl: el,
       actionEl: actionTarget(el),
       expected: exp,
-      x: localX,
-      y: localY,
+      x: topX,
+      y: topY,
       blocked: false,
       clicked: false,
       armedAt: Date.now(),
@@ -1064,12 +1147,16 @@
       return { ok: true, value: { blocked } };
     } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
   }
-  // Re-check facts and hit test after nativeFocus to close focus-handler TOCTOU.
-  function recheckAfterFocus(el, expected) {
+  // Re-check facts (and hit test for trusted verbs) after nativeFocus to close focus-handler TOCTOU.
+  function recheckAfterFocus(el, expected, opts) {
     if (!el || !el.isConnected) return 'action_changed';
+    if (expected !== undefined && expected !== null && !factsEqual(computeActionFacts(el), expected)) {
+      return 'action_changed';
+    }
+    if (opts && opts.checkHit === false) return { err: null };
     const p2 = prepare(el);
     if (p2.err) return 'action_changed';
-    const hit2 = verifyHitTarget(el, p2, expected);
+    const hit2 = verifyHitTarget(el, p2, expected, opts);
     if (hit2.err) return 'action_changed';
     return p2;
   }
@@ -1099,15 +1186,37 @@
       if (typeof p2 === 'string') return fail(p2);
       const tag = _str(el.tagName || '').toLowerCase();
       if (tag !== 'select' && !p2.inSelect) {
-        armTrustedGuard('click', el, checkExp, p2.localX, p2.localY);
+        armTrustedGuard('click', el, checkExp, p2.x, p2.y);
       }
       return { ok: true, value: { x: p2.x, y: p2.y, tag, in_select: !!p2.inSelect } };
     } catch (e) { disarmTrustedGuard(); return fail(_str(e && e.message ? e.message : e)); }
   }
-  function armTrusted(ref) {
+  function armTrusted(ref, expected) {
     try {
       const el = resolve(ref);
-      if (!el) return fail('stale_ref');
+      if (!el) { disarmTrustedGuard(); return fail('stale_ref'); }
+      if (trustedGuard && trustedGuard.blocked) {
+        disarmTrustedGuard();
+        return fail('action_changed');
+      }
+      const checkExp = (expected !== undefined && expected !== null)
+        ? expected
+        : (trustedGuard && trustedGuard.targetEl === el && trustedGuard.expected)
+          ? trustedGuard.expected
+          : computeActionFacts(el);
+      // Repeat the facts and hit check last before the host posts the click.
+      if (!factsEqual(computeActionFacts(el), checkExp)) {
+        disarmTrustedGuard();
+        return fail('action_changed');
+      }
+      const p = prepare(el);
+      if (p.err) { disarmTrustedGuard(); return fail('action_changed'); }
+      const hitCheck = verifyHitTarget(el, p, checkExp);
+      if (hitCheck.err) { disarmTrustedGuard(); return fail('action_changed'); }
+      const tag = _str(el.tagName || '').toLowerCase();
+      if (tag !== 'select' && !p.inSelect) {
+        armTrustedGuard('click', el, checkExp, p.x, p.y);
+      }
       trustedHitRec = null;
       if (!armedTrusted.has(el)) {
         armedTrusted.add(el);
@@ -1119,8 +1228,8 @@
           }, true);
         }
       }
-      return { ok: true, value: { armed: true } };
-    } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
+      return { ok: true, value: { armed: true, x: p.x, y: p.y } };
+    } catch (e) { disarmTrustedGuard(); return fail(_str(e && e.message ? e.message : e)); }
   }
   function trustedHit() {
     try {
@@ -1142,7 +1251,7 @@
       }
       const tag = el.tagName;
       const type = (el.type || '').toLowerCase();
-      if (tag === 'INPUT' && BUTTON_INPUT_TYPES.has(type)) return fail('not_actionable:unsupported');
+      if ((tag === 'INPUT' && BUTTON_INPUT_TYPES.has(type)) || isRoleButton(el)) return fail('not_actionable:unsupported');
       const editable = !!el.isContentEditable;
       const isText = (tag === 'INPUT' && type !== 'checkbox' && type !== 'radio' && type !== 'file' && !BUTTON_INPUT_TYPES.has(type)) || tag === 'TEXTAREA';
       if (!isText && !editable) return fail('not_actionable:unsupported');
@@ -1151,10 +1260,10 @@
       highlight(el);
       const preValue = valueOf(el);
       try { nativeFocus.call(el); } catch (e) {}
-      const p2 = recheckAfterFocus(el, checkExp);
+      const p2 = recheckAfterFocus(el, checkExp, { forFill: true });
       if (typeof p2 === 'string') return fail(p2);
       const type2 = (el.type || '').toLowerCase();
-      if (el.tagName === 'INPUT' && BUTTON_INPUT_TYPES.has(type2)) return fail('action_changed');
+      if ((el.tagName === 'INPUT' && BUTTON_INPUT_TYPES.has(type2)) || isRoleButton(el)) return fail('action_changed');
       try {
         if (isText && typeof el.setSelectionRange === 'function') {
           el.setSelectionRange(0, _str(el.value == null ? '' : el.value).length);
@@ -1166,7 +1275,7 @@
         }
       } catch (e) {}
       armEvidence(el, true, preValue);
-      armTrustedGuard('type', el, checkExp, p2.localX, p2.localY);
+      armTrustedGuard('type', el, checkExp, p2.x, p2.y);
       return { ok: true, value: { x: p2.x, y: p2.y, multiline: tag === 'TEXTAREA' || editable, preValue } };
     } catch (e) { disarmTrustedGuard(); return fail(_str(e && e.message ? e.message : e)); }
   }
@@ -1182,7 +1291,7 @@
       if (p.err) return fail(p.err);
       highlight(el);
       try { nativeFocus.call(el); } catch (e) {}
-      const p2 = recheckAfterFocus(el, checkExp);
+      const p2 = recheckAfterFocus(el, checkExp, { checkHit: false });
       if (typeof p2 === 'string') return fail(p2);
       armEvidence(el, true);
       const r = rectOf(el);
@@ -1207,7 +1316,7 @@
       }
       const tag = el.tagName;
       const type = (el.type || '').toLowerCase();
-      if (tag === 'INPUT' && BUTTON_INPUT_TYPES.has(type)) return fail('not_actionable:unsupported');
+      if ((tag === 'INPUT' && BUTTON_INPUT_TYPES.has(type)) || isRoleButton(el)) return fail('not_actionable:unsupported');
       const supported = (tag === 'INPUT' && (type === 'checkbox' || type === 'radio'))
         || tag === 'SELECT'
         || !!el.isContentEditable
@@ -1218,10 +1327,10 @@
       if (p.err) return fail(p.err);
       highlight(el);
       try { nativeFocus.call(el); } catch (e) {}
-      const p2 = recheckAfterFocus(el, checkExp);
+      const p2 = recheckAfterFocus(el, checkExp, { checkHit: false });
       if (typeof p2 === 'string') return fail(p2);
       const type2 = (el.type || '').toLowerCase();
-      if (el.tagName === 'INPUT' && BUTTON_INPUT_TYPES.has(type2)) return fail('action_changed');
+      if ((el.tagName === 'INPUT' && BUTTON_INPUT_TYPES.has(type2)) || isRoleButton(el)) return fail('action_changed');
       let readback;
       if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
         const want = value === 'true';

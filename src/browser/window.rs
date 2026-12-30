@@ -466,10 +466,28 @@ fn is_extension_url(url: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct ResponderRef(objc2::rc::Retained<objc2_app_kit::NSResponder>);
+
+#[cfg(target_os = "macos")]
+impl PartialEq for ResponderRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(
+            objc2::rc::Retained::as_ptr(&self.0),
+            objc2::rc::Retained::as_ptr(&other.0),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
 thread_local! {
     /// Webviews whose page called `window.close()`, drained by `poll`.
     static CLOSED_BY_PAGE: std::cell::RefCell<Vec<objc2::rc::Retained<objc2_web_kit::WKWebView>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Saved keyboard owner per window while a trusted fill holds first responder.
+    static SAVED_TRUSTED_RESPONDERS: std::cell::RefCell<
+        HashMap<String, super::driver::trusted::SavedResponder<ResponderRef>>,
+    > = std::cell::RefCell::new(HashMap::new());
 }
 
 /// wry's UI delegate ignores `window.close()`, which would leave sign-in
@@ -5767,7 +5785,12 @@ impl Shared {
         tab: TabId,
         post: &super::driver::js::TrustedPost,
     ) -> Result<(), super::driver::DriverError> {
-        let (visible_active, zoom_percent, window) = {
+        if matches!(post, super::driver::js::TrustedPost::RestoreResponder) {
+            #[cfg(target_os = "macos")]
+            self.restore_trusted_responder_macos(tab);
+            return Ok(());
+        }
+        let (visible_active, zoom_percent, window, window_id) = {
             let state = self.0.lock().unwrap();
             let tab_state = state.model.get(tab);
             let visible = state.model.active_id() == Some(tab)
@@ -5777,16 +5800,17 @@ impl Shared {
                 visible,
                 tab_state.map(|t| t.zoom).unwrap_or(100.0),
                 state.window.clone(),
+                state.window_id.clone(),
             )
         };
         super::driver::js::trusted_gate(true, visible_active)?;
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (post, zoom_percent, window);
+            let _ = (post, zoom_percent, window, window_id);
             Err(super::driver::DriverError::TrustedInputUnavailable)
         }
         #[cfg(target_os = "macos")]
-        self.execute_trusted_post_macos(tab, post, zoom_percent, window)
+        self.execute_trusted_post_macos(tab, post, zoom_percent, window, window_id)
     }
 
     #[cfg(target_os = "macos")]
@@ -5796,9 +5820,8 @@ impl Shared {
         post: &super::driver::js::TrustedPost,
         zoom_percent: f64,
         window: Option<Arc<Window>>,
+        window_id: String,
     ) -> Result<(), super::driver::DriverError> {
-        use std::ffi::c_void;
-
         use objc2_app_kit::NSResponder;
         use objc2_foundation::NSPoint;
         use tao::platform::macos::WindowExtMacOS;
@@ -5834,16 +5857,24 @@ impl Shared {
                     super::driver::trusted::deliver_click(wv, window_number, location)
                 }
                 TrustedPost::Type { .. } | TrustedPost::Backspace => {
-                    // Make the page webview first responder WITHOUT
-                    // activating the app or raising the window, deliver
-                    // keys directly to it, then restore the previous
-                    // first responder (e.g. the address bar) so focus
-                    // is not stolen when it was elsewhere.
-                    let prev = ns_window.firstResponder();
+                    // Hold first responder on the page until fill_checked
+                    // finishes read-back (restored via RestoreResponder), so
+                    // async WebKit key handling never leaks into the chat.
+                    let current = ns_window.firstResponder().map(ResponderRef);
                     let responder: &NSResponder = wv;
+                    let page_ref = ResponderRef(objc2::Message::retain(responder));
+                    SAVED_TRUSTED_RESPONDERS.with(|map| {
+                        let mut m = map.borrow_mut();
+                        let saved = m.remove(&window_id);
+                        if let Some(next) = super::driver::trusted::take_responder_for_type(
+                            saved, current, page_ref,
+                        ) {
+                            m.insert(window_id.clone(), next);
+                        }
+                    });
                     let _ = ns_window.makeFirstResponder(Some(responder));
                     let location = wv.convertPoint_toView(NSPoint::new(0.0, 0.0), None);
-                    let delivered = match post {
+                    match post {
                         TrustedPost::Type {
                             text,
                             allow_newline,
@@ -5858,16 +5889,9 @@ impl Shared {
                             )
                         }
                         _ => super::driver::trusted::deliver_backspace(wv, window_number, location),
-                    };
-                    if let Some(prev) = &prev {
-                        let prev_ptr = objc2::rc::Retained::as_ptr(prev) as *const c_void;
-                        let page_ptr = wv as *const objc2_web_kit::WKWebView as *const c_void;
-                        if prev_ptr != page_ptr {
-                            let _ = ns_window.makeFirstResponder(Some(prev));
-                        }
                     }
-                    delivered
                 }
+                TrustedPost::RestoreResponder => Ok(()),
             };
         });
         // `wv` here is the cloned Retained; dropping it after delivery
@@ -5876,6 +5900,53 @@ impl Shared {
             return Err(DriverError::TabNotVisible);
         }
         result
+    }
+
+    /// Return keyboard first responder after trusted fill read-back ends, only
+    /// if the page webview is still first responder and the window/tab live.
+    #[cfg(target_os = "macos")]
+    fn restore_trusted_responder_macos(&self, tab: TabId) {
+        use objc2_app_kit::NSResponder;
+        use tao::platform::macos::WindowExtMacOS;
+
+        let (window_id, window) = {
+            let state = self.0.lock().unwrap();
+            (state.window_id.clone(), state.window.clone())
+        };
+        let Some(window) = window else {
+            SAVED_TRUSTED_RESPONDERS.with(|m| {
+                m.borrow_mut().remove(&window_id);
+            });
+            return;
+        };
+        let ns_ptr = window.ns_window() as *const objc2_app_kit::NSWindow;
+        if ns_ptr.is_null() {
+            SAVED_TRUSTED_RESPONDERS.with(|m| {
+                m.borrow_mut().remove(&window_id);
+            });
+            return;
+        }
+        // SAFETY: ns_window() is this window's live NSWindow on the main thread.
+        let ns_window = unsafe { &*ns_ptr };
+        let current = ns_window.firstResponder().map(ResponderRef);
+        let mut page_ref = None;
+        self.with_cloned_wkwebview(tab, |wv| {
+            let responder: &NSResponder = wv;
+            page_ref = Some(ResponderRef(objc2::Message::retain(responder)));
+        });
+        let restore = SAVED_TRUSTED_RESPONDERS.with(|map| {
+            let mut m = map.borrow_mut();
+            let saved = m.remove(&window_id);
+            let (restore, keep) =
+                super::driver::trusted::finish_responder_for_type(saved, current, page_ref);
+            if let Some(keep) = keep {
+                m.insert(window_id.clone(), keep);
+            }
+            restore
+        });
+        if let Some(target) = restore {
+            let _ = ns_window.makeFirstResponder(Some(&target.0));
+        }
     }
 
     /// Drain queued PageDriver commands on the tao main thread (the
@@ -6653,6 +6724,10 @@ impl Drop for BrowserWindow {
         // synchronously and disarms before this drop).
         let (teardown, acp_client) = {
             let mut s = self.shared.0.lock().unwrap();
+            #[cfg(target_os = "macos")]
+            SAVED_TRUSTED_RESPONDERS.with(|m| {
+                m.borrow_mut().remove(&s.window_id);
+            });
             #[cfg(target_os = "macos")]
             let store = (s.private_store.take(), s.last_mouse_down.take());
             #[cfg(not(target_os = "macos"))]
