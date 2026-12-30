@@ -683,6 +683,8 @@ fn main() -> Result<()> {
                 // guard (the card/lines are visible again).
                 if let Some(i) = by_id(&windows, window_id) {
                     windows[i].restart_gate_guards_on_key();
+                    #[cfg(windows)]
+                    windows[i].restore_keyboard();
                 }
             }
             Event::WindowEvent {
