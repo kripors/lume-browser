@@ -4,39 +4,52 @@
 //! A download first waits for its window to say who asked for it (`claim`),
 //! then for WebKit to ask where the file goes. Only then is it decided.
 
+#[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::ptr::null_mut;
+#[cfg(target_os = "macos")]
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "macos")]
 use block2::{DynBlock, RcBlock};
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSModalResponseOK, NSSavePanel, NSWindow, NSWorkspace};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{
     NSArray, NSData, NSError, NSFileManager, NSProgressReporting, NSRunLoop, NSString, NSTimer,
     NSURL, NSURLResponse,
 };
+#[cfg(target_os = "macos")]
 use objc2_web_kit::{WKDownload, WKDownloadDelegate, WKWebView};
 
 use super::audit::{AuditRecord, AuditStream, Phase};
-use super::bridge::{
-    AuditDecision, BridgeError, ConversationHub, ConversationId, DownloadAsk, next_audit_call_id,
-    now_epoch_ms,
-};
+use super::bridge::{AuditDecision, BridgeError, ConversationHub, now_epoch_ms};
+#[cfg(target_os = "macos")]
+use super::bridge::{ConversationId, DownloadAsk, next_audit_call_id};
 use super::tabs::TabId;
+#[cfg(target_os = "macos")]
 use crate::i18n::tr;
 
 pub const MENU_PREFIX: &str = "lume-dl-";
 /// A page can start downloads by itself; more than this at once are refused.
-const MAX_RUNNING: usize = 10;
+pub(crate) const MAX_RUNNING: usize = 10;
 /// File systems allow 255 bytes; leaves room for " (12)".
 const MAX_NAME_BYTES: usize = 200;
-const MENU_ROWS: usize = 10;
+pub(crate) const MENU_ROWS: usize = 10;
 
+#[cfg(target_os = "macos")]
 type Answer = RcBlock<dyn Fn(*mut NSURL)>;
 
 /// Who a download belongs to.
@@ -47,6 +60,7 @@ pub struct Origin {
 }
 
 /// The conversation that caused an agent download, snapshotted at claim.
+#[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub struct AgentDownload {
     pub hub: ConversationHub,
@@ -59,6 +73,7 @@ pub struct AgentDownload {
 }
 
 /// WebKit's pending decision for one file, fixed when its response arrived.
+#[cfg(target_os = "macos")]
 struct Offer {
     name: String,
     host: String,
@@ -66,6 +81,7 @@ struct Offer {
 }
 
 /// Audit metadata kept on the main thread while the gate waits elsewhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone)]
 struct AuditInfo {
     hub: ConversationHub,
@@ -77,6 +93,7 @@ struct AuditInfo {
     call_id: u64,
 }
 
+#[cfg(target_os = "macos")]
 struct Pending {
     ask_id: u64,
     conversation: ConversationId,
@@ -85,10 +102,14 @@ struct Pending {
     info: AuditInfo,
 }
 
+#[cfg(target_os = "macos")]
 type AskResult = Result<AuditDecision, (BridgeError, AuditDecision)>;
+#[cfg(target_os = "macos")]
 static NEXT_ASK: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "macos")]
 static RESULTS: Mutex<Vec<(u64, AskResult)>> = Mutex::new(Vec::new());
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
     Waiting,
@@ -98,6 +119,7 @@ enum State {
     Cancelled,
 }
 
+#[cfg(target_os = "macos")]
 impl State {
     /// As stored in the library.
     fn name(self) -> &'static str {
@@ -110,6 +132,7 @@ impl State {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct Entry {
     /// Library row, or negative when there is none (private window).
     id: i64,
@@ -126,6 +149,7 @@ struct Entry {
     state: State,
 }
 
+#[cfg(target_os = "macos")]
 impl Entry {
     fn private(&self) -> bool {
         self.origin.is_some_and(|o| o.private)
@@ -139,6 +163,7 @@ impl Entry {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Entry {
     fn drop(&mut self) {
         // WebKit throws if a question is dropped without an answer.
@@ -148,6 +173,7 @@ impl Drop for Entry {
     }
 }
 
+#[cfg(target_os = "macos")]
 thread_local! {
     static LIST: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static DELEGATE: RefCell<Option<Retained<Delegate>>> = const { RefCell::new(None) };
@@ -155,6 +181,7 @@ thread_local! {
     static NEXT_PRIVATE: Cell<i64> = const { Cell::new(-1) };
 }
 
+#[cfg(target_os = "macos")]
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -208,6 +235,7 @@ define_class!(
     }
 );
 
+#[cfg(target_os = "macos")]
 fn with_entry<T>(download: &WKDownload, f: impl FnOnce(&mut Entry) -> T) -> Option<T> {
     LIST.with_borrow_mut(|list| {
         list.iter_mut()
@@ -218,6 +246,7 @@ fn with_entry<T>(download: &WKDownload, f: impl FnOnce(&mut Entry) -> T) -> Opti
 
 /// Take over the downloads of wry's navigation delegate. The page must be
 /// built with a download handler, or wry cancels instead of downloading.
+#[cfg(target_os = "macos")]
 pub fn install(webview: &WKWebView) {
     unsafe extern "C-unwind" fn became(
         _this: &AnyObject,
@@ -269,6 +298,7 @@ pub fn install(webview: &WKWebView) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn begin(webview: &WKWebView, download: &WKDownload) {
     use objc2::Message;
     let mtm = MainThreadMarker::from(webview);
@@ -295,6 +325,7 @@ fn begin(webview: &WKWebView, download: &WKDownload) {
 }
 
 /// Pages with a new download, for the window that owns them to `claim`.
+#[cfg(target_os = "macos")]
 pub fn unclaimed() -> Vec<Retained<WKWebView>> {
     LIST.with_borrow(|list| {
         list.iter()
@@ -306,6 +337,7 @@ pub fn unclaimed() -> Vec<Retained<WKWebView>> {
 
 /// `opener` is the page with the link when `webview` is a blank tab about to
 /// close: questions show there.
+#[cfg(target_os = "macos")]
 pub fn claim(
     webview: &WKWebView,
     origin: Origin,
@@ -329,6 +361,7 @@ pub fn claim(
     });
 }
 
+#[cfg(target_os = "macos")]
 fn discard(entries: Vec<Entry>) {
     for e in entries {
         if e.offer.is_none() && e.state == State::Waiting {
@@ -338,6 +371,7 @@ fn discard(entries: Vec<Entry>) {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn audit_record(
     info: &AuditInfo,
     phase: Phase,
@@ -362,11 +396,13 @@ fn audit_record(
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn audit_start(info: &AuditInfo, decision: AuditDecision) -> bool {
     let record = audit_record(info, Phase::Start, decision, "", "");
     info.hub.audit_append_to(AuditStream::Changing, &record)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn audit_allowed_end(info: &AuditInfo, decision: AuditDecision, ok: bool) {
     let (outcome, error) = if ok {
         ("ok", "")
@@ -377,6 +413,7 @@ fn audit_allowed_end(info: &AuditInfo, decision: AuditDecision, ok: bool) {
     info.hub.audit_append_to(AuditStream::Changing, &record);
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn audit_refusal(info: &AuditInfo, decision: AuditDecision, error: Option<&BridgeError>) {
     let stream = if decision == AuditDecision::Denied {
         AuditStream::Changing
@@ -388,12 +425,14 @@ fn audit_refusal(info: &AuditInfo, decision: AuditDecision, error: Option<&Bridg
     info.hub.audit_append_to(stream, &record);
 }
 
+#[cfg(target_os = "macos")]
 fn running_count() -> usize {
     LIST.with_borrow(|list| list.iter().filter(|e| e.state == State::Running).count())
 }
 
 /// Answer every download that is ready and apply finished approval answers.
 /// Called from the window's poll; never blocks on the main thread.
+#[cfg(target_os = "macos")]
 pub fn decide_ready() {
     let results = {
         let mut guard = RESULTS.lock().unwrap();
@@ -659,6 +698,7 @@ pub fn decide_ready() {
     discard(drop_entries);
 }
 
+#[cfg(target_os = "macos")]
 fn accept(download: &WKDownload, offer: Offer, origin: Origin) -> bool {
     if super::window::settings_snapshot().ask_where_to_save
         && let Some(window) = with_entry(download, |e| e.webview.clone())
@@ -680,6 +720,7 @@ fn accept(download: &WKDownload, offer: Offer, origin: Origin) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn place_in_folder(suggested: &str) -> Option<PathBuf> {
     let taken = LIST.with_borrow(|list| list.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
     folder().and_then(|dir| {
@@ -690,6 +731,7 @@ fn place_in_folder(suggested: &str) -> Option<PathBuf> {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn finish_accept(download: &WKDownload, path: PathBuf, answer: &Answer, origin: Origin) {
     let name = path
         .file_name()
@@ -720,6 +762,7 @@ fn finish_accept(download: &WKDownload, path: PathBuf, answer: &Answer, origin: 
     answer.call((Retained::as_ptr(&url).cast_mut(),));
 }
 
+#[cfg(target_os = "macos")]
 fn show_save_panel(download: &WKDownload, window: &NSWindow, offer: Offer, origin: Origin) -> bool {
     let panel = NSSavePanel::savePanel(MainThreadMarker::from(window));
     panel.setNameFieldStringValue(&NSString::from_str(&safe_name(&offer.name)));
@@ -755,6 +798,7 @@ fn show_save_panel(download: &WKDownload, window: &NSWindow, offer: Offer, origi
 
 /// WebKit refuses to write over a file. The user already agreed to replace
 /// this one; the Trash keeps it in case the download fails.
+#[cfg(target_os = "macos")]
 fn make_room(path: &Path) -> bool {
     if path.symlink_metadata().is_err() {
         return true;
@@ -766,9 +810,12 @@ fn make_room(path: &Path) -> bool {
         .is_ok()
 }
 
-fn sanitize_panel_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn sanitize_panel_path(path: &Path) -> Option<PathBuf> {
     let parent = path.parent()?;
     let raw = path.file_name()?.to_string_lossy();
+    #[cfg(windows)]
+    let safe = safe_windows_name(&raw);
+    #[cfg(not(windows))]
     let safe = safe_name(&raw);
     let target = parent.join(&safe);
     if safe == raw || target.symlink_metadata().is_err() {
@@ -821,6 +868,7 @@ pub(crate) fn effective_download_folder() -> Option<PathBuf> {
 }
 
 /// Received bytes and, when the server told, the size.
+#[cfg(target_os = "macos")]
 fn progress(download: &WKDownload) -> (i64, Option<i64>) {
     let p = download.progress();
     (
@@ -830,6 +878,7 @@ fn progress(download: &WKDownload) -> (i64, Option<i64>) {
 }
 
 /// The first end counts: a cancelled download may still report a failure.
+#[cfg(target_os = "macos")]
 fn end(download: &WKDownload, state: State) {
     let ended = with_entry(download, |e| {
         if e.state != State::Running {
@@ -870,6 +919,7 @@ fn end(download: &WKDownload, state: State) {
 }
 
 /// Ended downloads the menu no longer has room for.
+#[cfg(target_os = "macos")]
 fn forget_old(list: &mut Vec<Entry>) -> Vec<Entry> {
     let mut old = Vec::new();
     for private in [false, true] {
@@ -885,10 +935,12 @@ fn forget_old(list: &mut Vec<Entry>) -> Vec<Entry> {
     old
 }
 
+#[cfg(target_os = "macos")]
 pub fn cancel_download(id: i64) {
     cancel(id);
 }
 
+#[cfg(target_os = "macos")]
 fn cancel(id: i64) {
     let download = LIST.with_borrow(|list| {
         list.iter()
@@ -907,6 +959,7 @@ fn cancel(id: i64) {
 }
 
 /// The private downloads list goes with its window.
+#[cfg(target_os = "macos")]
 pub fn forget_private() {
     let running = LIST.with_borrow(|list| {
         list.iter()
@@ -923,6 +976,7 @@ pub fn forget_private() {
 }
 
 /// Lume is quitting: leave no half files.
+#[cfg(target_os = "macos")]
 pub fn shutdown() {
     let ids = LIST.with_borrow(|list| {
         list.iter()
@@ -946,6 +1000,7 @@ pub struct Summary {
     pub progress: Option<f64>,
 }
 
+#[cfg(target_os = "macos")]
 pub fn summary(private: bool) -> Summary {
     let (any, running) = LIST.with_borrow(|list| {
         let mine = || list.iter().filter(|e| e.listed(private));
@@ -964,7 +1019,7 @@ pub fn summary(private: bool) -> Summary {
 }
 
 /// Whole percents, so the toolbar is not redrawn for every packet.
-fn overall(sizes: &[(i64, Option<i64>)]) -> Option<f64> {
+pub(crate) fn overall(sizes: &[(i64, Option<i64>)]) -> Option<f64> {
     let known = sizes
         .iter()
         .filter_map(|(got, total)| Some((*got, (*total)?)));
@@ -975,6 +1030,7 @@ fn overall(sizes: &[(i64, Option<i64>)]) -> Option<f64> {
 }
 
 /// Live state and bytes of a download owned by this run, by library id.
+#[cfg(target_os = "macos")]
 pub fn live(id: i64) -> Option<(&'static str, i64, Option<i64>)> {
     let found = LIST.with_borrow(|list| {
         list.iter()
@@ -987,6 +1043,7 @@ pub fn live(id: i64) -> Option<(&'static str, i64, Option<i64>)> {
 }
 
 /// The list under the toolbar button.
+#[cfg(target_os = "macos")]
 pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool, private: bool) {
     // The menu runs its own event loop, so it opens after this event ends.
     let show = RcBlock::new(move || {
@@ -1051,6 +1108,7 @@ pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool, priva
 }
 
 /// Run a click in the list; `what` is the menu id after `MENU_PREFIX`.
+#[cfg(target_os = "macos")]
 pub fn menu_action(what: &str) {
     let Some((action, id)) = what.split_once(':') else {
         return;
@@ -1082,19 +1140,23 @@ pub fn menu_action(what: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn open_path(path: &Path) {
     open(path);
 }
 
+#[cfg(target_os = "macos")]
 fn open(path: &Path) {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
+#[cfg(target_os = "macos")]
 pub fn reveal_path(path: &Path) {
     reveal(path);
 }
 
+#[cfg(target_os = "macos")]
 fn reveal(path: &Path) {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     NSWorkspace::sharedWorkspace()
@@ -1102,6 +1164,7 @@ fn reveal(path: &Path) {
 }
 
 /// WebKit reports progress to nobody, so wake the main loop while one runs.
+#[cfg(target_os = "macos")]
 fn keep_time() {
     if TIMER.with_borrow(Option::is_some) {
         return;
@@ -1123,6 +1186,7 @@ fn keep_time() {
 }
 
 /// macOS checks a file marked like this before it first runs.
+#[cfg(target_os = "macos")]
 fn quarantine(path: &Path) {
     let Ok(file) = CString::new(path.as_os_str().as_encoded_bytes()) else {
         return;
@@ -1149,8 +1213,103 @@ fn quarantine(path: &Path) {
     }
 }
 
+#[cfg(windows)]
+pub use super::windows::downloads::{
+    cancel_download, decide_ready, forget_private, install, live, menu_action, show_menu, shutdown,
+    summary,
+};
+#[cfg(windows)]
+pub use super::windows::{open_path, reveal_path};
+
+#[cfg(any(windows, test))]
+fn is_windows_reserved_device(stem: &str) -> bool {
+    let base = stem.trim_end_matches(' ');
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Windows-safe download filename: strips path separators, NTFS `:` streams,
+/// illegal Windows characters (`<>:"/\|?*`), control/invisible bidi chars,
+/// leading dots, trailing dots/spaces, and reserved DOS device names
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
+#[cfg(any(windows, test))]
+pub(crate) fn safe_windows_name(suggested: &str) -> String {
+    let clean: String = suggested
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control() && !super::driver::safety::is_invisible_format_char(*c))
+        .collect();
+    let mut trimmed = clean.as_str();
+    loop {
+        let next = trimmed
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches(['.', ' '])
+            .trim();
+        if next.len() == trimmed.len() {
+            trimmed = next;
+            break;
+        }
+        trimmed = next;
+    }
+    if trimmed.is_empty() {
+        return "download".into();
+    }
+    let first_part = trimmed.split('.').next().unwrap_or(trimmed);
+    let prefixed = if is_windows_reserved_device(first_part) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let (stem, ext) = split_ext(&prefixed);
+    let mut keep = MAX_NAME_BYTES.saturating_sub(ext.len()).min(stem.len());
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    let mut out = format!("{}{ext}", &stem[..keep]);
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
+    if out.is_empty() {
+        "download".into()
+    } else {
+        out
+    }
+}
+
 /// The site picks the name, so it may not pick a folder, a hidden file or
 /// text that reads in another direction ("exe.pdf" for "fdp.exe").
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn safe_name(suggested: &str) -> String {
     let clean: String = suggested
         .chars()
@@ -1189,7 +1348,7 @@ fn split_ext(name: &str) -> (&str, &str) {
     name.split_at(at.unwrap_or(name.len()))
 }
 
-fn free_path(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+pub(crate) fn free_path(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let (stem, ext) = split_ext(name);
     let mut path = dir.join(name);
     let mut n = 1;
@@ -1200,7 +1359,7 @@ fn free_path(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     path
 }
 
-fn shorten(name: &str) -> String {
+pub(crate) fn shorten(name: &str) -> String {
     let chars = name.chars().collect::<Vec<_>>();
     if chars.len() <= 48 {
         return name.to_owned();
@@ -1227,6 +1386,35 @@ mod tests {
         for empty in ["", "  ", "...", "\u{202e}"] {
             assert_eq!(safe_name(empty), "download");
         }
+    }
+
+    #[test]
+    fn windows_names_block_reserved_devices_trailing_dots_spaces_and_streams() {
+        assert_eq!(safe_windows_name("CON"), "_CON");
+        assert_eq!(safe_windows_name("con.txt"), "_con.txt");
+        assert_eq!(safe_windows_name("PRN.pdf"), "_PRN.pdf");
+        assert_eq!(safe_windows_name("Aux"), "_Aux");
+        assert_eq!(safe_windows_name("nul.tar.gz"), "_nul.tar.gz");
+        assert_eq!(safe_windows_name("COM1"), "_COM1");
+        assert_eq!(safe_windows_name("com9.exe"), "_com9.exe");
+        assert_eq!(safe_windows_name("LPT1.doc"), "_LPT1.doc");
+        assert_eq!(safe_windows_name("lpt9 .txt"), "_lpt9 .txt");
+        assert_eq!(safe_windows_name("console.txt"), "console.txt");
+        assert_eq!(safe_windows_name("report.pdf..."), "report.pdf");
+        assert_eq!(safe_windows_name("report.pdf   "), "report.pdf");
+        assert_eq!(safe_windows_name("report. . . "), "report");
+        assert_eq!(safe_windows_name("doc.txt:evil.exe"), "doc.txt_evil.exe");
+        assert_eq!(safe_windows_name("doc.pdf::$DATA"), "doc.pdf__$DATA");
+        assert_eq!(safe_windows_name("a<b>c\"d|e?f*g.txt"), "a_b_c_d_e_f_g.txt");
+        assert_eq!(safe_windows_name("..\\..\\evil.exe"), "_.._evil.exe");
+        assert_eq!(safe_windows_name("nota\u{202e}fdp.exe"), "notafdp.exe");
+        for empty in ["", "  ", "...", " . . ", "\u{202e}"] {
+            assert_eq!(safe_windows_name(empty), "download");
+        }
+        let long = safe_windows_name(&format!("{}.pdf", "ã".repeat(300)));
+        assert!(long.len() <= MAX_NAME_BYTES);
+        assert!(long.ends_with(".pdf"));
+        assert!(!long.ends_with(['.', ' ']));
     }
 
     #[test]
@@ -1321,12 +1509,12 @@ mod tests {
             host: "https://files.example/private/path?token=SECRET".into(),
             file_name: name.clone(),
             agent: "Claude".into(),
-            call_id: next_audit_call_id(),
+            call_id: crate::browser::bridge::next_audit_call_id(),
         };
         assert!(audit_start(&info, AuditDecision::AllowedOnce));
         audit_allowed_end(&info, AuditDecision::AllowedOnce, true);
         let denied = AuditInfo {
-            call_id: next_audit_call_id(),
+            call_id: crate::browser::bridge::next_audit_call_id(),
             ..info.clone()
         };
         audit_refusal(
@@ -1335,7 +1523,7 @@ mod tests {
             Some(&BridgeError::new("user_did_not_allow", "no")),
         );
         let refused = AuditInfo {
-            call_id: next_audit_call_id(),
+            call_id: crate::browser::bridge::next_audit_call_id(),
             ..info.clone()
         };
         audit_refusal(

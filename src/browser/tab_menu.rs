@@ -24,7 +24,7 @@ pub enum TabMenuAction {
     CloseGroup(u64),
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct TabMenuInfo {
     pub tab_id: u64,
@@ -68,7 +68,7 @@ pub fn parse_menu_action(what: &str) -> Option<TabMenuAction> {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn menu_title(raw: &str, fallback: &str) -> String {
     let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
     let trimmed = clean.trim();
@@ -88,7 +88,7 @@ fn menu_title(raw: &str, fallback: &str) -> String {
     shortened.replace('&', "&&")
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn return_to_label(host: &str) -> String {
     let clean_host = menu_title(host, host);
     // `trf` may substitute into the translated template; avoid double-escaping `&`.
@@ -96,26 +96,153 @@ fn return_to_label(host: &str) -> String {
     trf("Return to {host}", &[("host", &clean_plain)]).replace('&', "&&")
 }
 
+thread_local! {
+    /// Window that opened the most recent tab/group context menu, so
+    /// actions always apply to that window (including private windows).
+    static TARGET_WINDOW: std::cell::RefCell<Option<tao::window::WindowId>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn take_target_window() -> Option<tao::window::WindowId> {
+    TARGET_WINDOW.with_borrow_mut(Option::take)
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn build_tab_menu(info: &TabMenuInfo) -> muda::Menu {
+    let menu = muda::Menu::new();
+    let id = info.tab_id;
+    if info.is_agent {
+        let _ = menu.append(&muda::MenuItem::with_id(
+            format!("{MENU_PREFIX}close:{id}"),
+            tr("Close tab"),
+            true,
+            None,
+        ));
+        return menu;
+    }
+    if info.is_pinned {
+        let _ = menu.append(&muda::MenuItem::with_id(
+            format!("{MENU_PREFIX}unpin:{id}"),
+            tr("Unpin Tab"),
+            true,
+            None,
+        ));
+        if let Some(host) = &info.return_host {
+            let _ = menu.append(&muda::MenuItem::with_id(
+                format!("{MENU_PREFIX}return:{id}"),
+                return_to_label(host),
+                true,
+                None,
+            ));
+        }
+        let _ = menu.append(&muda::PredefinedMenuItem::separator());
+        let _ = menu.append(&muda::MenuItem::with_id(
+            format!("{MENU_PREFIX}close:{id}"),
+            tr("Close tab"),
+            true,
+            None,
+        ));
+        return menu;
+    }
+    if info.can_pin {
+        let _ = menu.append(&muda::MenuItem::with_id(
+            format!("{MENU_PREFIX}pin:{id}"),
+            tr("Pin Tab"),
+            true,
+            None,
+        ));
+    }
+    let _ = menu.append(&muda::MenuItem::with_id(
+        format!("{MENU_PREFIX}newgroup:{id}"),
+        tr("New Group"),
+        true,
+        None,
+    ));
+    let target_groups: Vec<&(u64, String)> = info
+        .groups
+        .iter()
+        .filter(|(gid, _)| Some(*gid) != info.current_group)
+        .collect();
+    if !target_groups.is_empty() {
+        let sub = muda::Submenu::new(tr("Move to Group"), true);
+        for (gid, name) in target_groups {
+            let _ = sub.append(&muda::MenuItem::with_id(
+                format!("{MENU_PREFIX}movegroup:{id}:{gid}"),
+                menu_title(name, tr("Group")),
+                true,
+                None,
+            ));
+        }
+        let _ = menu.append(&sub);
+    }
+    if info.current_group.is_some() {
+        let _ = menu.append(&muda::MenuItem::with_id(
+            format!("{MENU_PREFIX}ungrouptab:{id}"),
+            tr("Remove from Group"),
+            true,
+            None,
+        ));
+    }
+    let _ = menu.append(&muda::PredefinedMenuItem::separator());
+    let _ = menu.append(&muda::MenuItem::with_id(
+        format!("{MENU_PREFIX}close:{id}"),
+        tr("Close tab"),
+        true,
+        None,
+    ));
+    menu
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn build_group_menu(group_id: u64, current_color: GroupColor) -> muda::Menu {
+    let menu = muda::Menu::new();
+    let _ = menu.append(&muda::MenuItem::with_id(
+        format!("{MENU_PREFIX}renamegroup:{group_id}"),
+        tr("Rename"),
+        true,
+        None,
+    ));
+    let color_sub = muda::Submenu::new(tr("Color"), true);
+    for color in GroupColor::ALL {
+        let _ = color_sub.append(&muda::CheckMenuItem::with_id(
+            format!("{MENU_PREFIX}groupcolor:{group_id}:{}", color.as_str()),
+            tr(color.label()),
+            true,
+            color == current_color,
+            None,
+        ));
+    }
+    let _ = menu.append(&color_sub);
+    let _ = menu.append(&muda::MenuItem::with_id(
+        format!("{MENU_PREFIX}newtabgroup:{group_id}"),
+        tr("New Tab in Group"),
+        true,
+        None,
+    ));
+    let _ = menu.append(&muda::PredefinedMenuItem::separator());
+    let _ = menu.append(&muda::MenuItem::with_id(
+        format!("{MENU_PREFIX}dissolvegroup:{group_id}"),
+        tr("Ungroup"),
+        true,
+        None,
+    ));
+    let _ = menu.append(&muda::MenuItem::with_id(
+        format!("{MENU_PREFIX}closegroup:{group_id}"),
+        tr("Close Group"),
+        true,
+        None,
+    ));
+    menu
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::cell::RefCell;
-
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2_foundation::NSRunLoop;
     use objc2_web_kit::WKWebView;
 
     use super::*;
-
-    thread_local! {
-        /// Window that opened the most recent tab/group context menu, so
-        /// actions always apply to that window (including private windows).
-        static TARGET_WINDOW: RefCell<Option<tao::window::WindowId>> = const { RefCell::new(None) };
-    }
-
-    pub fn take_target_window() -> Option<tao::window::WindowId> {
-        TARGET_WINDOW.with_borrow_mut(Option::take)
-    }
 
     pub fn show_tab_menu(
         toolbar: Retained<WKWebView>,
@@ -125,89 +252,7 @@ mod macos {
     ) {
         let show = RcBlock::new(move || {
             TARGET_WINDOW.set(Some(window_id));
-            let menu = muda::Menu::new();
-            let id = info.tab_id;
-            if info.is_agent {
-                let _ = menu.append(&muda::MenuItem::with_id(
-                    format!("{MENU_PREFIX}close:{id}"),
-                    tr("Close tab"),
-                    true,
-                    None,
-                ));
-                super::super::extensions::pop_up(&menu, &toolbar, rect, false);
-                return;
-            }
-            if info.is_pinned {
-                let _ = menu.append(&muda::MenuItem::with_id(
-                    format!("{MENU_PREFIX}unpin:{id}"),
-                    tr("Unpin Tab"),
-                    true,
-                    None,
-                ));
-                if let Some(host) = &info.return_host {
-                    let _ = menu.append(&muda::MenuItem::with_id(
-                        format!("{MENU_PREFIX}return:{id}"),
-                        return_to_label(host),
-                        true,
-                        None,
-                    ));
-                }
-                let _ = menu.append(&muda::PredefinedMenuItem::separator());
-                let _ = menu.append(&muda::MenuItem::with_id(
-                    format!("{MENU_PREFIX}close:{id}"),
-                    tr("Close tab"),
-                    true,
-                    None,
-                ));
-                super::super::extensions::pop_up(&menu, &toolbar, rect, false);
-                return;
-            }
-            if info.can_pin {
-                let _ = menu.append(&muda::MenuItem::with_id(
-                    format!("{MENU_PREFIX}pin:{id}"),
-                    tr("Pin Tab"),
-                    true,
-                    None,
-                ));
-            }
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}newgroup:{id}"),
-                tr("New Group"),
-                true,
-                None,
-            ));
-            let target_groups: Vec<&(u64, String)> = info
-                .groups
-                .iter()
-                .filter(|(gid, _)| Some(*gid) != info.current_group)
-                .collect();
-            if !target_groups.is_empty() {
-                let sub = muda::Submenu::new(tr("Move to Group"), true);
-                for (gid, name) in target_groups {
-                    let _ = sub.append(&muda::MenuItem::with_id(
-                        format!("{MENU_PREFIX}movegroup:{id}:{gid}"),
-                        menu_title(name, tr("Group")),
-                        true,
-                        None,
-                    ));
-                }
-                let _ = menu.append(&sub);
-            }
-            if info.current_group.is_some() {
-                let _ = menu.append(&muda::MenuItem::with_id(
-                    format!("{MENU_PREFIX}ungrouptab:{id}"),
-                    tr("Remove from Group"),
-                    true,
-                    None,
-                ));
-            }
-            let _ = menu.append(&muda::PredefinedMenuItem::separator());
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}close:{id}"),
-                tr("Close tab"),
-                true,
-                None,
-            ));
+            let menu = build_tab_menu(&info);
             super::super::extensions::pop_up(&menu, &toolbar, rect, false);
         });
         unsafe { NSRunLoop::mainRunLoop().performBlock(&show) };
@@ -222,43 +267,7 @@ mod macos {
     ) {
         let show = RcBlock::new(move || {
             TARGET_WINDOW.set(Some(window_id));
-            let menu = muda::Menu::new();
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}renamegroup:{group_id}"),
-                tr("Rename"),
-                true,
-                None,
-            ));
-            let color_sub = muda::Submenu::new(tr("Color"), true);
-            for color in GroupColor::ALL {
-                let _ = color_sub.append(&muda::CheckMenuItem::with_id(
-                    format!("{MENU_PREFIX}groupcolor:{group_id}:{}", color.as_str()),
-                    tr(color.label()),
-                    true,
-                    color == current_color,
-                    None,
-                ));
-            }
-            let _ = menu.append(&color_sub);
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}newtabgroup:{group_id}"),
-                tr("New Tab in Group"),
-                true,
-                None,
-            ));
-            let _ = menu.append(&muda::PredefinedMenuItem::separator());
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}dissolvegroup:{group_id}"),
-                tr("Ungroup"),
-                true,
-                None,
-            ));
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}closegroup:{group_id}"),
-                tr("Close Group"),
-                true,
-                None,
-            ));
+            let menu = build_group_menu(group_id, current_color);
             super::super::extensions::pop_up(&menu, &toolbar, rect, false);
         });
         unsafe { NSRunLoop::mainRunLoop().performBlock(&show) };
@@ -266,7 +275,32 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{show_group_menu, show_tab_menu, take_target_window};
+pub use macos::{show_group_menu, show_tab_menu};
+
+#[cfg(windows)]
+pub fn show_tab_menu(
+    hwnd: isize,
+    rect: [f64; 4],
+    window_id: tao::window::WindowId,
+    info: TabMenuInfo,
+) {
+    TARGET_WINDOW.set(Some(window_id));
+    let menu = build_tab_menu(&info);
+    super::windows::queue_popup_menu(hwnd, rect, false, menu);
+}
+
+#[cfg(windows)]
+pub fn show_group_menu(
+    hwnd: isize,
+    rect: [f64; 4],
+    window_id: tao::window::WindowId,
+    group_id: u64,
+    current_color: GroupColor,
+) {
+    TARGET_WINDOW.set(Some(window_id));
+    let menu = build_group_menu(group_id, current_color);
+    super::windows::queue_popup_menu(hwnd, rect, false, menu);
+}
 
 #[cfg(test)]
 mod tests {

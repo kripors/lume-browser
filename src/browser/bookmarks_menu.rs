@@ -58,6 +58,7 @@ fn menu_title(raw: &str, is_folder: bool) -> String {
     shortened.replace('&', "&&")
 }
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn group_by_parent(bookmarks: &[Bookmark]) -> HashMap<Option<i64>, Vec<&Bookmark>> {
     let mut map: HashMap<Option<i64>, Vec<&Bookmark>> = HashMap::new();
     for bm in bookmarks {
@@ -66,102 +67,183 @@ fn group_by_parent(bookmarks: &[Bookmark]) -> HashMap<Option<i64>, Vec<&Bookmark
     map
 }
 
+thread_local! {
+    /// Window that opened the most recent bookmarks bar menu, so clicks
+    /// always open in that window (including private windows).
+    static TARGET_WINDOW: std::cell::RefCell<Option<tao::window::WindowId>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn take_target_window() -> Option<tao::window::WindowId> {
+    TARGET_WINDOW.with_borrow_mut(Option::take)
+}
+
+pub fn command_key_held() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+        NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command)
+    }
+    #[cfg(windows)]
+    {
+        super::windows::control_key_held()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn append_children_to_submenu(
+    sub: &muda::Submenu,
+    folder_id: i64,
+    by_parent: &HashMap<Option<i64>, Vec<&Bookmark>>,
+    seen: &mut HashSet<i64>,
+    depth: usize,
+) {
+    let Some(children) = by_parent.get(&Some(folder_id)) else {
+        let _ = sub.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
+        return;
+    };
+    if children.is_empty() {
+        let _ = sub.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
+        return;
+    }
+    for child in children {
+        if child.url.is_none() {
+            let nested = muda::Submenu::new(menu_title(&child.title, true), true);
+            if depth < MAX_MENU_DEPTH && seen.insert(child.id) {
+                append_children_to_submenu(&nested, child.id, by_parent, seen, depth + 1);
+            } else {
+                let _ = nested.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
+            }
+            let _ = sub.append(&nested);
+        } else {
+            let item = muda::MenuItem::with_id(
+                format!("{MENU_PREFIX}open:{}", child.id),
+                menu_title(&child.title, false),
+                true,
+                None,
+            );
+            let _ = sub.append(&item);
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn append_children_to_menu(
+    menu: &muda::Menu,
+    folder_id: i64,
+    by_parent: &HashMap<Option<i64>, Vec<&Bookmark>>,
+    seen: &mut HashSet<i64>,
+) {
+    let Some(children) = by_parent.get(&Some(folder_id)) else {
+        let _ = menu.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
+        return;
+    };
+    if children.is_empty() {
+        let _ = menu.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
+        return;
+    }
+    for child in children {
+        if child.url.is_none() {
+            let nested = muda::Submenu::new(menu_title(&child.title, true), true);
+            if seen.insert(child.id) {
+                append_children_to_submenu(&nested, child.id, by_parent, seen, 1);
+            } else {
+                let _ = nested.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
+            }
+            let _ = menu.append(&nested);
+        } else {
+            let item = muda::MenuItem::with_id(
+                format!("{MENU_PREFIX}open:{}", child.id),
+                menu_title(&child.title, false),
+                true,
+                None,
+            );
+            let _ = menu.append(&item);
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn build_folder_menu(folder_id: i64, bookmarks: &[Bookmark]) -> muda::Menu {
+    let menu = muda::Menu::new();
+    let by_parent = group_by_parent(bookmarks);
+    let mut seen = HashSet::new();
+    seen.insert(folder_id);
+    append_children_to_menu(&menu, folder_id, &by_parent, &mut seen);
+    menu
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn build_overflow_menu(ids: &[i64], bookmarks: &[Bookmark]) -> muda::Menu {
+    let menu = muda::Menu::new();
+    let by_parent = group_by_parent(bookmarks);
+    let by_id: HashMap<i64, &Bookmark> = bookmarks.iter().map(|b| (b.id, b)).collect();
+    let mut seen = HashSet::new();
+    for id in ids {
+        let Some(bm) = by_id.get(id) else {
+            continue;
+        };
+        if bm.url.is_none() {
+            let sub = muda::Submenu::new(menu_title(&bm.title, true), true);
+            if seen.insert(bm.id) {
+                append_children_to_submenu(&sub, bm.id, &by_parent, &mut seen, 1);
+            } else {
+                let _ = sub.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
+            }
+            let _ = menu.append(&sub);
+        } else {
+            let item = muda::MenuItem::with_id(
+                format!("{MENU_PREFIX}open:{}", bm.id),
+                menu_title(&bm.title, false),
+                true,
+                None,
+            );
+            let _ = menu.append(&item);
+        }
+    }
+    menu
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn build_context_menu(bookmark_id: i64, is_folder: bool) -> muda::Menu {
+    let menu = muda::Menu::new();
+    let _ = menu.append(&muda::MenuItem::with_id(
+        format!("{MENU_PREFIX}newtab:{bookmark_id}"),
+        tr("Open in New Tab"),
+        !is_folder,
+        None,
+    ));
+    // A folder can hold hundreds of bookmarks: delete it on the page only.
+    if !is_folder {
+        let _ = menu.append(&muda::MenuItem::with_id(
+            format!("{MENU_PREFIX}delete:{bookmark_id}"),
+            tr("Delete"),
+            true,
+            None,
+        ));
+    }
+    let _ = menu.append(&muda::PredefinedMenuItem::separator());
+    let _ = menu.append(&muda::MenuItem::with_id(
+        format!("{MENU_PREFIX}manage:0"),
+        tr("Manage Bookmarks"),
+        true,
+        None,
+    ));
+    menu
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::cell::RefCell;
-
     use block2::RcBlock;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
     use objc2_foundation::NSRunLoop;
     use objc2_web_kit::WKWebView;
 
     use super::*;
-
-    thread_local! {
-        /// Window that opened the most recent bookmarks bar menu, so clicks
-        /// always open in that window (including private windows).
-        static TARGET_WINDOW: RefCell<Option<tao::window::WindowId>> = const { RefCell::new(None) };
-    }
-
-    pub fn take_target_window() -> Option<tao::window::WindowId> {
-        TARGET_WINDOW.with_borrow_mut(Option::take)
-    }
-
-    pub fn command_key_held() -> bool {
-        NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command)
-    }
-
-    fn append_children_to_submenu(
-        sub: &muda::Submenu,
-        folder_id: i64,
-        by_parent: &HashMap<Option<i64>, Vec<&Bookmark>>,
-        seen: &mut HashSet<i64>,
-        depth: usize,
-    ) {
-        let Some(children) = by_parent.get(&Some(folder_id)) else {
-            let _ = sub.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
-            return;
-        };
-        if children.is_empty() {
-            let _ = sub.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
-            return;
-        }
-        for child in children {
-            if child.url.is_none() {
-                let nested = muda::Submenu::new(menu_title(&child.title, true), true);
-                if depth < MAX_MENU_DEPTH && seen.insert(child.id) {
-                    append_children_to_submenu(&nested, child.id, by_parent, seen, depth + 1);
-                } else {
-                    let _ = nested.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
-                }
-                let _ = sub.append(&nested);
-            } else {
-                let item = muda::MenuItem::with_id(
-                    format!("{MENU_PREFIX}open:{}", child.id),
-                    menu_title(&child.title, false),
-                    true,
-                    None,
-                );
-                let _ = sub.append(&item);
-            }
-        }
-    }
-
-    fn append_children_to_menu(
-        menu: &muda::Menu,
-        folder_id: i64,
-        by_parent: &HashMap<Option<i64>, Vec<&Bookmark>>,
-        seen: &mut HashSet<i64>,
-    ) {
-        let Some(children) = by_parent.get(&Some(folder_id)) else {
-            let _ = menu.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
-            return;
-        };
-        if children.is_empty() {
-            let _ = menu.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
-            return;
-        }
-        for child in children {
-            if child.url.is_none() {
-                let nested = muda::Submenu::new(menu_title(&child.title, true), true);
-                if seen.insert(child.id) {
-                    append_children_to_submenu(&nested, child.id, by_parent, seen, 1);
-                } else {
-                    let _ = nested.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
-                }
-                let _ = menu.append(&nested);
-            } else {
-                let item = muda::MenuItem::with_id(
-                    format!("{MENU_PREFIX}open:{}", child.id),
-                    menu_title(&child.title, false),
-                    true,
-                    None,
-                );
-                let _ = menu.append(&item);
-            }
-        }
-    }
 
     /// Open a native menu listing the contents of `folder_id`.
     pub fn show_folder_menu(
@@ -173,11 +255,7 @@ mod macos {
     ) {
         let show = RcBlock::new(move || {
             TARGET_WINDOW.set(Some(window_id));
-            let menu = muda::Menu::new();
-            let by_parent = group_by_parent(&bookmarks);
-            let mut seen = HashSet::new();
-            seen.insert(folder_id);
-            append_children_to_menu(&menu, folder_id, &by_parent, &mut seen);
+            let menu = build_folder_menu(folder_id, &bookmarks);
             super::super::extensions::pop_up(&menu, &toolbar, rect, false);
         });
         unsafe { NSRunLoop::mainRunLoop().performBlock(&show) };
@@ -193,32 +271,7 @@ mod macos {
     ) {
         let show = RcBlock::new(move || {
             TARGET_WINDOW.set(Some(window_id));
-            let menu = muda::Menu::new();
-            let by_parent = group_by_parent(&bookmarks);
-            let by_id: HashMap<i64, &Bookmark> = bookmarks.iter().map(|b| (b.id, b)).collect();
-            let mut seen = HashSet::new();
-            for id in &ids {
-                let Some(bm) = by_id.get(id) else {
-                    continue;
-                };
-                if bm.url.is_none() {
-                    let sub = muda::Submenu::new(menu_title(&bm.title, true), true);
-                    if seen.insert(bm.id) {
-                        append_children_to_submenu(&sub, bm.id, &by_parent, &mut seen, 1);
-                    } else {
-                        let _ = sub.append(&muda::MenuItem::new(tr("Empty folder"), false, None));
-                    }
-                    let _ = menu.append(&sub);
-                } else {
-                    let item = muda::MenuItem::with_id(
-                        format!("{MENU_PREFIX}open:{}", bm.id),
-                        menu_title(&bm.title, false),
-                        true,
-                        None,
-                    );
-                    let _ = menu.append(&item);
-                }
-            }
+            let menu = build_overflow_menu(&ids, &bookmarks);
             if menu.items().is_empty() {
                 return;
             }
@@ -237,29 +290,7 @@ mod macos {
     ) {
         let show = RcBlock::new(move || {
             TARGET_WINDOW.set(Some(window_id));
-            let menu = muda::Menu::new();
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}newtab:{bookmark_id}"),
-                tr("Open in New Tab"),
-                !is_folder,
-                None,
-            ));
-            // A folder can hold hundreds of bookmarks: delete it on the page only.
-            if !is_folder {
-                let _ = menu.append(&muda::MenuItem::with_id(
-                    format!("{MENU_PREFIX}delete:{bookmark_id}"),
-                    tr("Delete"),
-                    true,
-                    None,
-                ));
-            }
-            let _ = menu.append(&muda::PredefinedMenuItem::separator());
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}manage:0"),
-                tr("Manage Bookmarks"),
-                true,
-                None,
-            ));
+            let menu = build_context_menu(bookmark_id, is_folder);
             super::super::extensions::pop_up(&menu, &toolbar, rect, false);
         });
         unsafe { NSRunLoop::mainRunLoop().performBlock(&show) };
@@ -267,9 +298,49 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{
-    command_key_held, show_context_menu, show_folder_menu, show_overflow_menu, take_target_window,
-};
+pub use macos::{show_context_menu, show_folder_menu, show_overflow_menu};
+
+#[cfg(windows)]
+pub fn show_folder_menu(
+    hwnd: isize,
+    rect: [f64; 4],
+    window_id: tao::window::WindowId,
+    folder_id: i64,
+    bookmarks: Vec<Bookmark>,
+) {
+    TARGET_WINDOW.set(Some(window_id));
+    let menu = build_folder_menu(folder_id, &bookmarks);
+    super::windows::queue_popup_menu(hwnd, rect, false, menu);
+}
+
+#[cfg(windows)]
+pub fn show_overflow_menu(
+    hwnd: isize,
+    rect: [f64; 4],
+    window_id: tao::window::WindowId,
+    ids: Vec<i64>,
+    bookmarks: Vec<Bookmark>,
+) {
+    TARGET_WINDOW.set(Some(window_id));
+    let menu = build_overflow_menu(&ids, &bookmarks);
+    if menu.items().is_empty() {
+        return;
+    }
+    super::windows::queue_popup_menu(hwnd, rect, false, menu);
+}
+
+#[cfg(windows)]
+pub fn show_context_menu(
+    hwnd: isize,
+    rect: [f64; 4],
+    window_id: tao::window::WindowId,
+    bookmark_id: i64,
+    is_folder: bool,
+) {
+    TARGET_WINDOW.set(Some(window_id));
+    let menu = build_context_menu(bookmark_id, is_folder);
+    super::windows::queue_popup_menu(hwnd, rect, false, menu);
+}
 
 #[cfg(test)]
 mod tests {
