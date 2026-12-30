@@ -699,9 +699,6 @@ impl TabModel {
                     tab.group = None;
                 }
             }
-            if tab.pin.is_none() && tab.group.is_none() {
-                // nothing to repair
-            }
             clean_tabs.push(tab);
         }
         let mut seen_groups = HashSet::new();
@@ -800,7 +797,10 @@ impl TabModel {
         let end_user = self.end_of_user_group();
         let to = new_index.clamp(pins, end_user);
         let old_range = old_group.and_then(|g| self.group_range_in(&self.tabs, g));
-        let stays = old_range.is_some_and(|(start, end)| to >= start && to <= end);
+        // The only tab of a group carries the group along: a drag must not
+        // throw away its name and colour.
+        let stays =
+            old_group.is_some() && old_range.is_none_or(|(start, end)| to >= start && to <= end);
         let mut join = None;
         if to > 0 && to < self.tabs.len() {
             let left = &self.tabs[to - 1];
@@ -891,6 +891,17 @@ mod tests {
     fn nav(tab: &mut TabState, url: &str) {
         tab.url = url.into();
         tab.title = url.into();
+    }
+
+    #[test]
+    fn dragging_the_only_tab_of_a_group_keeps_the_group() {
+        let mut m = model_with(3);
+        let ids = m.order();
+        let g = m.group_tab(ids[0], "Work", GroupColor::Red).unwrap();
+        assert!(m.move_tab(ids[0], 2));
+        assert_eq!(m.order()[2], ids[0]);
+        assert_eq!(m.get(ids[0]).unwrap().group, Some(g));
+        assert_eq!(m.groups()[0].name, "Work");
     }
 
     fn http_tab(m: &mut TabModel, url: &str) -> TabId {
