@@ -41,7 +41,7 @@
         <svg id="lock-icon" viewBox="0 0 16 16" width="13" height="13" hidden><path d="M4.5 7.5h7V13h-7zM6 7.5V5.5a2 2 0 0 1 4 0v2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span id="not-secure-label" hidden>Not secure</span>
       </span>
-      <input id="address" type="text" placeholder="Search or enter address" aria-label="Address and search bar" autocomplete="off" spellcheck="false">
+      <input id="address" type="text" placeholder="Search or enter address" aria-label="Address and search bar" role="combobox" aria-autocomplete="list" aria-controls="suggestions" aria-expanded="false" autocomplete="off" spellcheck="false">
       <button id="zoom-indicator" hidden aria-label="Reset zoom to actual size" title="Reset zoom to actual size"></button>
       <button class="icon-btn" id="bookmark-btn" hidden aria-label="Bookmark this page" aria-pressed="false" title="Bookmark this page (⌘D)">
         <svg viewBox="0 0 16 16" width="15" height="15"><path d="M8 2.2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.4l-3.6 1.9.7-4L2.2 6.5l4-.6z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
@@ -71,6 +71,7 @@
     </div>
   </div>
   <div id="progress" hidden><div id="progress-fill"></div></div>
+  <div id="suggestions" role="listbox" aria-label="Suggestions" hidden></div>
   <div id="cheat-sheet" hidden>
     <div id="cheat-scrim"></div>
     <div id="cheat-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">

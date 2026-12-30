@@ -71,6 +71,11 @@ pub enum ChromeCommand {
     OpenHistory,
     OpenDownloads,
     OpenSettings,
+    /// Address-bar suggestions request (empty text closes the overlay).
+    Suggest {
+        id: u64,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,6 +191,11 @@ pub enum ChromeEvent {
         visible: bool,
         bookmarked: bool,
     },
+    /// Address-bar suggestions answer; ignored if `id` is not the latest.
+    Suggestions {
+        id: u64,
+        items: Vec<super::suggest::SuggestionItem>,
+    },
     /// Buttons of the extensions that are on.
     #[cfg(target_os = "macos")]
     ExtensionsChanged {
@@ -248,6 +258,13 @@ mod tests {
             parse_command(r#"{"type":"toggle_tab_layout"}"#),
             Some(ChromeCommand::ToggleTabLayout)
         );
+        assert_eq!(
+            parse_command(r#"{"type":"suggest","id":7,"text":"rust"}"#),
+            Some(ChromeCommand::Suggest {
+                id: 7,
+                text: "rust".into()
+            })
+        );
     }
 
     #[test]
@@ -255,6 +272,8 @@ mod tests {
         assert_eq!(parse_command(r#"{"type":"__pwned"}"#), None);
         assert_eq!(parse_command(r#"{"type":"navigate"}"#), None);
         assert_eq!(parse_command(r#"{"type":"close_tab"}"#), None);
+        assert_eq!(parse_command(r#"{"type":"suggest","id":1}"#), None);
+        assert_eq!(parse_command(r#"{"type":"suggest","text":"a"}"#), None);
         assert_eq!(parse_command("not json"), None);
         assert_eq!(parse_command(""), None);
     }
@@ -285,6 +304,20 @@ mod tests {
         assert_eq!(
             json,
             r#"{"type":"bookmark_state","visible":true,"bookmarked":false}"#
+        );
+        let json = serde_json::to_string(&ChromeEvent::Suggestions {
+            id: 4,
+            items: vec![super::super::suggest::SuggestionItem {
+                kind: super::super::suggest::SuggestionKind::Tab,
+                title: "Rust".into(),
+                url: "https://rust-lang.org/".into(),
+                tab: Some(2),
+            }],
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"suggestions","id":4,"items":[{"kind":"tab","title":"Rust","url":"https://rust-lang.org/","tab":2}]}"#
         );
     }
 }

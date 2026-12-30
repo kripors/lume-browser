@@ -28,6 +28,7 @@ pub mod session;
 pub mod settings;
 pub mod shortcuts;
 pub mod sleep;
+pub mod suggest;
 pub mod tabs;
 pub mod window;
 pub mod zoom;
