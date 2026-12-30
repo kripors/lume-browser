@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use super::audit::{AuditLog, AuditRecord, AuditStream, Phase, is_mutating_action};
+use super::audit::{AuditLog, AuditRecord, AuditStream, Phase, clean_host, is_mutating_action};
 use super::driver::js::{BridgeAccess, BridgeCtx, JsPageDriver};
 use super::driver::safety::is_invisible_format_char;
 use super::driver::{
@@ -53,6 +53,8 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(100);
 /// Parked (visible + queued) calls per conversation; the 9th arrival
 /// is refused immediately with `gate_queue_full`.
 pub const MAX_PARKED_PER_CONVERSATION: usize = 8;
+/// Waiting agent downloads per conversation; the next one is refused.
+pub const MAX_WAITING_DOWNLOADS: usize = 3;
 /// An answer (card or Allow-this-tab line) is ignored for this long
 /// after it becomes visible (and after each guard restart).
 pub const GATE_GUARD: Duration = Duration::from_millis(500);
@@ -245,7 +247,7 @@ pub struct BridgeError {
 }
 
 impl BridgeError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.to_string(),
             message: message.into(),
@@ -267,7 +269,7 @@ impl BridgeError {
     fn no_active_turn() -> Self {
         Self::new("no_active_turn", "the agent is not in a turn")
     }
-    fn summary_read_only() -> Self {
+    pub(crate) fn summary_read_only() -> Self {
         Self::new(
             "summary_read_only",
             "this turn is summarising the page and cannot change it",
@@ -285,7 +287,7 @@ impl BridgeError {
             "the tab changed while waiting for permission; nothing was changed",
         )
     }
-    fn read_only() -> Self {
+    pub(crate) fn read_only() -> Self {
         Self::new("read_only", "read-only mode is on")
     }
     fn tab_awake() -> Self {
@@ -294,7 +296,7 @@ impl BridgeError {
             "the tab is now awake; look at the page again and retry if you still need to act",
         )
     }
-    fn approval_unavailable() -> Self {
+    pub(crate) fn approval_unavailable() -> Self {
         Self::new(
             "approval_unavailable",
             "this action needs the user's approval, which is not available to external agents",
@@ -306,10 +308,10 @@ impl BridgeError {
             "the target element changed before the action ran",
         )
     }
-    fn user_cancelled() -> Self {
+    pub(crate) fn user_cancelled() -> Self {
         Self::new("user_cancelled", "the user stopped the reply")
     }
-    fn user_took_over() -> Self {
+    pub(crate) fn user_took_over() -> Self {
         Self::new("user_took_over", "the user paused the agent to take over")
     }
     fn user_resumed() -> Self {
@@ -839,6 +841,9 @@ struct ConversationState {
     /// Monotonic epoch incremented on each pause (S-09): refuses pre-pause
     /// queued mutating commands at drain even if the user resumes first.
     pause_epoch: u64,
+    /// How many times the user stopped the agent here. A waiting download
+    /// outlives the turn that caused it, but not a Stop.
+    stops: u64,
     /// Tab of the agent's last or running call (for Take over).
     last_tab: Option<TabId>,
     /// True once at least one tool call ran in the active turn (status strip).
@@ -929,6 +934,18 @@ impl GateKey {
     pub fn is_task_scoped(&self) -> bool {
         matches!(self, Self::Action { .. })
     }
+}
+
+/// Downloads never keep an answer: every file asks again, even after a
+/// denial or an expiry.
+fn never_remembered(key: &GateKey) -> bool {
+    matches!(
+        key,
+        GateKey::Action {
+            class: ActionClass::Download,
+            ..
+        }
+    )
 }
 
 /// Snapshot of the currently visible gate question (re-rendered on panel reopen).
@@ -1091,9 +1108,47 @@ fn next_gate_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Plain data for one agent download waiting for the user's approval.
+/// Carries no WebKit objects: the calling thread only passes a snapshot.
+#[derive(Debug, Clone)]
+pub struct DownloadAsk {
+    pub conversation: ConversationId,
+    /// `ConversationHub::stops` when the download was claimed.
+    pub stops: u64,
+    pub tab: TabId,
+    pub title: String,
+    pub host: String,
+    pub file_name: String,
+}
+
 impl GateConv {
     fn parked(&self) -> usize {
         self.queue.len() + usize::from(self.visible.is_some())
+    }
+    fn download_waiting(&self) -> usize {
+        let visible = usize::from(self.visible.as_ref().is_some_and(|v| {
+            matches!(
+                v.key,
+                GateKey::Action {
+                    class: ActionClass::Download,
+                    ..
+                }
+            )
+        }));
+        visible
+            + self
+                .queue
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c.key,
+                        GateKey::Action {
+                            class: ActionClass::Download,
+                            ..
+                        }
+                    )
+                })
+                .count()
     }
     fn waiting(&self) -> bool {
         self.visible.is_some() || !self.queue.is_empty()
@@ -1303,7 +1358,9 @@ impl GateConv {
                 .is_some_and(|since| now.duration_since(since) >= GATE_VISIBLE)
         {
             self.visible = None;
-            self.record(vis.key.clone(), false);
+            if !never_remembered(&vis.key) {
+                self.record(vis.key.clone(), false);
+            }
             self.finish(
                 vis.clone(),
                 GateDecision::RefuseExpired,
@@ -1396,7 +1453,7 @@ impl ConversationHub {
     }
 
     /// Append one audit record to an explicit stream outside any hub lock.
-    fn audit_append_to(&self, stream: AuditStream, record: &AuditRecord) -> bool {
+    pub(crate) fn audit_append_to(&self, stream: AuditStream, record: &AuditRecord) -> bool {
         let Some(log) = self.audit_log() else {
             return false;
         };
@@ -1557,7 +1614,9 @@ impl ConversationHub {
         // The agent gave up on a call that was still asking: its card
         // must not outlive the turn. S-01: task-scoped answers drop here.
         // S-09: pause ends with the turn and releases any pause waiters.
-        self.cancel_gate_and_clear_task(conversation);
+        // A download is no call: the agent often replies right after the
+        // click, so its card stays until answered, expired or stopped.
+        self.cancel_gate_and_clear_task(conversation, true);
     }
 
     pub fn clear_turn_on_stop(&self, conversation: ConversationId) {
@@ -1565,6 +1624,7 @@ impl ConversationHub {
             let mut inner = self.inner.lock().unwrap();
             if let Some(state) = inner.conversations.get_mut(&conversation) {
                 state.active_turn = None;
+                state.stops += 1;
                 state.summary_flag = false;
                 state.paused = false;
                 state.status_has_tool_call = false;
@@ -1576,7 +1636,7 @@ impl ConversationHub {
         // Stop resolves every parked question as cancelled (nothing
         // recorded), drops task-scoped action answers (S-01), and ends
         // any pause (S-09). Read-only survives Stop (S-06).
-        self.cancel_gate_and_clear_task(conversation);
+        self.cancel_gate_and_clear_task(conversation, false);
     }
 
     /// S-09: pause the launched agent in this conversation. Resolves any
@@ -1934,6 +1994,63 @@ impl ConversationHub {
         self.gate.now()
     }
 
+    /// Stops so far; `None` once the conversation ended.
+    pub fn stops(&self, conversation: ConversationId) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap()
+            .conversations
+            .get(&conversation)
+            .map(|s| s.stops)
+    }
+
+    /// Ask the user to allow one agent download. Called from the download
+    /// approval background thread; parks there, never on the main thread.
+    pub fn gate_wait_download(
+        &self,
+        ask: &DownloadAsk,
+    ) -> Result<AuditDecision, (BridgeError, AuditDecision)> {
+        if self.stops(ask.conversation).is_none() {
+            return Err((BridgeError::approval_unavailable(), AuditDecision::Refused));
+        }
+        let host = clean_host(&ask.host);
+        let url = format!("https://{host}/");
+        let shown_host = card_host(&url);
+        let host = if shown_host.is_empty() {
+            host
+        } else {
+            shown_host
+        };
+        #[cfg(target_os = "macos")]
+        let file = super::downloads::safe_name(&ask.file_name);
+        #[cfg(not(target_os = "macos"))]
+        let file = clean_title(&ask.file_name, 60);
+        let key = GateKey::Action {
+            class: ActionClass::Download,
+            host: host.clone(),
+            tab: ask.tab,
+        };
+        let info = BridgeTabInfo {
+            id: ask.tab,
+            owner: TabOwner::User,
+            sleeping: false,
+            title: ask.title.clone(),
+            url: format!("https://{host}/"),
+        };
+        let arrived = self.gate.now();
+        self.gate_wait_key(
+            ask.conversation,
+            key,
+            "download",
+            &info,
+            file,
+            true,
+            ask.stops,
+            arrived,
+        )
+        .map(|(_, audit)| audit)
+    }
+
     /// Wake callback for the window owning this conversation (its
     /// poll loop drains the gate notifications).
     pub fn register_gate_wake(
@@ -2149,6 +2266,7 @@ impl ConversationHub {
     /// Returns `(answer_epoch, AuditDecision)` on Allow, or `(BridgeError, AuditDecision)`
     /// on refusal/denial/expiry/cancellation so the audit log records the exact
     /// decision without guessing from error strings.
+    /// `turn` is the turn that made the call; for a download, the stop count.
     #[allow(clippy::too_many_arguments)]
     pub fn gate_wait_key(
         &self,
@@ -2167,7 +2285,12 @@ impl ConversationHub {
             let mut convs = self.gate.convs.lock().unwrap();
             // Stop / revocation clears the turn before removing gate state:
             // bail before inserting into `convs` so revoked conversations never leak.
-            if self.active_turn(conversation).map(|t| t.n) != Some(turn) {
+            let current = if never_remembered(&key) {
+                self.stops(conversation)
+            } else {
+                self.active_turn(conversation).map(|t| t.n)
+            };
+            if current != Some(turn) {
                 return Err((BridgeError::no_active_turn(), AuditDecision::Cancelled));
             }
             let state = convs.entry(conversation).or_default();
@@ -2199,6 +2322,15 @@ impl ConversationHub {
                 } else {
                     Err((BridgeError::user_did_not_allow(), AuditDecision::Refused))
                 };
+            }
+            if never_remembered(&key) && state.download_waiting() >= MAX_WAITING_DOWNLOADS {
+                return Err((
+                    BridgeError::new(
+                        "gate_queue_full",
+                        "too many downloads are already waiting for the user",
+                    ),
+                    AuditDecision::Refused,
+                ));
             }
             if state.parked() >= MAX_PARKED_PER_CONVERSATION {
                 return Err((
@@ -2300,7 +2432,7 @@ impl ConversationHub {
                     }
                 }
             };
-            if should_record {
+            if should_record && !never_remembered(&vis.key) {
                 state.record(vis.key.clone(), allow);
             }
             state.finish(
@@ -2325,7 +2457,7 @@ impl ConversationHub {
                         expired: false,
                     });
             }
-            if should_record {
+            if should_record && !never_remembered(&vis.key) {
                 // Queued same-key calls were never shown a visible card: mark them Refused, not Denied.
                 state.release_same_key(&vis.key, GateDecision::RefuseNoAnswer);
             }
@@ -2340,17 +2472,23 @@ impl ConversationHub {
     }
 
     /// Cancel parked calls and drop task-scoped (`Action`) answers (S-01).
-    fn cancel_gate_and_clear_task(&self, conversation: ConversationId) {
+    fn cancel_gate_and_clear_task(&self, conversation: ConversationId, keep_downloads: bool) {
+        let now = self.gate.now();
+        let keep = |call: &GateCall| keep_downloads && never_remembered(&call.key);
         {
             let mut convs = self.gate.convs.lock().unwrap();
             if let Some(state) = convs.get_mut(&conversation) {
-                if let Some(vis) = state.visible.take() {
+                if let Some(vis) = state.visible.take_if(|vis| !keep(vis)) {
                     state
                         .notifications
                         .push_back(GateNotification::Resolved { pending_id: vis.id });
                     state.finish(vis, GateDecision::RefuseCancelled, AuditDecision::Cancelled);
                 }
                 for call in std::mem::take(&mut state.queue) {
+                    if keep(&call) {
+                        state.queue.push_back(call);
+                        continue;
+                    }
                     state.finish(
                         call,
                         GateDecision::RefuseCancelled,
@@ -2358,6 +2496,7 @@ impl ConversationHub {
                     );
                 }
                 state.clear_task_answers();
+                state.promote(now);
             }
         }
         self.gate.cv.notify_all();
@@ -2433,7 +2572,9 @@ impl ConversationHub {
                 let queued_here = state.queue.iter().any(|c| c.key.tab() == tab);
                 if visible_here {
                     let vis = state.visible.take().expect("checked above");
-                    state.record(vis.key.clone(), false);
+                    if !never_remembered(&vis.key) {
+                        state.record(vis.key.clone(), false);
+                    }
                     state.finish(
                         vis.clone(),
                         GateDecision::RefuseTabClosed,
@@ -3190,7 +3331,7 @@ fn resolve_secret(_secret_ref: &str) -> Option<String> {
 /// Process-unique monotonic audit call id: combines a random 44-bit run
 /// prefix with a 20-bit counter so call ids do not collide across restarts
 /// even if a Start record was dropped by rotation or a failed write.
-fn next_audit_call_id() -> u64 {
+pub(crate) fn next_audit_call_id() -> u64 {
     static RUN_PREFIX: LazyLock<u64> = LazyLock::new(|| {
         let raw = (Uuid::new_v4().as_u128() as u64) & 0xFFFF_FFFF_FFF0_0000;
         if raw == 0 { 0x0000_0000_0010_0000 } else { raw }
@@ -3199,7 +3340,7 @@ fn next_audit_call_id() -> u64 {
     *RUN_PREFIX | (SEQ.fetch_add(1, Ordering::Relaxed) & 0x000F_FFFF)
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -9113,6 +9254,248 @@ mod tests {
             "activity view shows all 5 calls: {recent:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        hub.end_turn(conv, 1);
+    }
+
+    fn download_ask(
+        conv: ConversationId,
+        stops: u64,
+        tab: u64,
+        title: &str,
+        host: &str,
+        file_name: &str,
+    ) -> DownloadAsk {
+        DownloadAsk {
+            conversation: conv,
+            stops,
+            tab: TabId(tab),
+            title: title.into(),
+            host: host.into(),
+            file_name: file_name.into(),
+        }
+    }
+
+    fn spawn_download_wait(
+        hub: &ConversationHub,
+        ask: DownloadAsk,
+    ) -> std::thread::JoinHandle<Result<AuditDecision, (BridgeError, AuditDecision)>> {
+        let hub = hub.clone();
+        std::thread::spawn(move || hub.gate_wait_download(&ask))
+    }
+
+    #[test]
+    fn download_gate_never_remembers_and_reasks_every_file() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(20, TabOwner::Agent(1), false)]);
+        let now = gate_clock(&hub);
+        let ask = download_ask(conv, 0, 20, "Downloads", "files.example", "a.pdf");
+        let key = GateKey::Action {
+            class: ActionClass::Download,
+            host: "files.example".into(),
+            tab: TabId(20),
+        };
+
+        // Allow with remember=true from a panel: still only once, nothing recorded.
+        let h = spawn_download_wait(&hub, ask.clone());
+        let vis = wait_visible_full(&hub, conv);
+        assert_eq!(vis.kind, "download");
+        assert!(!vis.can_remember);
+        assert_eq!(vis.target, "a.pdf");
+        assert_eq!(vis.host, "files.example");
+        assert_eq!(vis.title, "Downloads");
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, true));
+        assert_eq!(h.join().unwrap().unwrap(), AuditDecision::AllowedOnce);
+        assert_eq!(hub.recorded_answer_key(conv, &key), None);
+
+        // The next file asks again; a denial is not remembered either.
+        let h2 = spawn_download_wait(&hub, ask.clone());
+        let vis2 = wait_visible_full(&hub, conv);
+        assert_ne!(vis2.pending_id, vis.pending_id);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis2.pending_id, false, false));
+        let (err, audit) = h2.join().unwrap().unwrap_err();
+        assert_eq!(err.code, "user_did_not_allow");
+        assert_eq!(audit, AuditDecision::Denied);
+        assert_eq!(hub.recorded_answer_key(conv, &key), None);
+
+        // Expiry does not remember "no" either.
+        let h3 = spawn_download_wait(&hub, ask.clone());
+        let _ = wait_visible_full(&hub, conv);
+        advance(&now, GATE_VISIBLE);
+        hub.gate_tick(conv);
+        let (err, audit) = h3.join().unwrap().unwrap_err();
+        assert_eq!(err.code, "user_did_not_allow");
+        assert_eq!(audit, AuditDecision::Expired);
+        assert_eq!(hub.recorded_answer_key(conv, &key), None);
+
+        // Still asks after expiry.
+        let h4 = spawn_download_wait(&hub, ask);
+        let vis4 = wait_visible_full(&hub, conv);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis4.pending_id, true, true));
+        assert_eq!(h4.join().unwrap().unwrap(), AuditDecision::AllowedOnce);
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn download_gate_read_only_refuses_without_card() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(21, TabOwner::Agent(1), false)]);
+        hub.set_read_only(conv, true);
+        let ask = download_ask(conv, 0, 21, "Shop", "files.example", "a.pdf");
+        let (err, audit) = hub.gate_wait_download(&ask).unwrap_err();
+        assert_eq!(err.code, "read_only");
+        assert_eq!(audit, AuditDecision::Refused);
+        assert!(hub.gate_visible(conv).is_none());
+        assert_eq!(hub.gate_parked_count(conv), 0);
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn download_gate_stop_and_conversation_end_refuse() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(22, TabOwner::Agent(1), false)]);
+        let ask = download_ask(conv, 0, 22, "Shop", "files.example", "a.pdf");
+
+        let h = spawn_download_wait(&hub, ask.clone());
+        let _ = wait_visible_full(&hub, conv);
+        hub.clear_turn_on_stop(conv);
+        let (err, audit) = h.join().unwrap().unwrap_err();
+        assert_eq!(err.code, "user_cancelled");
+        assert_eq!(audit, AuditDecision::Cancelled);
+        assert!(hub.gate_visible(conv).is_none());
+
+        hub.begin_turn(conv, TurnKind::Message).unwrap();
+        let ask2 = download_ask(conv, 1, 22, "Shop", "files.example", "a.pdf");
+        let h2 = spawn_download_wait(&hub, ask2);
+        let _ = wait_visible_full(&hub, conv);
+        hub.revoke_full(conv);
+        let (err, audit) = h2.join().unwrap().unwrap_err();
+        assert_eq!(err.code, "user_cancelled");
+        assert_eq!(audit, AuditDecision::Cancelled);
+
+        // An already ended conversation refuses without a card.
+        let (err, audit) = hub.gate_wait_download(&ask).unwrap_err();
+        assert_eq!(err.code, "approval_unavailable");
+        assert_eq!(audit, AuditDecision::Refused);
+        assert!(hub.gate_visible(conv).is_none());
+    }
+
+    #[test]
+    fn download_card_outlives_the_reply_but_not_a_stop() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(26, TabOwner::Agent(1), false)]);
+        let now = gate_clock(&hub);
+        let ask = download_ask(conv, 0, 26, "Shop", "files.example", "a.pdf");
+        let h = spawn_download_wait(&hub, ask.clone());
+        let vis = wait_visible_full(&hub, conv);
+        // The agent answers right after the click.
+        hub.end_turn(conv, 1);
+        assert_eq!(hub.gate_visible(conv).unwrap().pending_id, vis.pending_id);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert_eq!(h.join().unwrap().unwrap(), AuditDecision::AllowedOnce);
+
+        // A server that answers after the reply still gets its card.
+        let h = spawn_download_wait(&hub, ask.clone());
+        let _ = wait_visible_full(&hub, conv);
+        hub.begin_turn(conv, TurnKind::Message).unwrap();
+        hub.clear_turn_on_stop(conv);
+        assert_eq!(h.join().unwrap().unwrap_err().0.code, "user_cancelled");
+        // Claimed before the Stop, asked after it.
+        assert!(hub.gate_wait_download(&ask).is_err());
+        assert!(!hub.gate_waiting(conv));
+    }
+
+    #[test]
+    fn download_gate_allows_at_most_three_waiting() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(23, TabOwner::Agent(1), false)]);
+        let _ = gate_clock(&hub);
+        let mut handles = Vec::new();
+        for i in 0..3 {
+            handles.push(spawn_download_wait(
+                &hub,
+                download_ask(
+                    conv,
+                    0,
+                    23,
+                    "Shop",
+                    "files.example",
+                    &format!("file-{i}.pdf"),
+                ),
+            ));
+        }
+        wait_parked(&hub, conv, 3);
+        let fourth = spawn_download_wait(
+            &hub,
+            download_ask(conv, 0, 23, "Shop", "files.example", "file-3.pdf"),
+        );
+        let (err, audit) = fourth.join().unwrap().unwrap_err();
+        assert_eq!(err.code, "gate_queue_full");
+        assert_eq!(audit, AuditDecision::Refused);
+        assert_eq!(hub.gate_parked_count(conv), 3);
+
+        hub.clear_turn_on_stop(conv);
+        for h in handles {
+            let (err, audit) = h.join().unwrap().unwrap_err();
+            assert_eq!(err.code, "user_cancelled");
+            assert_eq!(audit, AuditDecision::Cancelled);
+        }
+    }
+
+    #[test]
+    fn download_gate_wrong_or_missing_conversation_refuses() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(24, TabOwner::Agent(1), false)]);
+        let other = ConversationHub::default();
+        let (other_conv, _) = other.mint_launched();
+        other.begin_turn(other_conv, TurnKind::Message).unwrap();
+        let ask = download_ask(other_conv, 1, 24, "Shop", "files.example", "a.pdf");
+        let (err, audit) = hub.gate_wait_download(&ask).unwrap_err();
+        assert_eq!(err.code, "approval_unavailable");
+        assert_eq!(audit, AuditDecision::Refused);
+        assert!(hub.gate_visible(other_conv).is_none());
+
+        let before_stop = download_ask(conv, 999, 24, "Shop", "files.example", "a.pdf");
+        let (err, audit) = hub.gate_wait_download(&before_stop).unwrap_err();
+        assert_eq!(err.code, "no_active_turn");
+        assert_eq!(audit, AuditDecision::Cancelled);
+        assert!(hub.gate_visible(conv).is_none());
+        assert_eq!(hub.gate_parked_count(conv), 0);
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn download_gate_card_cleans_hostile_file_title_and_host() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(25, TabOwner::Agent(1), false)]);
+        let now = gate_clock(&hub);
+        let long = format!("evil\u{202e}{}.pdf", "a".repeat(300));
+        let cases = [
+            (
+                "../../.ssh/authorized_keys",
+                "Shop",
+                "https://files.example/download?token=SECRET",
+            ),
+            (long.as_str(), "Bank\u{202e}\n Login", "files.example"),
+        ];
+        for (file, title, host) in cases {
+            let ask = download_ask(conv, 0, 25, title, host, file);
+            let h = spawn_download_wait(&hub, ask);
+            let vis = wait_visible_full(&hub, conv);
+            assert_eq!(vis.target, crate::browser::downloads::safe_name(file));
+            assert!(!vis.target.contains('/'));
+            assert!(!vis.target.contains('\\'));
+            assert!(!vis.target.starts_with('.'));
+            assert!(vis.target.len() <= 200);
+            assert!(!vis.target.chars().any(|c| matches!(
+                c,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )));
+            assert!(!vis.title.contains('\u{202e}'));
+            assert!(!vis.title.contains('\n'));
+            assert_eq!(vis.host, "files.example");
+            advance(&now, GATE_GUARD);
+            assert!(hub.answer_permission(conv, vis.pending_id, false, false));
+            let (err, audit) = h.join().unwrap().unwrap_err();
+            assert_eq!(err.code, "user_did_not_allow");
+            assert_eq!(audit, AuditDecision::Denied);
+        }
         hub.end_turn(conv, 1);
     }
 }

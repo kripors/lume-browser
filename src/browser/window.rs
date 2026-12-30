@@ -496,6 +496,77 @@ fn holds_keyboard(wv: &objc2_web_kit::WKWebView) -> bool {
         .is_some_and(|r| std::ptr::addr_eq(&*r, wv))
 }
 
+#[cfg(target_os = "macos")]
+fn wkwebview_url(wv: &objc2_web_kit::WKWebView) -> Option<String> {
+    unsafe { wv.URL() }
+        .and_then(|u| u.absoluteString())
+        .map(|s| s.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn set_wkwebview_bounds(wv: &objc2_web_kit::WKWebView, bounds: Rect) {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    let Some(window) = wv.window() else { return };
+    let Some(parent) = (unsafe { wv.superview() }) else {
+        return;
+    };
+    let scale = window.backingScaleFactor();
+    let (x, y): (i32, i32) = bounds.position.to_logical::<f64>(scale).into();
+    let (width, height): (f64, f64) = bounds.size.to_logical::<i32>(scale).into();
+    let origin = if parent.isFlipped() {
+        NSPoint::new(x as f64, y as f64)
+    } else {
+        let parent_frame = parent.frame();
+        NSPoint::new(x as f64, parent_frame.size.height - y as f64 - height)
+    };
+    wv.setFrame(NSRect::new(origin, NSSize::new(width, height)));
+}
+
+/// What `bridge_last` a linked tab opened by `opener` starts with: agent tabs
+/// get `now`, and a user tab whose opener was last acted on by an agent
+/// inherits the opener's `bridge_last` (same rule as `run_downloads`, with no
+/// 5-second limit).
+fn linked_tab_bridge_last(
+    for_agent: bool,
+    opener_bridge_last: Option<Instant>,
+    opener_user_last: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    if for_agent {
+        Some(now)
+    } else if opener_bridge_last.is_some() && opener_bridge_last > opener_user_last {
+        opener_bridge_last
+    } else {
+        None
+    }
+}
+
+/// Decide whether `poll_lume_page` should read the downloads list while the
+/// Downloads section is the one shown. Returns `Some(force)` to read or `None`
+/// to skip.
+fn should_poll_page_downloads(
+    was_shown: bool,
+    prev_running: usize,
+    now_running: usize,
+    prev_ver: u64,
+    now_ver: u64,
+    last_at: Option<Instant>,
+) -> Option<bool> {
+    if !was_shown {
+        return Some(true);
+    }
+    if now_running == 0 && prev_running > 0 {
+        return Some(false);
+    }
+    if now_running != prev_running || now_ver != prev_ver {
+        return Some(false);
+    }
+    if now_running > 0 && last_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
+        return Some(false);
+    }
+    None
+}
+
 /// Configuration WebKit hands over for a page-opened window; the new
 /// webview must be built from it to keep `window.opener`.
 #[cfg(target_os = "macos")]
@@ -1110,6 +1181,8 @@ struct PageRuntime {
     restore_scroll: Option<f64>,
     /// Last bridge call touching this tab (agent stacking/park clock).
     bridge_last: Option<Instant>,
+    /// Conversation whose bridge call last touched this tab (for user tabs).
+    bridge_conversation: Option<super::bridge::ConversationId>,
     /// Last real click or key press in the page.
     user_last: Option<Instant>,
     /// The tab whose page opened this one.
@@ -1228,9 +1301,12 @@ struct State {
     lume_anchor: Option<String>,
     /// Last star state sent to the chrome.
     bookmark_sent: Option<(bool, bool)>,
-    lume_ext_sig: Option<String>,
+    lume_ext_sent: Option<Vec<ExtensionItem>>,
     lume_downloads_sig: Option<String>,
     lume_downloads_at: Option<Instant>,
+    lume_downloads_shown: bool,
+    lume_downloads_running: usize,
+    lume_downloads_ver: u64,
     /// Address the Lume page asked to open in its own place. It waits for
     /// the main loop: the swap drops the webview that is still calling.
     lume_open: Option<(TabId, String)>,
@@ -1372,7 +1448,7 @@ pub static LOOP_PROXY: std::sync::OnceLock<tao::event_loop::EventLoopProxy<()>> 
 /// Wake the loop, which polls every window. Agent tasks must use this:
 /// `Window::request_redraw`, and dropping the last `Window`, wait for the
 /// main thread, and at quit the main thread waits for those tasks.
-fn wake_loop() {
+pub(crate) fn wake_loop() {
     if let Some(proxy) = LOOP_PROXY.get() {
         let _ = proxy.send_event(());
     }
@@ -1390,22 +1466,25 @@ fn legacy_adblock_off_path() -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|d| d.join("lume").join("adblock").join("off.txt"))
 }
 
+static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
+
+fn settings_mutex() -> &'static Mutex<Settings> {
+    static SETTINGS: std::sync::OnceLock<Mutex<Settings>> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let loaded = settings_file_path()
+            .map(|p| {
+                let layout = legacy_layout_path().unwrap_or_default();
+                let off = legacy_adblock_off_path().unwrap_or_default();
+                super::settings::load_or_migrate(&p, &layout, &off)
+            })
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
 /// One settings instance for the whole app, loaded once on first use.
 fn app_settings() -> std::sync::MutexGuard<'static, Settings> {
-    static SETTINGS: std::sync::OnceLock<Mutex<Settings>> = std::sync::OnceLock::new();
-    SETTINGS
-        .get_or_init(|| {
-            let loaded = settings_file_path()
-                .map(|p| {
-                    let layout = legacy_layout_path().unwrap_or_default();
-                    let off = legacy_adblock_off_path().unwrap_or_default();
-                    super::settings::load_or_migrate(&p, &layout, &off)
-                })
-                .unwrap_or_default();
-            Mutex::new(loaded)
-        })
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    settings_mutex().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Load (and migrate) settings before the menu and blocker start.
@@ -1466,21 +1545,40 @@ fn diff_settings(old: &Settings, new: &Settings) -> SettingsChanges {
     }
 }
 
+/// Serialize updates with `write_lock` so consecutive changes never lose one,
+/// keep `settings` unlocked while `save` writes to disk, skip `save` when
+/// nothing changed, and commit to memory only after `save` succeeds.
+fn update_settings_with(
+    settings: &Mutex<Settings>,
+    write_lock: &Mutex<()>,
+    change: impl FnOnce(&mut Settings),
+    save: impl FnOnce(&Settings) -> std::io::Result<()>,
+) -> std::io::Result<Option<(Settings, Settings)>> {
+    let _writing = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let old = settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut new = old.clone();
+    change(&mut new);
+    if new == old {
+        return Ok(None);
+    }
+    save(&new)?;
+    *settings.lock().unwrap_or_else(|e| e.into_inner()) = new.clone();
+    Ok(Some((old, new)))
+}
+
 /// Change one or more settings through the single save + apply path.
 fn update_settings(change: impl FnOnce(&mut Settings)) -> bool {
-    let (old, new) = {
-        let mut settings = app_settings();
-        let old = settings.clone();
-        change(&mut settings);
-        let new = settings.clone();
-        (old, new)
-    };
-    save_app_settings(&new);
-    let changed = old != new;
-    if changed {
-        apply_settings(&old, &new);
+    match update_settings_with(settings_mutex(), &SETTINGS_WRITE, change, save_app_settings) {
+        Ok(Some((old, new))) => {
+            apply_settings(&old, &new);
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            tracing::error!("settings not saved: {e}");
+            false
+        }
     }
-    changed
 }
 
 /// The one place a settings change takes effect. Runs once at startup too.
@@ -1727,12 +1825,10 @@ fn delete_site_record(window_id: String, _site: String) {
     push_site_result(SiteDataResult::Refresh { window_id });
 }
 
-fn save_app_settings(settings: &Settings) {
-    if let Some(path) = settings_file_path()
-        && let Err(e) = super::settings::save(&path, settings)
-    {
-        tracing::warn!("settings not saved: {e}");
-    }
+fn save_app_settings(settings: &Settings) -> std::io::Result<()> {
+    let path = settings_file_path()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no settings path"))?;
+    super::settings::save(&path, settings)
 }
 
 struct AgentsCache {
@@ -2171,9 +2267,12 @@ impl Shared {
             downloads_sent: None,
             lume_page: None,
             bookmark_sent: None,
-            lume_ext_sig: None,
+            lume_ext_sent: None,
             lume_downloads_sig: None,
             lume_downloads_at: None,
+            lume_downloads_shown: false,
+            lume_downloads_running: 0,
+            lume_downloads_ver: 0,
             lume_open: None,
             lume_anchor: None,
             window_id: uuid::Uuid::new_v4().to_string(),
@@ -3115,12 +3214,20 @@ impl Shared {
             if for_agent && agent_tabs.count() >= super::bridge::MAX_AGENT_TABS {
                 return Deny;
             }
-            let agent_acted_last = state.pages.get(&opener).is_some_and(|p| {
+            let opener_page = state.pages.get(&opener);
+            let agent_acted_last = opener_page.is_some_and(|p| {
                 p.bridge_last > p.user_last
                     && p.bridge_last
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
             });
+            let opener_conversation = state.pages.get(&opener).and_then(|p| p.bridge_conversation);
             let in_front = state.model.active_id() == Some(opener) && !agent_acted_last;
+            let bridge_last = linked_tab_bridge_last(
+                for_agent,
+                opener_page.and_then(|p| p.bridge_last),
+                opener_page.and_then(|p| p.user_last),
+                Instant::now(),
+            );
             let Some(id) = state.model.open_linked(opener) else {
                 return Deny;
             };
@@ -3128,7 +3235,9 @@ impl Shared {
                 id,
                 PageRuntime {
                     opener: Some(opener),
-                    bridge_last: for_agent.then(Instant::now),
+                    bridge_last,
+                    // The question about its downloads goes to that conversation.
+                    bridge_conversation: bridge_last.and(opener_conversation),
                     ..PageRuntime::default()
                 },
             );
@@ -3462,12 +3571,11 @@ impl Shared {
         let values = app_settings().clone();
         let download_dir_shown = effective_download_dir();
         let extensions = extension_items();
-        let ext_sig = serde_json::to_string(&extensions).unwrap_or_default();
         let agents = agent_items();
         {
             let mut state = self.0.lock().unwrap();
             if state.lume_page.map(|(tab, _)| tab) == Some(id) {
-                state.lume_ext_sig = Some(ext_sig);
+                state.lume_ext_sent = Some(extensions.clone());
             }
         }
         self.send_page_event_to(
@@ -3536,6 +3644,19 @@ impl Shared {
         let Some(id) = self.lume_page_id() else {
             return;
         };
+        let ver = super::library::shared().downloads_version();
+        let running = {
+            let state = self.0.lock().unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                state.downloads_sent.map_or(0, |s| s.running)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = &state;
+                0
+            }
+        };
         let items = self.build_page_downloads();
         let event = PageEvent::Downloads { items };
         let sig = serde_json::to_string(&event).unwrap_or_default();
@@ -3545,6 +3666,13 @@ impl Shared {
                 return;
             }
             state.lume_downloads_at = Some(Instant::now());
+            state.lume_downloads_running = running;
+            state.lume_downloads_ver = ver;
+            if state.lume_page == Some((id, Section::Downloads))
+                && state.model.active_id() == Some(id)
+            {
+                state.lume_downloads_shown = true;
+            }
             if !force && state.lume_downloads_sig.as_ref() == Some(&sig) {
                 return;
             }
@@ -3648,9 +3776,12 @@ impl Shared {
             state.pages.insert(id, PageRuntime::default());
             state.lume_page = Some((id, section));
             state.lume_anchor = anchor;
-            state.lume_ext_sig = None;
+            state.lume_ext_sent = None;
             state.lume_downloads_sig = None;
             state.lume_downloads_at = None;
+            state.lume_downloads_shown = false;
+            state.lume_downloads_running = 0;
+            state.lume_downloads_ver = 0;
             (state.window.clone(), state.size, id)
         };
         let window = window?;
@@ -3753,36 +3884,91 @@ impl Shared {
     }
 
     fn replace_lume_tab(&self, id: TabId, url: String) {
-        let (window, size) = {
-            let mut state = self.0.lock().unwrap();
+        let (window, size, prev_extensions) = {
+            let state = self.0.lock().unwrap();
             let is_lume = state.model.get(id).is_some_and(is_lume_tab);
             if !is_lume {
                 return;
             }
-            if state.lume_page.map(|(tab, _)| tab) == Some(id) {
-                state.lume_page = None;
-            }
-            state.lume_ext_sig = None;
-            state.lume_downloads_sig = None;
-            state.lume_downloads_at = None;
-            if let Some(tab) = state.model.get_mut(id) {
-                tab.lume_page = false;
-                tab.url = url.clone();
-                tab.secure = is_secure(&url);
-                tab.loading = true;
-            }
-            (state.window.clone(), state.size)
+            #[cfg(target_os = "macos")]
+            let prev_extensions = state.pages.get(&id).is_some_and(|p| p.extensions);
+            #[cfg(not(target_os = "macos"))]
+            let prev_extensions = false;
+            (state.window.clone(), state.size, prev_extensions)
         };
         let Some(window) = window else { return };
-        match self.create_page(&window, size, id, None) {
-            Ok(view) => {
-                let _ = view.set_visible(true);
-                self.attach_page_view(id, view);
-                self.load_into(id, url, false);
-            }
+        let view = match self.create_page(&window, size, id, None) {
+            Ok(view) => view,
             Err(e) => {
+                #[cfg(target_os = "macos")]
+                if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
+                    page.extensions = prev_extensions;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = prev_extensions;
                 self.log_create_error("failed to replace Lume page tab", e);
+                return;
             }
+        };
+        let _ = view.set_visible(true);
+        #[cfg(target_os = "macos")]
+        let observer = {
+            use wry::WebViewExtMacOS;
+            FullscreenObserver::new(
+                objc2::rc::Retained::into_super(view.webview()),
+                id,
+                self.clone(),
+            )
+        };
+        let (replaced, dropped) = {
+            let mut state = self.0.lock().unwrap();
+            if !state.model.get(id).is_some_and(is_lume_tab) {
+                #[cfg(target_os = "macos")]
+                let dropped = (observer, Some(view));
+                #[cfg(not(target_os = "macos"))]
+                let dropped = ((), Some(view));
+                (false, dropped)
+            } else {
+                if state.lume_page.map(|(tab, _)| tab) == Some(id) {
+                    state.lume_page = None;
+                }
+                state.lume_ext_sent = None;
+                state.lume_downloads_sig = None;
+                state.lume_downloads_at = None;
+                state.lume_downloads_shown = false;
+                state.lume_downloads_running = 0;
+                state.lume_downloads_ver = 0;
+                if let Some(tab) = state.model.get_mut(id) {
+                    tab.lume_page = false;
+                    tab.url = url.clone();
+                    tab.secure = is_secure(&url);
+                    tab.loading = true;
+                }
+                let old = state.pages.get_mut(&id).map(|page| {
+                    #[cfg(target_os = "macos")]
+                    let old_observer = std::mem::replace(&mut page.fullscreen_observer, observer);
+                    #[cfg(not(target_os = "macos"))]
+                    let old_observer = ();
+                    page.html_fullscreen = false;
+                    let old_view = page.view.replace(view);
+                    (old_observer, old_view)
+                });
+                let dropped = match old {
+                    Some(d) => d,
+                    None => {
+                        #[cfg(target_os = "macos")]
+                        let d = (None, None);
+                        #[cfg(not(target_os = "macos"))]
+                        let d = ((), None);
+                        d
+                    }
+                };
+                (true, dropped)
+            }
+        };
+        drop(dropped);
+        if replaced {
+            self.load_into(id, url, false);
         }
     }
 
@@ -3797,17 +3983,15 @@ impl Shared {
             let lume = is_lume_tab(tab);
             let extension = is_extension_url(&tab.url);
             let url = tab.url.clone();
-            let mut title = tab.title.clone();
+            let title = tab.title.clone();
             let Some(page) = state.pages.get_mut(&id) else {
                 return;
             };
-            // The tab keeps the last title on a page without one.
             #[cfg(target_os = "macos")]
-            if let Some(view) = page.view.as_ref() {
+            let wv = {
                 use wry::WebViewExtMacOS;
-                title =
-                    unsafe { view.webview().title() }.map_or_else(String::new, |t| t.to_string());
-            }
+                page.view.as_ref().map(|v| v.webview())
+            };
             let skip = page.history_skip;
             if consume_skip {
                 page.history_skip = false;
@@ -3822,10 +4006,22 @@ impl Shared {
                 error_page,
                 restored_or_woken: skip,
             };
-            (facts, url, title)
+            #[cfg(target_os = "macos")]
+            let out = (facts, url, title, wv);
+            #[cfg(not(target_os = "macos"))]
+            let out = (facts, url, title);
+            out
         };
         if should_record_visit(info.0, &info.1) {
-            super::library::shared().visit(&info.1, &info.2);
+            #[cfg(target_os = "macos")]
+            let title = match info.3 {
+                // The tab keeps the last title on a page without one.
+                Some(wv) => unsafe { wv.title() }.map_or_else(String::new, |t| t.to_string()),
+                None => info.2,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let title = info.2;
+            super::library::shared().visit(&info.1, &title);
             self.notify_history_changed();
         }
     }
@@ -3926,7 +4122,9 @@ impl Shared {
                 self.emit_page_appearance(&settings);
                 self.send_page_settings_to_current();
                 self.send_page_bookmarks_to_current();
-                self.send_page_downloads_event(true);
+                if section == Section::Downloads {
+                    self.send_page_downloads_event(true);
+                }
             }
             PageCommand::Open { url, new_tab } => {
                 if !is_http_url(&url) {
@@ -4194,8 +4392,23 @@ impl Shared {
 
     /// The page's own side menu changes only the address after the `#`.
     fn follow_page_section(&self, id: TabId) {
+        #[cfg(target_os = "macos")]
+        let live = {
+            use wry::WebViewExtMacOS;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                state
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.webview())
+            };
+            wv.and_then(|wv| wkwebview_url(&wv))
+                .and_then(|u| Section::from_key(u.split_once('#')?.1))
+        };
         let changed = {
             let mut state = self.0.lock().unwrap();
+            #[cfg(not(target_os = "macos"))]
             let live = state
                 .pages
                 .get(&id)
@@ -4245,37 +4458,59 @@ impl Shared {
                 SiteDataResult::Refresh { .. } => self.request_sites(),
             }
         }
-        if self.active_id() == Some(id) {
+        let active = self.active_id() == Some(id);
+        if active {
             self.follow_page_section(id);
         }
         if agents_changed {
             self.send_page_settings_to_current();
         }
-        let extensions = extension_items();
-        let ext_sig = serde_json::to_string(&extensions).unwrap_or_default();
-        let ext_changed = {
-            let mut state = self.0.lock().unwrap();
-            if state.lume_page.map(|(tab, _)| tab) != Some(id) {
-                return;
-            }
-            if state.lume_ext_sig.as_ref() == Some(&ext_sig) {
-                false
-            } else {
-                state.lume_ext_sig = Some(ext_sig);
-                true
-            }
-        };
-        if ext_changed {
-            self.send_page_settings_to_current();
-        }
-        let due = self.active_id() == Some(id) && {
+        let section = {
             let state = self.0.lock().unwrap();
             state
-                .lume_downloads_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+                .lume_page
+                .and_then(|(tab, sec)| (tab == id).then_some(sec))
         };
-        if due {
-            self.send_page_downloads_event(false);
+        if active && section == Some(Section::Settings) {
+            let extensions = extension_items();
+            let ext_changed = {
+                let mut state = self.0.lock().unwrap();
+                if state.lume_page.map(|(tab, _)| tab) != Some(id) {
+                    return;
+                }
+                if state.lume_ext_sent.as_ref() == Some(&extensions) {
+                    false
+                } else {
+                    state.lume_ext_sent = Some(extensions);
+                    true
+                }
+            };
+            if ext_changed {
+                self.send_page_settings_to_current();
+            }
+        }
+        if active && section == Some(Section::Downloads) {
+            let now_ver = super::library::shared().downloads_version();
+            let poll = {
+                let state = self.0.lock().unwrap();
+                #[cfg(target_os = "macos")]
+                let now_running = state.downloads_sent.map_or(0, |s| s.running);
+                #[cfg(not(target_os = "macos"))]
+                let now_running = 0;
+                should_poll_page_downloads(
+                    state.lume_downloads_shown,
+                    state.lume_downloads_running,
+                    now_running,
+                    state.lume_downloads_ver,
+                    now_ver,
+                    state.lume_downloads_at,
+                )
+            };
+            if let Some(force) = poll {
+                self.send_page_downloads_event(force);
+            }
+        } else {
+            self.0.lock().unwrap().lume_downloads_shown = false;
         }
     }
 
@@ -4376,6 +4611,55 @@ impl Shared {
     }
 
     fn apply_layout_state(&self, side: bool) {
+        #[cfg(target_os = "macos")]
+        let effective = {
+            use wry::WebViewExtMacOS;
+            let (layout, chrome, chrome_rect, pages, page_rect, panel, panel_rect) = {
+                let mut state = self.0.lock().unwrap();
+                state.tab_layout = if side {
+                    TabLayout::Side
+                } else {
+                    TabLayout::Top
+                };
+                let layout = state.effective_layout();
+                let chrome_rect = if state.chrome_expanded() {
+                    full_bounds(state.size)
+                } else {
+                    chrome_bounds(state.size, layout)
+                };
+                let page_rect =
+                    page_bounds_for(state.size, state.panel_open, state.panel_width, layout);
+                let panel_rect = state.panel_rect();
+                let chrome = state.chrome.as_ref().map(|v| v.webview());
+                let pages = state
+                    .pages
+                    .values()
+                    .filter(|p| !p.html_fullscreen)
+                    .filter_map(|p| p.view.as_ref().map(|v| v.webview()))
+                    .collect::<Vec<_>>();
+                let panel = state.panel.as_ref().map(|v| v.webview());
+                (
+                    layout,
+                    chrome,
+                    chrome_rect,
+                    pages,
+                    page_rect,
+                    panel,
+                    panel_rect,
+                )
+            };
+            if let Some(chrome) = chrome {
+                set_wkwebview_bounds(&chrome, chrome_rect);
+            }
+            for page in pages {
+                set_wkwebview_bounds(&page, page_rect);
+            }
+            if let Some(panel) = panel {
+                set_wkwebview_bounds(&panel, panel_rect);
+            }
+            layout
+        };
+        #[cfg(not(target_os = "macos"))]
         let effective = {
             let mut state = self.0.lock().unwrap();
             state.tab_layout = if side {
@@ -4685,9 +4969,12 @@ impl Shared {
             }
             if state.lume_page.map(|(tab, _)| tab) == Some(id) {
                 state.lume_page = None;
-                state.lume_ext_sig = None;
+                state.lume_ext_sent = None;
                 state.lume_downloads_sig = None;
                 state.lume_downloads_at = None;
+                state.lume_downloads_shown = false;
+                state.lume_downloads_running = 0;
+                state.lume_downloads_ver = 0;
             }
             state.pages.remove(&id);
             state.model.close(id)
@@ -5270,6 +5557,22 @@ impl Shared {
         if title.is_empty() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let live = {
+            use wry::WebViewExtMacOS;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                if state.model.get(id).is_some_and(is_lume_tab) {
+                    return;
+                }
+                state
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.webview())
+            };
+            wv.and_then(|wv| wkwebview_url(&wv))
+        };
         let title_url = {
             let mut state = self.0.lock().unwrap();
             if state.model.get(id).is_some_and(is_lume_tab) {
@@ -5280,6 +5583,7 @@ impl Shared {
                 !p.showing_error && p.failed_url.as_ref().is_none_or(|u| u.is_empty())
             });
             // A new title can arrive before the tab follows the new address.
+            #[cfg(not(target_os = "macos"))]
             let live = state
                 .pages
                 .get(&id)
@@ -5404,19 +5708,21 @@ impl Shared {
         }
         tab.mark_sleeping();
         tab.loading = false;
-        if let Some(page) = state.pages.get_mut(&id) {
+        let dropped = state.pages.get_mut(&id).map(|page| {
             #[cfg(target_os = "macos")]
-            {
-                page.fullscreen_observer = None;
-            }
+            let observer = page.fullscreen_observer.take();
+            #[cfg(not(target_os = "macos"))]
+            let observer = ();
             page.html_fullscreen = false;
-            page.view = None; // dropping the WebView is the sleep
+            let view = page.view.take(); // dropping the WebView is the sleep
             page.committed = false;
             page.load_started = None;
             page.last_probe_at = None;
             page.restore_scroll = None;
-        }
+            (observer, view)
+        });
         drop(state);
+        drop(dropped);
         self.emit_tabs();
         self.mark_dirty();
     }
@@ -5711,20 +6017,49 @@ impl Shared {
     }
 
     fn set_suggest_open(&self, open: bool) {
-        let mut state = self.0.lock().unwrap();
-        let next = open && !state.cheat_open;
-        if !state.suggest.set_open(next) {
-            return;
-        }
-        if !state.cheat_open
-            && let Some(chrome) = &state.chrome
+        #[cfg(target_os = "macos")]
         {
-            let bounds = if next {
-                full_bounds(state.size)
-            } else {
-                chrome_bounds(state.size, state.effective_layout())
+            use wry::WebViewExtMacOS;
+            let work = {
+                let mut state = self.0.lock().unwrap();
+                let next = open && !state.cheat_open;
+                if !state.suggest.set_open(next) {
+                    return;
+                }
+                if state.cheat_open {
+                    None
+                } else {
+                    state.chrome.as_ref().map(|chrome| {
+                        let bounds = if next {
+                            full_bounds(state.size)
+                        } else {
+                            chrome_bounds(state.size, state.effective_layout())
+                        };
+                        (chrome.webview(), bounds)
+                    })
+                }
             };
-            let _ = chrome.set_bounds(bounds);
+            if let Some((chrome, bounds)) = work {
+                set_wkwebview_bounds(&chrome, bounds);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut state = self.0.lock().unwrap();
+            let next = open && !state.cheat_open;
+            if !state.suggest.set_open(next) {
+                return;
+            }
+            if !state.cheat_open
+                && let Some(chrome) = &state.chrome
+            {
+                let bounds = if next {
+                    full_bounds(state.size)
+                } else {
+                    chrome_bounds(state.size, state.effective_layout())
+                };
+                let _ = chrome.set_bounds(bounds);
+            }
         }
     }
 
@@ -6724,13 +7059,26 @@ impl Shared {
     #[cfg(target_os = "macos")]
     fn run_downloads(&self) {
         use super::downloads;
+        use wry::WebViewExtMacOS;
         for wv in downloads::unclaimed() {
             let Some(id) = self.tab_of_view(objc2::rc::Retained::into_super(wv.clone())) else {
                 // Another window's tab, or one already closed.
                 continue;
             };
-            let origin = {
+            let (origin, raw, shown_in, opener_view) = {
                 let state = self.0.lock().unwrap();
+                // A blank tab that a link opened closes below, so its
+                // download belongs to the page with the link.
+                let opener = state
+                    .pages
+                    .get(&id)
+                    .filter(|p| !p.committed && !p.showing_error)
+                    .and_then(|p| p.opener);
+                let opener_view = opener
+                    .and_then(|o| state.pages.get(&o))
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| objc2::rc::Retained::into_super(v.webview()));
+                let shown_in = opener.filter(|_| opener_view.is_some()).unwrap_or(id);
                 let agent_tab = state.model.get(id).is_none_or(|t| !t.owner.is_user());
                 // The agent acted here after the user last did: treat what
                 // the page does now as the agent's doing.
@@ -6738,12 +7086,67 @@ impl Shared {
                     .pages
                     .get(&id)
                     .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
-                downloads::Origin {
+                let agent = agent_tab || agent_last;
+                let origin = downloads::Origin {
                     private: state.kind == WindowKind::Private,
-                    agent: agent_tab || agent_last,
-                }
+                    agent,
+                };
+                let raw = if agent {
+                    let owner_session = state.model.get(id).and_then(|t| match t.owner {
+                        super::tabs::TabOwner::Agent(session) => Some(session),
+                        _ => None,
+                    });
+                    let page_conv = state.pages.get(&id).and_then(|p| p.bridge_conversation);
+                    let title = state
+                        .model
+                        .get(shown_in)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default();
+                    let current_conv = state
+                        .acp_client
+                        .as_ref()
+                        .filter(|c| !c.is_ended())
+                        .and_then(|c| c.conversation());
+                    Some((
+                        state.bridge_hub.clone(),
+                        current_conv,
+                        owner_session,
+                        page_conv,
+                        title,
+                    ))
+                } else {
+                    None
+                };
+                (origin, raw, shown_in, opener_view)
             };
-            downloads::claim(&wv, origin);
+            let agent = if origin.agent {
+                match raw {
+                    Some((Some(hub), current_conv, owner_session, page_conv, title)) => {
+                        let resolved = match owner_session {
+                            Some(session) => hub.conversation_for(session),
+                            None => page_conv,
+                        };
+                        // Only the live conversation of this window may ask.
+                        let conversation = resolved.filter(|c| Some(*c) == current_conv);
+                        let agent = conversation
+                            .map(|c| hub.agent_name(c))
+                            .unwrap_or_else(|| self.current_agent().1.to_string());
+                        let stops = conversation.and_then(|c| hub.stops(c)).unwrap_or(0);
+                        Some(downloads::AgentDownload {
+                            hub,
+                            conversation,
+                            stops,
+                            tab: shown_in,
+                            title,
+                            agent,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            downloads::claim(&wv, origin, agent, opener_view);
             self.settle_after_download(id);
         }
         downloads::decide_ready();
@@ -7627,13 +8030,14 @@ impl Shared {
                             list.retain(|s| !super::sleep::site_matches(&site, s));
                         }
                         let turn_on = !settings.block_ads && !blocked;
-                        update_settings(|s| {
+                        if update_settings(|s| {
                             if turn_on {
                                 s.block_ads = true;
                             }
                             s.set("ads_allowed_sites", serde_json::json!(list));
-                        });
-                        self.reload_tab(id);
+                        }) {
+                            self.reload_tab(id);
+                        }
                     }
                 }
             }
@@ -8036,35 +8440,34 @@ impl Shared {
         // so a woken agent tab restacks in this same pass, after
         // wake_tab's sync_visibility (never before it).
         {
-            let mut bridge_tabs: Vec<TabId> = Vec::new();
+            let mut bridge_tabs: Vec<(TabId, u64)> = Vec::new();
             bridge_tabs.extend(
                 keep.iter()
-                    .filter(|p| p.cmd.bridge_ctx.is_some())
-                    .map(|p| p.cmd.tab),
+                    .filter_map(|p| p.cmd.bridge_ctx.map(|c| (p.cmd.tab, c.session))),
             );
             bridge_tabs.extend(
                 ready
                     .iter()
-                    .filter(|c| c.bridge_ctx.is_some())
-                    .map(|c| c.tab),
+                    .filter_map(|c| c.bridge_ctx.map(|ctx| (c.tab, ctx.session))),
             );
             bridge_tabs.extend(
                 trusted_ready
                     .iter()
-                    .filter(|c| c.bridge_ctx.is_some())
-                    .map(|c| c.tab),
+                    .filter_map(|c| c.bridge_ctx.map(|ctx| (c.tab, ctx.session))),
             );
             bridge_tabs.extend(
                 tab_ready
                     .iter()
-                    .filter(|c| c.bridge_ctx.is_some())
-                    .map(|c| c.tab),
+                    .filter_map(|c| c.bridge_ctx.map(|ctx| (c.tab, ctx.session))),
             );
             if !bridge_tabs.is_empty() {
                 let mut state = self.0.lock().unwrap();
-                for tab in bridge_tabs {
+                let hub = state.bridge_hub.clone();
+                for (tab, session) in bridge_tabs {
+                    let conversation = hub.as_ref().and_then(|hub| hub.conversation_for(session));
                     if let Some(page) = state.pages.get_mut(&tab) {
                         page.bridge_last = Some(Instant::now());
+                        page.bridge_conversation = conversation;
                     }
                 }
             }
@@ -8950,9 +9353,6 @@ impl BrowserWindow {
     pub fn request_close(&self) {
         #[cfg(target_os = "macos")]
         {
-            if self.is_private() {
-                super::adblock::forget_private();
-            }
             use tao::platform::macos::WindowExtMacOS;
             let ns_ptr = self.window.ns_window() as *const objc2_app_kit::NSWindow;
             if !ns_ptr.is_null() {
@@ -8986,6 +9386,30 @@ impl BrowserWindow {
 
     pub fn navigate_active(&self, input: &str) {
         self.shared.navigate(input);
+    }
+
+    /// Open a link delivered by the system (e.g. macOS `openURLs`), reusing a
+    /// single blank new tab or opening a fresh user tab.
+    pub fn open_system_url(&self, url: &str) {
+        if url.is_empty() || !valid_restored_url(url) {
+            return;
+        }
+        let reuse = {
+            let state = self.shared.0.lock().unwrap();
+            if state.model.tabs().len() == 1 {
+                state
+                    .model
+                    .active_tab()
+                    .filter(|t| t.owner.is_user() && !is_lume_tab(t) && t.url.is_empty())
+                    .map(|t| t.id)
+            } else {
+                None
+            }
+        };
+        let target = reuse.or_else(|| self.shared.spawn_user_tab(false, ""));
+        if let Some(id) = target {
+            self.shared.load_into(id, url.to_owned(), false);
+        }
     }
 
     pub fn apply_theme(&self, theme: tao::window::Theme) {
@@ -10065,5 +10489,225 @@ mod tests {
         conn.open_chat("ghost", false);
         assert_eq!(conn.active_id, "opencode");
         assert!(conn.has_messages);
+    }
+
+    #[test]
+    fn linked_tab_inherits_opener_bridge_last_when_agent_acted_last() {
+        let now = Instant::now();
+        let old_bridge = now - Duration::from_secs(60);
+        let older_user = now - Duration::from_secs(120);
+        let newer_user = now - Duration::from_secs(10);
+
+        // User tab with agent last (even >5s ago): inherits opener's bridge_last.
+        assert_eq!(
+            linked_tab_bridge_last(false, Some(old_bridge), None, now),
+            Some(old_bridge)
+        );
+        assert_eq!(
+            linked_tab_bridge_last(false, Some(old_bridge), Some(older_user), now),
+            Some(old_bridge)
+        );
+        // User acted more recently or at the same time: no inheritance.
+        assert_eq!(
+            linked_tab_bridge_last(false, Some(old_bridge), Some(newer_user), now),
+            None
+        );
+        assert_eq!(
+            linked_tab_bridge_last(false, Some(old_bridge), Some(old_bridge), now),
+            None
+        );
+        assert_eq!(linked_tab_bridge_last(false, None, None, now), None);
+        assert_eq!(
+            linked_tab_bridge_last(false, None, Some(older_user), now),
+            None
+        );
+        // Agent-owned tab always gets `now`.
+        assert_eq!(linked_tab_bridge_last(true, None, None, now), Some(now));
+        assert_eq!(
+            linked_tab_bridge_last(true, Some(old_bridge), Some(newer_user), now),
+            Some(now)
+        );
+    }
+
+    #[test]
+    fn failed_settings_save_keeps_old_value_and_unlocks_settings_during_write() {
+        let settings = std::sync::Arc::new(Mutex::new(Settings::default()));
+        let write_lock = std::sync::Arc::new(Mutex::new(()));
+
+        // 1) Failed save leaves memory untouched and does not hold `settings` during save.
+        let s_ref = settings.clone();
+        let err = update_settings_with(
+            &settings,
+            &write_lock,
+            |s| {
+                s.set("theme", serde_json::json!("dark"));
+            },
+            move |_candidate| {
+                // Readers must not block while disk I/O is running.
+                let guard = s_ref
+                    .try_lock()
+                    .expect("settings lock must not be held while writing");
+                assert_eq!(guard.theme, "system");
+                drop(guard);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "read-only disk",
+                ))
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(settings.lock().unwrap().theme, "system");
+
+        // 2) Two concurrent changes in a row must not lose either update.
+        let dir = std::env::temp_dir().join(format!("lume-settings-seq-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("settings.json");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let s1 = settings.clone();
+        let w1 = write_lock.clone();
+        let p1 = path.clone();
+        let t1 = std::thread::spawn(move || {
+            update_settings_with(
+                &s1,
+                &w1,
+                |s| {
+                    s.set("theme", serde_json::json!("dark"));
+                },
+                move |candidate| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    super::super::settings::save(&p1, candidate)
+                },
+            )
+            .unwrap()
+        });
+
+        entered_rx.recv().unwrap();
+        let s2 = settings.clone();
+        let w2 = write_lock.clone();
+        let p2 = path.clone();
+        let t2 = std::thread::spawn(move || {
+            update_settings_with(
+                &s2,
+                &w2,
+                |s| {
+                    s.set("tabs_side", serde_json::json!(true));
+                },
+                move |candidate| super::super::settings::save(&p2, candidate),
+            )
+            .unwrap()
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = release_tx.send(());
+        assert!(t1.join().unwrap().is_some());
+        assert!(t2.join().unwrap().is_some());
+
+        let final_mem = settings.lock().unwrap().clone();
+        let final_disk = super::super::settings::load(&path);
+        assert_eq!(final_mem.theme, "dark");
+        assert!(final_mem.tabs_side);
+        assert_eq!(final_disk, final_mem);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unchanged_settings_skip_disk_write() {
+        let settings = Mutex::new(Settings::default());
+        let write_lock = Mutex::new(());
+        let mut writes = 0usize;
+
+        // No-op valid value: no write.
+        let res = update_settings_with(
+            &settings,
+            &write_lock,
+            |s| {
+                s.set("theme", serde_json::json!("system"));
+            },
+            |_| {
+                writes += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert_eq!(writes, 0);
+
+        // Rejected invalid value: no write.
+        let res = update_settings_with(
+            &settings,
+            &write_lock,
+            |s| {
+                s.set("theme", serde_json::json!("neon"));
+            },
+            |_| {
+                writes += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert_eq!(writes, 0);
+
+        // Real change: writes once.
+        let res = update_settings_with(
+            &settings,
+            &write_lock,
+            |s| {
+                s.set("theme", serde_json::json!("dark"));
+            },
+            |_| {
+                writes += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(res.is_some());
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn downloads_poll_runs_on_open_while_running_and_once_on_end() {
+        let now = Instant::now();
+        let stale = now - Duration::from_millis(300);
+        // Opening Downloads section always reads once (forced).
+        assert_eq!(
+            should_poll_page_downloads(false, 0, 0, 0, 0, Some(now)),
+            Some(true)
+        );
+        // Idle with no changes does not poll.
+        assert_eq!(
+            should_poll_page_downloads(true, 0, 0, 1, 1, Some(stale)),
+            None
+        );
+        // Download starts while section is open: reads immediately.
+        assert_eq!(
+            should_poll_page_downloads(true, 0, 1, 1, 2, Some(now)),
+            Some(false)
+        );
+        // While running: skips inside 250ms, polls once 250ms passes.
+        assert_eq!(
+            should_poll_page_downloads(true, 1, 1, 2, 2, Some(now)),
+            None
+        );
+        assert_eq!(
+            should_poll_page_downloads(true, 1, 1, 2, 2, Some(stale)),
+            Some(false)
+        );
+        // Download ends: reads once more immediately, then stops.
+        assert_eq!(
+            should_poll_page_downloads(true, 1, 0, 2, 3, Some(now)),
+            Some(false)
+        );
+        assert_eq!(
+            should_poll_page_downloads(true, 0, 0, 3, 3, Some(stale)),
+            None
+        );
+        // A very fast download that starts and finishes between polls still appears.
+        assert_eq!(
+            should_poll_page_downloads(true, 0, 0, 3, 4, Some(now)),
+            Some(false)
+        );
     }
 }

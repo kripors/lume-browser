@@ -25,9 +25,9 @@ pub fn sleep_threshold_for(minutes: i64, raw_env: Option<&str>, debug: bool) -> 
 /// look-alike suffix (`notexample.com` is not `example.com`).
 pub fn site_matches(host: &str, site: &str) -> bool {
     let host = host.to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let host = super::settings::strip_www(&host);
     let site = site.to_ascii_lowercase();
-    let site = site.strip_prefix("www.").unwrap_or(&site);
+    let site = super::settings::strip_www(&site);
     host == site || host.ends_with(&format!(".{site}"))
 }
 
