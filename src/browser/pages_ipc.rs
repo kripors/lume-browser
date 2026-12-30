@@ -23,6 +23,17 @@ impl Section {
             Section::Settings => "settings",
         }
     }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        [
+            Self::History,
+            Self::Bookmarks,
+            Self::Downloads,
+            Self::Settings,
+        ]
+        .into_iter()
+        .find(|s| s.key() == key)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

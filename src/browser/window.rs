@@ -502,7 +502,6 @@ struct VisitFacts {
     lume_page: bool,
     extension: bool,
     error_page: bool,
-    became_download: bool,
     restored_or_woken: bool,
 }
 
@@ -513,7 +512,6 @@ fn should_record_visit(facts: VisitFacts, url: &str) -> bool {
         || facts.lume_page
         || facts.extension
         || facts.error_page
-        || facts.became_download
         || facts.restored_or_woken
     {
         return false;
@@ -1000,6 +998,7 @@ impl State {
         let page = self.pages.get(&tab.id)?;
         (self.kind == WindowKind::Normal
             && tab.owner.is_user()
+            && !is_lume_tab(tab)
             && (tab.url.is_empty() || tab.url == "about:blank")
             && page.opener.is_none()
             && page.failed_url.is_none())
@@ -1026,7 +1025,6 @@ impl PageRuntime {
         self.load_started = Some(Instant::now());
         self.last_progress = -1.0;
         self.history_skip = false;
-        self.became_download = false;
         #[cfg(target_os = "macos")]
         {
             self.idle_since = None;
@@ -1063,10 +1061,8 @@ struct PageRuntime {
     opener: Option<TabId>,
     /// Currently stacked un-hidden below the active page (agent tabs).
     stacked: bool,
-    /// One load must not enter history (wake, restore, download).
+    /// One load must not enter history (wake, restore).
     history_skip: bool,
-    /// This load turned into a download.
-    became_download: bool,
 }
 
 /// How the panel was opened (focus-return memory, per open).
@@ -1177,6 +1173,9 @@ struct State {
     lume_ext_sig: Option<String>,
     lume_downloads_sig: Option<String>,
     lume_downloads_at: Option<Instant>,
+    /// Address the Lume page asked to open in its own place. It waits for
+    /// the main loop: the swap drops the webview that is still calling.
+    lume_open: Option<(TabId, String)>,
     window_id: String,
     writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
     debouncer: Debouncer,
@@ -1375,6 +1374,11 @@ struct AgentsCache {
     rx: Option<std::sync::mpsc::Receiver<Vec<AgentItem>>>,
 }
 
+static AGENTS: Mutex<AgentsCache> = Mutex::new(AgentsCache {
+    values: None,
+    rx: None,
+});
+
 fn default_agent_items() -> Vec<AgentItem> {
     crate::acp::agent::agent_registry()
         .into_iter()
@@ -1388,16 +1392,7 @@ fn default_agent_items() -> Vec<AgentItem> {
 
 /// Looked up off the main thread once; false until the lookup answers.
 fn agent_items() -> Vec<AgentItem> {
-    static AGENTS: std::sync::OnceLock<Mutex<AgentsCache>> = std::sync::OnceLock::new();
-    let mut cache = AGENTS
-        .get_or_init(|| {
-            Mutex::new(AgentsCache {
-                values: None,
-                rx: None,
-            })
-        })
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut cache = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(values) = &cache.values {
         return values.clone();
     }
@@ -1421,11 +1416,7 @@ fn agent_items() -> Vec<AgentItem> {
 }
 
 fn agents_updated() -> bool {
-    static AGENTS: std::sync::OnceLock<Mutex<AgentsCache>> = std::sync::OnceLock::new();
-    let Some(cache) = AGENTS.get() else {
-        return false;
-    };
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
     let received = cache.rx.as_ref().and_then(|rx| rx.try_recv().ok());
     match received {
         Some(values) => {
@@ -1803,6 +1794,7 @@ impl Shared {
             lume_ext_sig: None,
             lume_downloads_sig: None,
             lume_downloads_at: None,
+            lume_open: None,
             window_id: uuid::Uuid::new_v4().to_string(),
             writer_tx,
             debouncer: Debouncer::new(Duration::from_secs(1)),
@@ -3184,7 +3176,12 @@ impl Shared {
                 list.iter().find_map(|w| w.upgrade())
             });
             if let Some(arc) = target {
-                Shared(arc).open_page_section_normal(section);
+                let normal = Shared(arc);
+                normal.open_page_section_normal(section);
+                let window = normal.0.lock().unwrap().window.clone();
+                if let Some(window) = window {
+                    window.set_focus();
+                }
             }
             return;
         }
@@ -3373,10 +3370,17 @@ impl Shared {
             let lume = is_lume_tab(tab);
             let extension = is_extension_url(&tab.url);
             let url = tab.url.clone();
-            let title = tab.title.clone();
+            let mut title = tab.title.clone();
             let Some(page) = state.pages.get_mut(&id) else {
                 return;
             };
+            // The tab keeps the last title on a page without one.
+            #[cfg(target_os = "macos")]
+            if let Some(view) = page.view.as_ref() {
+                use wry::WebViewExtMacOS;
+                title =
+                    unsafe { view.webview().title() }.map_or_else(String::new, |t| t.to_string());
+            }
             let skip = page.history_skip;
             if consume_skip {
                 page.history_skip = false;
@@ -3389,7 +3393,6 @@ impl Shared {
                 lume_page: lume,
                 extension,
                 error_page,
-                became_download: page.became_download,
                 restored_or_woken: skip,
             };
             (facts, url, title)
@@ -3501,7 +3504,8 @@ impl Shared {
                         self.load_into(tab, href, false);
                     }
                 } else {
-                    self.load_into(id, href, false);
+                    self.0.lock().unwrap().lume_open = Some((id, href));
+                    wake_loop();
                 }
             }
             PageCommand::HistoryQuery { query, before } => {
@@ -3648,48 +3652,65 @@ impl Shared {
 
     #[cfg(target_os = "macos")]
     fn confirm_extension(&self, id: &'static str, name: &str) {
-        use block2::RcBlock;
-        use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
-        use objc2_foundation::NSString;
-        use tao::platform::macos::WindowExtMacOS;
         let window = self.0.lock().unwrap().window.clone();
-        let Some(window) = window else {
-            super::extensions::turn_on(id);
-            return;
-        };
-        let ns_ptr = window.ns_window() as *const NSWindow;
-        if ns_ptr.is_null() {
-            super::extensions::turn_on(id);
-            return;
-        }
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            return;
-        };
-        let ns_window: &NSWindow = unsafe { &*ns_ptr };
-        let named = [("name", name)];
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str(&trf("Turn on {name}?", &named)));
-        alert.setInformativeText(&NSString::from_str(&trf(
-            "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",
-            &named,
-        )));
-        alert.addButtonWithTitle(&NSString::from_str(tr("Turn on")));
-        alert.addButtonWithTitle(&NSString::from_str(tr("Cancel")));
-        let shown = alert.clone();
-        let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
-            let _ = &shown;
-            if response == NSAlertFirstButtonReturn {
-                super::extensions::turn_on(id);
+        let Some(window) = window else { return };
+        let name = [("name", name)];
+        sheet(
+            &window,
+            &trf("Turn on {name}?", &name),
+            &trf(
+                "{name} will be downloaded from the Chrome Web Store. It can read and change the pages you visit, like in Chrome. It does not work in private windows or in the agent's own tabs, and the agent cannot see it. Reload pages that are already open.",
+                &name,
+            ),
+            &[tr("Turn on"), tr("Cancel")],
+            move |yes| {
+                if yes {
+                    super::extensions::turn_on(id);
+                }
+            },
+        );
+    }
+
+    /// The page's own side menu changes only the address after the `#`.
+    fn follow_page_section(&self, id: TabId) {
+        let changed = {
+            let mut state = self.0.lock().unwrap();
+            let live = state
+                .pages
+                .get(&id)
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.url().ok())
+                .and_then(|u| Section::from_key(u.split_once('#')?.1));
+            match (live, state.lume_page) {
+                (Some(live), Some((tab, shown))) if tab == id && live != shown => {
+                    state.lume_page = Some((id, live));
+                    if let Some(tab) = state.model.get_mut(id) {
+                        tab.title = section_title(live);
+                    }
+                    true
+                }
+                _ => false,
             }
-        });
-        alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
+        };
+        if changed {
+            self.emit_tabs();
+        }
     }
 
     fn poll_lume_page(&self) {
         let agents_changed = agents_updated();
+        let open = self.0.lock().unwrap().lume_open.take();
+        if let Some((id, url)) = open
+            && self.lume_page_id() == Some(id)
+        {
+            self.load_into(id, url, false);
+        }
         let Some(id) = self.lume_page_id() else {
             return;
         };
+        if self.active_id() == Some(id) {
+            self.follow_page_section(id);
+        }
         if agents_changed {
             self.send_page_settings_to_current();
         }
@@ -3710,7 +3731,7 @@ impl Shared {
         if ext_changed {
             self.send_page_settings_to_current();
         }
-        let due = {
+        let due = self.active_id() == Some(id) && {
             let state = self.0.lock().unwrap();
             state
                 .lume_downloads_at
@@ -3733,14 +3754,17 @@ impl Shared {
             )
         };
         let mut state = self.0.lock().unwrap();
-        if let Some(page) = state.pages.get_mut(&id) {
+        let old = state.pages.get_mut(&id).and_then(|page| {
             #[cfg(target_os = "macos")]
             {
                 page.fullscreen_observer = observer;
             }
             page.html_fullscreen = false;
-            page.view = Some(view);
-        }
+            page.view.replace(view)
+        });
+        // Dropping a webview can call back into this window.
+        drop(state);
+        drop(old);
     }
 
     #[cfg(target_os = "macos")]
@@ -4572,6 +4596,12 @@ impl Shared {
             let page_ok = state.pages.get(&id).is_none_or(|p| {
                 !p.showing_error && p.failed_url.as_ref().is_none_or(|u| u.is_empty())
             });
+            // A new title can arrive before the tab follows the new address.
+            let live = state
+                .pages
+                .get(&id)
+                .and_then(|p| p.view.as_ref())
+                .and_then(|v| v.url().ok());
             let Some(tab) = state.model.get_mut(id) else {
                 return;
             };
@@ -4579,6 +4609,7 @@ impl Shared {
             let record = normal
                 && tab.owner.is_user()
                 && !is_extension_url(&tab.url)
+                && live.as_deref() == Some(tab.url.as_str())
                 && is_http_url(&tab.url)
                 && page_ok;
             record.then(|| tab.url.clone())
@@ -6080,8 +6111,6 @@ impl Shared {
             if let Some(page) = state.pages.get_mut(&id) {
                 page.load_started = None;
                 page.committed = true;
-                page.became_download = true;
-                page.history_skip = true;
             }
             state.driver_shared.note_load_failed(id);
         }
@@ -8309,7 +8338,8 @@ impl BrowserWindow {
     /// answer arrives on `tx`; the caller applies it on the main loop.
     pub fn confirm_external_access(&self, tx: std::sync::mpsc::Sender<bool>) {
         #[cfg(target_os = "macos")]
-        self.sheet(
+        sheet(
+            &self.window,
             tr("Allow external agents to control tabs?"),
             tr(
                 "An external agent (for example Claude Code in a terminal) will act \
@@ -8338,41 +8368,48 @@ impl BrowserWindow {
 
     #[cfg(target_os = "macos")]
     pub fn report_extension_failure(&self, name: &str) {
-        self.sheet(
+        sheet(
+            &self.window,
             &trf("Couldn't turn on {name}", &[("name", name)]),
             tr("Check your connection and try again."),
             &["OK"],
             |_| {},
         );
     }
+}
 
-    /// An alert attached to this window; `answer` gets whether the first
-    /// button was pressed.
-    #[cfg(target_os = "macos")]
-    fn sheet(&self, title: &str, text: &str, buttons: &[&str], answer: impl Fn(bool) + 'static) {
-        use block2::RcBlock;
-        use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
-        use objc2_foundation::NSString;
-        use tao::platform::macos::WindowExtMacOS;
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            answer(false);
-            return;
-        };
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str(title));
-        alert.setInformativeText(&NSString::from_str(text));
-        for button in buttons {
-            alert.addButtonWithTitle(&NSString::from_str(button));
-        }
-        let ns_window: &NSWindow = unsafe { &*(self.window.ns_window() as *const NSWindow) };
-        // The block keeps the alert alive until it is answered.
-        let shown = alert.clone();
-        let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
-            let _ = &shown;
-            answer(response == NSAlertFirstButtonReturn);
-        });
-        alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
+/// An alert attached to a window; `answer` gets whether the first button
+/// was pressed.
+#[cfg(target_os = "macos")]
+fn sheet(
+    window: &Window,
+    title: &str,
+    text: &str,
+    buttons: &[&str],
+    answer: impl Fn(bool) + 'static,
+) {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSWindow};
+    use objc2_foundation::NSString;
+    use tao::platform::macos::WindowExtMacOS;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        answer(false);
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    for button in buttons {
+        alert.addButtonWithTitle(&NSString::from_str(button));
     }
+    let ns_window: &NSWindow = unsafe { &*(window.ns_window() as *const NSWindow) };
+    // The block keeps the alert alive until it is answered.
+    let shown = alert.clone();
+    let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+        let _ = &shown;
+        answer(response == NSAlertFirstButtonReturn);
+    });
+    alert.beginSheetModalForWindow_completionHandler(ns_window, Some(&handler));
 }
 
 #[cfg(test)]
@@ -9146,7 +9183,6 @@ mod tests {
             lume_page: false,
             extension: false,
             error_page: false,
-            became_download: false,
             restored_or_woken: false,
         };
         assert!(should_record_visit(normal, "https://example.com/a"));
@@ -9179,10 +9215,6 @@ mod tests {
             },
             VisitFacts {
                 error_page: true,
-                ..normal
-            },
-            VisitFacts {
-                became_download: true,
                 ..normal
             },
             VisitFacts {
