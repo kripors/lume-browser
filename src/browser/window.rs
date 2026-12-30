@@ -44,7 +44,7 @@ use super::sleep::{
     EDITED_JS, PROBE_JS, SCROLL_JS, decode_probe, decode_scroll, is_sleep_eligible_with,
     never_sleeps, sleep_threshold_for,
 };
-use super::tabs::{TabId, TabModel};
+use super::tabs::{GroupId, Pin, TabGroup, TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
 use crate::i18n::{tr, trf};
 
@@ -2566,10 +2566,15 @@ impl Shared {
             .active_tab()
             .filter(|t| session_tab_allowed(t))
             .map(|t| t.id);
+        let persisted = Self::persisted_tabs(state.model.tabs());
+        let used_groups: std::collections::HashSet<u64> = persisted
+            .iter()
+            .filter_map(|t| t.group.map(|g| g.0))
+            .collect();
         SessionSnapshot {
             window_id: state.window_id.clone(),
             active_tab_id: active.map(|i| i.0),
-            tabs: Self::persisted_tabs(state.model.tabs())
+            tabs: persisted
                 .iter()
                 .enumerate()
                 .map(|(i, t)| TabRow {
@@ -2581,7 +2586,18 @@ impl Shared {
                     favicon_url: t.favicon.clone(),
                     scroll_y: t.scroll_y,
                     was_active: Some(t.id) == active,
+                    pin_url: t.pin.as_ref().map(|p| p.url.clone()),
+                    pin_title: t.pin.as_ref().map(|p| p.title.clone()),
+                    pin_favicon: t.pin.as_ref().and_then(|p| p.favicon.clone()),
+                    group_id: t.group.map(|g| g.0),
                 })
+                .collect(),
+            groups: state
+                .model
+                .groups()
+                .iter()
+                .filter(|g| used_groups.contains(&g.id.0))
+                .cloned()
                 .collect(),
         }
     }
@@ -9519,24 +9535,45 @@ fn valid_restored_url(url: &str) -> bool {
 
 /// Pure restore planning: order preserved, corrupt/duplicate rows skipped,
 /// every tab starts sleeping (caller wakes only the active one, D-13).
-fn restore_plan(snapshot: &SessionSnapshot) -> (Vec<super::tabs::TabState>, Option<TabId>) {
+/// A pinned row reopens at its pin address, not at the last page.
+fn restore_plan(
+    snapshot: &SessionSnapshot,
+) -> (Vec<super::tabs::TabState>, Option<TabId>, Vec<TabGroup>) {
     let mut tabs: Vec<super::tabs::TabState> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut rows: Vec<&TabRow> = snapshot.tabs.iter().collect();
     rows.sort_by_key(|r| r.position);
     for row in rows {
-        if !seen.insert(row.tab_id) || !valid_restored_url(&row.url) {
+        let pin = row
+            .pin_url
+            .as_deref()
+            .filter(|url| is_http_url(url))
+            .map(|url| Pin {
+                url: url.to_string(),
+                title: row.pin_title.clone().unwrap_or_default(),
+                favicon: row.pin_favicon.clone(),
+            });
+        let effective_url = pin.as_ref().map_or(row.url.as_str(), |p| p.url.as_str());
+        if !seen.insert(row.tab_id) || !valid_restored_url(effective_url) {
             continue;
         }
         let mut tab = super::tabs::TabState::new(TabId(row.tab_id));
-        tab.url = row.url.clone();
+        tab.url = effective_url.to_string();
+        let pin_title = pin
+            .as_ref()
+            .map(|p| p.title.as_str())
+            .filter(|t| !t.is_empty());
+        let raw_title = pin_title.unwrap_or(row.title.as_str());
         // A new tab is saved with its title in the language of that day.
-        tab.title = if row.title.is_empty() || row.url.is_empty() {
+        tab.title = if raw_title.is_empty() || effective_url.is_empty() {
             tr("New Tab").into()
         } else {
-            row.title.clone()
+            raw_title.to_string()
         };
-        tab.favicon = row.favicon_url.clone();
+        tab.favicon = pin
+            .as_ref()
+            .and_then(|p| p.favicon.clone())
+            .or_else(|| row.favicon_url.clone());
         tab.favicon_bytes = row.favicon.clone();
         tab.scroll_y = if row.scroll_y.is_finite() {
             row.scroll_y.max(0.0)
@@ -9544,6 +9581,13 @@ fn restore_plan(snapshot: &SessionSnapshot) -> (Vec<super::tabs::TabState>, Opti
             0.0
         };
         tab.secure = is_secure(&tab.url);
+        let is_pinned = pin.is_some();
+        tab.pin = pin;
+        tab.group = if is_pinned {
+            None
+        } else {
+            row.group_id.map(GroupId)
+        };
         tab.mark_sleeping();
         tabs.push(tab);
     }
@@ -9560,7 +9604,29 @@ fn restore_plan(snapshot: &SessionSnapshot) -> (Vec<super::tabs::TabState>, Opti
                 .filter(|id| tabs.iter().any(|t| t.id == *id))
         })
         .or_else(|| tabs.first().map(|t| t.id));
-    (tabs, active)
+    (tabs, active, snapshot.groups.clone())
+}
+
+/// Reopen setting: off still brings pinned tabs back; other tabs and
+/// groups stay behind.
+fn snapshot_for_startup(snapshot: SessionSnapshot, reopen_tabs: bool) -> Option<SessionSnapshot> {
+    if reopen_tabs {
+        return (!snapshot.tabs.is_empty()).then_some(snapshot);
+    }
+    let tabs: Vec<TabRow> = snapshot
+        .tabs
+        .into_iter()
+        .filter(|row| row.pin_url.as_deref().is_some_and(is_http_url))
+        .collect();
+    if tabs.is_empty() {
+        return None;
+    }
+    Some(SessionSnapshot {
+        window_id: snapshot.window_id,
+        active_tab_id: snapshot.active_tab_id,
+        tabs,
+        groups: Vec::new(),
+    })
 }
 
 impl Shared {
@@ -9568,7 +9634,8 @@ impl Shared {
     /// webview ONLY for the previously active tab, all others stay sleeping.
     fn restore_session(&self, snapshot: SessionSnapshot) {
         use super::tabs::TabState;
-        let (tabs, active): (Vec<TabState>, Option<TabId>) = restore_plan(&snapshot);
+        let (tabs, active, groups): (Vec<TabState>, Option<TabId>, Vec<TabGroup>) =
+            restore_plan(&snapshot);
         if tabs.is_empty() {
             self.open_tab(false);
             return;
@@ -9578,7 +9645,7 @@ impl Shared {
             for tab in &tabs {
                 state.pages.entry(tab.id).or_default();
             }
-            state.model.restore(tabs, active);
+            state.model.restore(tabs, active, groups);
         }
         if let Some(id) = active {
             self.wake_tab(id);
@@ -9890,14 +9957,10 @@ impl BrowserWindow {
             win.shared.open_tab(false);
             return Ok(win);
         }
-        let restored = if settings.reopen_tabs {
-            db_path
-                .as_deref()
-                .and_then(load_snapshot_from)
-                .filter(|s| !s.tabs.is_empty())
-        } else {
-            None
-        };
+        let restored = db_path
+            .as_deref()
+            .and_then(load_snapshot_from)
+            .and_then(|snapshot| snapshot_for_startup(snapshot, settings.reopen_tabs));
         match restored {
             Some(snapshot) => win.shared.restore_session(snapshot),
             None => win.shared.open_tab(false),
@@ -10170,6 +10233,7 @@ fn sheet(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tabs::GroupColor;
     use super::*;
 
     #[test]
@@ -10765,6 +10829,10 @@ mod tests {
             favicon_url: None,
             scroll_y: 10.0,
             was_active,
+            pin_url: None,
+            pin_title: None,
+            pin_favicon: None,
+            group_id: None,
         }
     }
 
@@ -10810,8 +10878,10 @@ mod tests {
                 row(1, 3, "https://dup.example/", false), // duplicate id: skipped
                 row(4, 4, "", false),                    // new-tab row: kept
             ],
+            groups: Vec::new(),
         };
-        let (tabs, active) = restore_plan(&snap);
+        let (tabs, active, groups) = restore_plan(&snap);
+        assert!(groups.is_empty());
         assert_eq!(
             tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
             vec![TabId(1), TabId(2), TabId(4)]
@@ -10865,6 +10935,7 @@ mod tests {
                 row(1, 0, "https://a.example/", true),
                 row(2, 1, "https://b.example/", false),
             ],
+            groups: Vec::new(),
         };
         assert_eq!(restore_plan(&snap).1, Some(TabId(1)));
         // Neither -> first tab.
@@ -10872,6 +10943,7 @@ mod tests {
             window_id: "w".into(),
             active_tab_id: None,
             tabs: vec![row(5, 0, "https://a.example/", false)],
+            groups: Vec::new(),
         };
         assert_eq!(restore_plan(&snap2).1, Some(TabId(5)));
         // Empty snapshot -> no tabs (caller opens a fresh new-tab).
@@ -10879,6 +10951,7 @@ mod tests {
             window_id: "w".into(),
             active_tab_id: None,
             tabs: vec![],
+            groups: Vec::new(),
         };
         assert!(restore_plan(&snap3).0.is_empty());
     }
@@ -11394,5 +11467,91 @@ mod tests {
             should_poll_page_downloads(true, 0, 0, 3, 4, Some(now)),
             Some(false)
         );
+    }
+    #[test]
+    fn restore_plan_pinned_opens_at_pin_address_and_keeps_group() {
+        let groups = vec![TabGroup {
+            id: GroupId(1),
+            name: "Work".into(),
+            color: GroupColor::Purple,
+            collapsed: false,
+        }];
+        let mut pinned = row(1, 0, "https://last-page.example/", false);
+        pinned.title = "Last Page".into();
+        pinned.pin_url = Some("https://pinned.example/".into());
+        pinned.pin_title = Some("Pinned".into());
+        pinned.pin_favicon = Some("https://pinned.example/icon.png".into());
+        pinned.group_id = Some(1);
+        let mut grouped = row(2, 1, "https://grouped.example/", true);
+        grouped.group_id = Some(1);
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(2),
+            tabs: vec![pinned, grouped],
+            groups: groups.clone(),
+        };
+        let (tabs, active, restored_groups) = restore_plan(&snap);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].url, "https://pinned.example/");
+        assert_eq!(tabs[0].title, "Pinned");
+        assert!(tabs[0].pin.is_some());
+        assert!(tabs[0].group.is_none());
+        assert_eq!(tabs[1].group, Some(GroupId(1)));
+        assert_eq!(active, Some(TabId(2)));
+        assert_eq!(restored_groups, groups);
+        let mut model = super::super::tabs::TabModel::new();
+        model.restore(tabs, active, restored_groups);
+        assert_eq!(model.get(TabId(1)).unwrap().url, "https://pinned.example/");
+    }
+
+    #[test]
+    fn reopen_tabs_off_restores_only_pinned_tabs_and_no_groups() {
+        let mut pinned = row(1, 0, "https://last.example/", false);
+        pinned.pin_url = Some("https://pin.example/".into());
+        pinned.pin_title = Some("Pin".into());
+        let mut normal = row(2, 1, "https://grouped.example/", true);
+        normal.group_id = Some(1);
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(2),
+            tabs: vec![pinned, normal],
+            groups: vec![TabGroup {
+                id: GroupId(1),
+                name: "G".into(),
+                color: GroupColor::Green,
+                collapsed: false,
+            }],
+        };
+        let only_pins = snapshot_for_startup(snap.clone(), false).unwrap();
+        assert_eq!(only_pins.tabs.len(), 1);
+        assert_eq!(only_pins.tabs[0].tab_id, 1);
+        assert!(only_pins.tabs[0].pin_url.is_some());
+        assert!(only_pins.groups.is_empty());
+        let (tabs, active, groups) = restore_plan(&only_pins);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].url, "https://pin.example/");
+        assert_eq!(active, Some(TabId(1)));
+        assert!(groups.is_empty());
+        let all = snapshot_for_startup(snap, true).unwrap();
+        assert_eq!(all.tabs.len(), 2);
+        assert_eq!(all.groups.len(), 1);
+        let empty = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: None,
+            tabs: vec![row(3, 0, "https://plain.example/", true)],
+            groups: Vec::new(),
+        };
+        assert!(snapshot_for_startup(empty, false).is_none());
+    }
+
+    #[test]
+    fn restore_plan_reopen_off_without_pins_is_empty() {
+        let snap = SessionSnapshot {
+            window_id: "w".into(),
+            active_tab_id: Some(1),
+            tabs: vec![row(1, 0, "https://plain.example/", true)],
+            groups: Vec::new(),
+        };
+        assert!(snapshot_for_startup(snap, false).is_none());
     }
 }
