@@ -422,6 +422,107 @@ pub(crate) fn cdp_type_steps(text: &str, allow_newline: bool) -> Vec<CdpInputSte
     steps
 }
 
+/// Maximum characters shown from a page's `alert`/`confirm`/`prompt` message.
+#[cfg(windows)]
+pub(crate) const SCRIPT_DIALOG_MAX_MESSAGE_CHARS: usize = 1000;
+/// Maximum characters accepted for a `prompt` default text field.
+#[cfg(windows)]
+pub(crate) const SCRIPT_DIALOG_MAX_DEFAULT_CHARS: usize = 2000;
+
+/// Facts snapshotted when `ScriptDialogOpening` fires on a page tab.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScriptDialogFacts {
+    /// Tab is owned by an agent (`!tab.owner.is_user()`).
+    pub agent_tab: bool,
+    /// A driver command is running or pending on this tab.
+    pub driven: bool,
+    /// The bridge acted on this tab more recently than the user (`bridge_last > user_last`).
+    pub bridge_acted_last: bool,
+    /// Whether the conversation that last touched this tab currently has an active turn.
+    /// `None` means unclear (e.g. missing hub/conversation).
+    pub turn_active: Option<bool>,
+}
+
+/// Per-dialog action decided at `ScriptDialogOpening`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptDialogAction {
+    /// Dismiss immediately with no UI and without calling `Accept()`.
+    Dismiss,
+    /// Defer and show a native modal dialog owned by Lume on the main loop.
+    ShowToUser,
+}
+
+/// Pure per-dialog decision:
+/// - Missing/unclear tab state (`None`): dismiss fail-closed.
+/// - Agent tab, currently driven tab, or bridge acted last while its turn is
+///   active (or turn state is unclear): dismiss with no UI.
+/// - Otherwise (user tab, or the agent turn already ended): show to the user.
+#[cfg(any(windows, test))]
+pub(crate) fn decide_script_dialog(facts: Option<ScriptDialogFacts>) -> ScriptDialogAction {
+    let Some(f) = facts else {
+        return ScriptDialogAction::Dismiss;
+    };
+    if f.agent_tab || f.driven {
+        return ScriptDialogAction::Dismiss;
+    }
+    if f.bridge_acted_last && f.turn_active != Some(false) {
+        return ScriptDialogAction::Dismiss;
+    }
+    ScriptDialogAction::ShowToUser
+}
+
+/// Build the native dialog title from the event URI so a page can never pose
+/// as Lume or Windows.
+#[cfg(any(windows, test))]
+pub(crate) fn format_script_dialog_title(uri: &str) -> String {
+    let host = super::bridge::card_host(uri);
+    if host.is_empty() {
+        crate::i18n::tr("This page says").to_owned()
+    } else {
+        crate::i18n::trf("{host} says", &[("host", &host)])
+    }
+}
+
+/// Sanitize a page-supplied dialog message into bounded plain text:
+/// normalizes line breaks, removes control and invisible bidi chars, and caps
+/// to `max_chars` code points.
+#[cfg(any(windows, test))]
+pub(crate) fn sanitize_script_dialog_message(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in normalized.chars() {
+        if ch != '\n'
+            && ch != '\t'
+            && (ch.is_control() || super::driver::safety::is_invisible_format_char(ch))
+        {
+            continue;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+/// Sanitize a `prompt()` default value for a single-line Win32 edit control.
+#[cfg(any(windows, test))]
+pub(crate) fn sanitize_script_dialog_default(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&ch| !ch.is_control() && !super::driver::safety::is_invisible_format_char(ch))
+        .take(max_chars)
+        .collect()
+}
+
 #[cfg(windows)]
 mod platform {
     use std::cell::{Cell, RefCell};
@@ -436,17 +537,21 @@ mod platform {
     use tao::window::WindowId;
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::*;
-    use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED, HWND, RECT};
+    use windows::Win32::Foundation::{
+        E_POINTER, E_UNEXPECTED, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    };
     use windows::Win32::Globalization::{
         GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES, MAX_LOCALE_NAME,
     };
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, DEFAULT_GUI_FONT, GetStockObject, HBRUSH};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoTaskMemFree,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetFocus, GetKeyState, VK_CONTROL, VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN, VK_SHIFT,
+        EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_LMENU, VK_LWIN, VK_RMENU,
+        VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{
         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
@@ -456,9 +561,17 @@ mod platform {
         SHFileOperationW, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, HWND_TOP, IDOK, IsChild, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL,
-        MessageBoxW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+        BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetForegroundWindow, GetMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        HMENU, HWND_TOP, IDCANCEL, IDOK, IsChild, IsDialogMessageW, MB_DEFBUTTON2,
+        MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MSG, MessageBoxW,
+        RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+        WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+        WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
     use wry::Rect;
@@ -483,12 +596,65 @@ mod platform {
         static PRIVATE_ENV: RefCell<Option<PrivateEnvState>> = const { RefCell::new(None) };
         static SHORTCUT_QUEUE: RefCell<Vec<(WindowId, ShortcutAction)>> = const { RefCell::new(Vec::new()) };
         static POPUP_QUEUE: RefCell<Vec<PendingPopup>> = const { RefCell::new(Vec::new()) };
+        static SCRIPT_DIALOG_QUEUE: RefCell<Vec<PendingScriptDialog>> = const { RefCell::new(Vec::new()) };
+        static IN_SCRIPT_DIALOG: Cell<bool> = const { Cell::new(false) };
+        static PROMPT_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
         static FOLDER_PICKER_QUEUE: RefCell<Vec<(isize, Option<PathBuf>)>> = const { RefCell::new(Vec::new()) };
         static FULLSCREEN_QUEUE: RefCell<Vec<(WindowId, TabId, bool)>> = const { RefCell::new(Vec::new()) };
         static PAGE_CLOSED_QUEUE: RefCell<Vec<(WindowId, TabId)>> = const { RefCell::new(Vec::new()) };
         static DOWNLOAD_SETTLE_QUEUE: RefCell<Vec<(WindowId, TabId)>> = const { RefCell::new(Vec::new()) };
         /// The webview that last had the keyboard, per window.
         static LAST_FOCUS: RefCell<Vec<(WindowId, ICoreWebView2Controller)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Per-dialog snapshot gathered briefly under `State` lock when
+    /// `ScriptDialogOpening` fires on a page webview.
+    pub struct ScriptDialogContext {
+        pub facts: super::ScriptDialogFacts,
+        pub hwnd: isize,
+        pub tab_alive: Box<dyn Fn() -> bool>,
+    }
+
+    struct PendingScriptDialog {
+        window_id: WindowId,
+        hwnd: isize,
+        kind: COREWEBVIEW2_SCRIPT_DIALOG_KIND,
+        uri: String,
+        message: String,
+        default_text: String,
+        args: ICoreWebView2ScriptDialogOpeningEventArgs,
+        deferral: ICoreWebView2Deferral,
+        tab_alive: Box<dyn Fn() -> bool>,
+        completed: bool,
+    }
+
+    impl PendingScriptDialog {
+        fn finish_dismiss(&mut self) {
+            if self.completed {
+                return;
+            }
+            self.completed = true;
+            let _ = unsafe { self.deferral.Complete() };
+        }
+
+        fn finish_accept(&mut self, result_text: Option<&str>) {
+            if self.completed {
+                return;
+            }
+            self.completed = true;
+            if let Some(text) = result_text {
+                let h = HSTRING::from(text);
+                let _ = unsafe { self.args.SetResultText(&h) };
+            }
+            let _ = unsafe { self.args.Accept() };
+            let _ = unsafe { self.deferral.Complete() };
+        }
+    }
+
+    impl Drop for PendingScriptDialog {
+        fn drop(&mut self) {
+            self.finish_dismiss();
+        }
     }
 
     enum PendingPopup {
@@ -815,6 +981,383 @@ mod platform {
         FOLDER_PICKER_QUEUE.with_borrow_mut(std::mem::take)
     }
 
+    // ---- Native Win32 modal script dialogs (alert / confirm / beforeunload / prompt) ----
+
+    const PROMPT_CLASS_NAME: PCWSTR = w!("LumeScriptPromptDialog");
+    const EM_SETSEL: u32 = 0x00B1;
+
+    struct PromptState {
+        edit: HWND,
+        accepted: bool,
+        result: String,
+        done: bool,
+    }
+
+    unsafe extern "system" fn prompt_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PromptState;
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                if id == IDOK.0 {
+                    if !ptr.is_null() {
+                        let st = unsafe { &mut *ptr };
+                        let len = unsafe { GetWindowTextLengthW(st.edit) };
+                        let mut buf = vec![0u16; (len.max(0) as usize) + 1];
+                        let copied = unsafe { GetWindowTextW(st.edit, &mut buf) }.max(0) as usize;
+                        st.result = String::from_utf16_lossy(&buf[..copied.min(buf.len())]);
+                        st.accepted = true;
+                    }
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return LRESULT(0);
+                }
+                if id == IDCANCEL.0 {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return LRESULT(0);
+                }
+            }
+            WM_CLOSE => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    st.done = true;
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn ensure_prompt_window_class() -> bool {
+        if PROMPT_CLASS_REGISTERED.get() {
+            return true;
+        }
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(prompt_wnd_proc),
+            hbrBackground: HBRUSH((COLOR_3DFACE.0 + 1) as _),
+            lpszClassName: PROMPT_CLASS_NAME,
+            ..Default::default()
+        };
+        let ok = unsafe { RegisterClassW(&wc) } != 0;
+        if ok {
+            PROMPT_CLASS_REGISTERED.set(true);
+        }
+        ok
+    }
+
+    /// Show a native Win32 modal `prompt()` dialog owned by `owner`.
+    /// Must run on the main UI thread with NO `State`, settings, or `RefCell` locks held.
+    fn show_prompt_dialog(
+        owner: Option<HWND>,
+        title: &str,
+        message: &str,
+        default_text: &str,
+        tab_alive: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        if !ensure_prompt_window_class() {
+            return None;
+        }
+        let dlg_w = 420;
+        let dlg_h = 185;
+        let (x, y) = if let Some(o) = owner {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(o, &mut r) }.is_ok() {
+                let ox = r.left + ((r.right - r.left) - dlg_w) / 2;
+                let oy = r.top + ((r.bottom - r.top) - dlg_h) / 2;
+                (ox.max(0), oy.max(0))
+            } else {
+                (200, 200)
+            }
+        } else {
+            let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+            let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+            (((sx - dlg_w) / 2).max(0), ((sy - dlg_h) / 2).max(0))
+        };
+
+        let title_w = HSTRING::from(title);
+        let Ok(dlg) = (unsafe {
+            CreateWindowExW(
+                WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+                PROMPT_CLASS_NAME,
+                &title_w,
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                x,
+                y,
+                dlg_w,
+                dlg_h,
+                owner,
+                None,
+                None,
+                None,
+            )
+        }) else {
+            return None;
+        };
+
+        let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+        let apply_font = |child: HWND| unsafe {
+            let _ = SendMessageW(
+                child,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        };
+
+        let msg_w = HSTRING::from(message);
+        if let Ok(label) = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                &msg_w,
+                WS_CHILD | WS_VISIBLE,
+                16,
+                14,
+                372,
+                48,
+                Some(dlg),
+                None,
+                None,
+                None,
+            )
+        } {
+            apply_font(label);
+        }
+
+        let def_w = HSTRING::from(default_text);
+        let Ok(edit) = (unsafe {
+            CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                w!("EDIT"),
+                &def_w,
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WS_TABSTOP
+                    | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                16,
+                68,
+                372,
+                24,
+                Some(dlg),
+                None,
+                None,
+                None,
+            )
+        }) else {
+            let _ = unsafe { DestroyWindow(dlg) };
+            return None;
+        };
+        apply_font(edit);
+
+        let ok_w = HSTRING::from(crate::i18n::tr("OK"));
+        if let Ok(btn_ok) = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                &ok_w,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                220,
+                108,
+                80,
+                28,
+                Some(dlg),
+                Some(HMENU(IDOK.0 as _)),
+                None,
+                None,
+            )
+        } {
+            apply_font(btn_ok);
+        }
+
+        let cancel_w = HSTRING::from(crate::i18n::tr("Cancel"));
+        if let Ok(btn_cancel) = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                &cancel_w,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                308,
+                108,
+                80,
+                28,
+                Some(dlg),
+                Some(HMENU(IDCANCEL.0 as _)),
+                None,
+                None,
+            )
+        } {
+            apply_font(btn_cancel);
+        }
+
+        let mut state = Box::new(PromptState {
+            edit,
+            accepted: false,
+            result: String::new(),
+            done: false,
+        });
+        unsafe {
+            SetWindowLongPtrW(
+                dlg,
+                GWLP_USERDATA,
+                (&mut *state as *mut PromptState) as isize,
+            );
+            if let Some(o) = owner {
+                let _ = EnableWindow(o, false);
+            }
+            let _ = ShowWindow(dlg, SW_SHOW);
+            let _ = SetFocus(Some(edit));
+            let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+
+        let mut msg = MSG::default();
+        while !state.done {
+            if !tab_alive() {
+                let _ = unsafe { DestroyWindow(dlg) };
+                break;
+            }
+            let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if res.0 <= 0 {
+                let _ = unsafe { DestroyWindow(dlg) };
+                break;
+            }
+            if !unsafe { IsDialogMessageW(dlg, &msg) }.as_bool() {
+                let _ = unsafe { TranslateMessage(&msg) };
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
+
+        unsafe {
+            SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
+            if let Some(o) = owner {
+                let _ = EnableWindow(o, true);
+                let _ = SetForegroundWindow(o);
+            }
+        }
+
+        state.accepted.then_some(state.result)
+    }
+
+    /// Run deferred user script dialogs on the main loop, outside any `State`,
+    /// settings, or `RefCell` borrow.
+    pub fn run_pending_script_dialogs() {
+        if IN_SCRIPT_DIALOG.get() {
+            return;
+        }
+        IN_SCRIPT_DIALOG.set(true);
+        loop {
+            let next = SCRIPT_DIALOG_QUEUE.with_borrow_mut(|q| {
+                if q.is_empty() {
+                    None
+                } else {
+                    Some(q.remove(0))
+                }
+            });
+            let Some(mut dlg) = next else {
+                break;
+            };
+            if !(dlg.tab_alive)() {
+                dlg.finish_dismiss();
+                continue;
+            }
+            let owner = (dlg.hwnd != 0).then_some(HWND(dlg.hwnd as _));
+            let title = super::format_script_dialog_title(&dlg.uri);
+            let message = super::sanitize_script_dialog_message(
+                &dlg.message,
+                super::SCRIPT_DIALOG_MAX_MESSAGE_CHARS,
+            );
+            let outcome: Option<Option<String>> = if dlg.kind
+                == COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT
+            {
+                let title_w = HSTRING::from(&title);
+                let text_w = HSTRING::from(&message);
+                let r =
+                    unsafe { MessageBoxW(owner, &text_w, &title_w, MB_OK | MB_ICONINFORMATION) };
+                (r == IDOK).then_some(None)
+            } else if dlg.kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM {
+                let title_w = HSTRING::from(&title);
+                let text_w = HSTRING::from(&message);
+                let r = unsafe {
+                    MessageBoxW(
+                        owner,
+                        &text_w,
+                        &title_w,
+                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    )
+                };
+                (r == IDOK).then_some(None)
+            } else if dlg.kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD {
+                let title_w = HSTRING::from(&title);
+                let leave = crate::i18n::tr("Leave site? Changes you made may not be saved.");
+                let text_w = HSTRING::from(leave);
+                let r = unsafe {
+                    MessageBoxW(
+                        owner,
+                        &text_w,
+                        &title_w,
+                        MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                (r == IDOK).then_some(None)
+            } else if dlg.kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT {
+                let def = super::sanitize_script_dialog_default(
+                    &dlg.default_text,
+                    super::SCRIPT_DIALOG_MAX_DEFAULT_CHARS,
+                );
+                show_prompt_dialog(owner, &title, &message, &def, &*dlg.tab_alive).map(Some)
+            } else {
+                None
+            };
+
+            // Re-check after modal UI returns: if tab or window closed while
+            // waiting, complete the deferral without Accept.
+            if !(dlg.tab_alive)() {
+                dlg.finish_dismiss();
+                continue;
+            }
+            match outcome {
+                Some(result_text) => dlg.finish_accept(result_text.as_deref()),
+                None => dlg.finish_dismiss(),
+            }
+        }
+        IN_SCRIPT_DIALOG.set(false);
+    }
+
+    /// Complete (without Accept) any queued script dialogs for a closing window.
+    pub fn cancel_script_dialogs_for_window(window_id: WindowId) {
+        let removed = SCRIPT_DIALOG_QUEUE.with_borrow_mut(|q| {
+            let mut mine = Vec::new();
+            let mut i = 0;
+            while i < q.len() {
+                if q[i].window_id == window_id {
+                    mine.push(q.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            mine
+        });
+        for mut dlg in removed {
+            dlg.finish_dismiss();
+        }
+    }
+
+    /// Complete (without Accept) every queued script dialog on app shutdown.
+    pub fn cancel_all_script_dialogs() {
+        let removed = SCRIPT_DIALOG_QUEUE.with_borrow_mut(std::mem::take);
+        for mut dlg in removed {
+            dlg.finish_dismiss();
+        }
+    }
+
     /// Real native Win32 yes/cancel question for external agent access.
     /// Default button (`MB_DEFBUTTON2`), Escape, close button, and errors all
     /// mean `false` ("don't allow"). Caller must not hold any State/settings lock.
@@ -1020,15 +1563,6 @@ mod platform {
             z
         } else {
             fallback
-        }
-    }
-
-    /// Enable or disable WebView2's built-in modal script dialogs (`alert`,
-    /// `confirm`, `prompt`, `beforeunload`). While disabled, `ScriptDialogOpening`
-    /// fires and dismisses them immediately without blocking — matching macOS.
-    pub fn set_default_script_dialogs_enabled(wv: &ICoreWebView2, enabled: bool) {
-        if let Ok(settings) = unsafe { wv.Settings() } {
-            let _ = unsafe { settings.SetAreDefaultScriptDialogsEnabled(enabled) };
         }
     }
 
@@ -1586,10 +2120,17 @@ mod platform {
         nav: Arc<PageNavFlags>,
         block_autoplay: bool,
         finished: Box<dyn Fn() + 'static>,
+        classify_dialog: Box<dyn Fn() -> Option<ScriptDialogContext> + 'static>,
     ) {
         let mut token = 0i64;
         // A freshly created WebView2 never inherits an old isolated context.
         nav.clear_isolated_world();
+        // Disable built-in Edge modal script dialogs ONCE at creation so every
+        // alert/confirm/prompt/beforeunload routes through ScriptDialogOpening,
+        // where we decide per dialog whether to dismiss (agent) or show UI (user).
+        if let Ok(settings) = unsafe { wv.Settings() } {
+            let _ = unsafe { settings.SetAreDefaultScriptDialogsEnabled(false) };
+        }
 
         // Track real load start and end (including failures wry ignores).
         let nav_start = nav.clone();
@@ -1623,12 +2164,70 @@ mod platform {
             )
         };
 
-        // When default script dialogs are disabled (agent-driven tabs), dismiss
-        // alert/confirm/prompt/beforeunload immediately without calling Accept()
-        // so agent actions never hang on modal popups (matching macOS WebKit).
+        // Per-dialog decision: silently dismiss for agent tabs / driven tabs /
+        // active agent turns; otherwise defer and show a real Win32 modal
+        // dialog from the main loop (never inside this event callback).
         let _ = unsafe {
             wv.add_ScriptDialogOpening(
-                &ScriptDialogOpeningEventHandler::create(Box::new(move |_, _| Ok(()))),
+                &ScriptDialogOpeningEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let ctx = classify_dialog();
+                    if super::decide_script_dialog(ctx.as_ref().map(|c| c.facts))
+                        == super::ScriptDialogAction::Dismiss
+                    {
+                        return Ok(());
+                    }
+                    let Some(ctx) = ctx else {
+                        return Ok(());
+                    };
+                    let Ok(deferral) = args.GetDeferral() else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND::default();
+                    let _ = args.Kind(&mut kind);
+                    let uri = {
+                        let mut pw = PWSTR::null();
+                        if args.Uri(&mut pw).is_ok() {
+                            take_pwstr(pw)
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let message = {
+                        let mut pw = PWSTR::null();
+                        if args.Message(&mut pw).is_ok() {
+                            take_pwstr(pw)
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let default_text = {
+                        let mut pw = PWSTR::null();
+                        if args.DefaultText(&mut pw).is_ok() {
+                            take_pwstr(pw)
+                        } else {
+                            String::new()
+                        }
+                    };
+                    SCRIPT_DIALOG_QUEUE.with_borrow_mut(|q| {
+                        q.push(PendingScriptDialog {
+                            window_id,
+                            hwnd: ctx.hwnd,
+                            kind,
+                            uri,
+                            message,
+                            default_text,
+                            args,
+                            deferral,
+                            tab_alive: ctx.tab_alive,
+                            completed: false,
+                        });
+                    });
+                    wake_loop();
+                    Ok(())
+                })),
                 &mut token,
             )
         };
@@ -3100,6 +3699,110 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&bs[1].params).unwrap()["type"],
             "keyUp"
+        );
+    }
+
+    #[test]
+    fn script_dialog_decision_covers_agent_driven_turns_and_unclear_facts() {
+        // Pure user tab -> show native dialog to user.
+        assert_eq!(
+            decide_script_dialog(Some(ScriptDialogFacts {
+                agent_tab: false,
+                driven: false,
+                bridge_acted_last: false,
+                turn_active: Some(false),
+            })),
+            ScriptDialogAction::ShowToUser
+        );
+        assert_eq!(
+            decide_script_dialog(Some(ScriptDialogFacts {
+                agent_tab: false,
+                driven: false,
+                bridge_acted_last: false,
+                turn_active: None,
+            })),
+            ScriptDialogAction::ShowToUser
+        );
+
+        // Agent-owned tab -> always dismiss, even after turn ends.
+        assert_eq!(
+            decide_script_dialog(Some(ScriptDialogFacts {
+                agent_tab: true,
+                driven: false,
+                bridge_acted_last: false,
+                turn_active: Some(false),
+            })),
+            ScriptDialogAction::Dismiss
+        );
+
+        // Currently driven user tab -> always dismiss.
+        assert_eq!(
+            decide_script_dialog(Some(ScriptDialogFacts {
+                agent_tab: false,
+                driven: true,
+                bridge_acted_last: false,
+                turn_active: Some(false),
+            })),
+            ScriptDialogAction::Dismiss
+        );
+
+        // User tab where bridge acted last while turn is still active -> dismiss.
+        assert_eq!(
+            decide_script_dialog(Some(ScriptDialogFacts {
+                agent_tab: false,
+                driven: false,
+                bridge_acted_last: true,
+                turn_active: Some(true),
+            })),
+            ScriptDialogAction::Dismiss
+        );
+
+        // User tab where bridge acted last AFTER turn ended -> show dialog to user!
+        assert_eq!(
+            decide_script_dialog(Some(ScriptDialogFacts {
+                agent_tab: false,
+                driven: false,
+                bridge_acted_last: true,
+                turn_active: Some(false),
+            })),
+            ScriptDialogAction::ShowToUser
+        );
+
+        // Unclear facts (None, or bridge acted last with unknown turn state) -> dismiss fail-closed.
+        assert_eq!(decide_script_dialog(None), ScriptDialogAction::Dismiss);
+        assert_eq!(
+            decide_script_dialog(Some(ScriptDialogFacts {
+                agent_tab: false,
+                driven: false,
+                bridge_acted_last: true,
+                turn_active: None,
+            })),
+            ScriptDialogAction::Dismiss
+        );
+    }
+
+    #[test]
+    fn script_dialog_title_uses_site_host_and_message_is_bounded_plain_text() {
+        assert_eq!(
+            format_script_dialog_title("https://example.com:8443/path?q=1"),
+            "example.com says"
+        );
+        assert_eq!(
+            format_script_dialog_title("http://127.0.0.1:9000/test"),
+            "127.0.0.1 says"
+        );
+        assert_eq!(format_script_dialog_title("about:blank"), "This page says");
+        assert_eq!(format_script_dialog_title(""), "This page says");
+
+        assert_eq!(
+            sanitize_script_dialog_message("a\r\nb\0c\u{202e}d\te", 100),
+            "a\nbcd\te"
+        );
+        let long = sanitize_script_dialog_message(&"x".repeat(50), 10);
+        assert_eq!(long, "xxxxxxxxxx…");
+        assert_eq!(
+            sanitize_script_dialog_default("val\r\nue\0\u{202e}!", 20),
+            "value!"
         );
     }
 }

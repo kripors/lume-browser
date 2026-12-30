@@ -4463,6 +4463,7 @@ impl Shared {
                         .is_some_and(|s| s.lock().unwrap().cheat_open)
                 }),
             );
+            let weak_dlg = Arc::downgrade(&self.0);
             super::windows::attach_page_events(
                 &wv,
                 win_id,
@@ -4470,17 +4471,55 @@ impl Shared {
                 nav_flags.clone(),
                 block_autoplay,
                 Box::new(move || finished.on_finished(id)),
+                Box::new(move || {
+                    let arc = weak_dlg.upgrade()?;
+                    let (hwnd, agent_tab, driven, bridge_acted_last, hub, page_conv) = {
+                        let state = arc.lock().unwrap();
+                        let tab = state.model.get(id)?;
+                        let hwnd = state.window.as_ref()?.hwnd();
+                        let agent_tab = !tab.owner.is_user();
+                        let driven = state.driver_shared.is_driven(id)
+                            || state.driver_pending.iter().any(|p| p.cmd.tab == id);
+                        let page = state.pages.get(&id);
+                        let bridge_acted_last = page
+                            .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
+                        let page_conv = page.and_then(|p| p.bridge_conversation);
+                        (
+                            hwnd,
+                            agent_tab,
+                            driven,
+                            bridge_acted_last,
+                            state.bridge_hub.clone(),
+                            page_conv,
+                        )
+                    };
+                    let turn_active = if bridge_acted_last {
+                        hub.zip(page_conv).map(|(h, c)| h.active_turn(c).is_some())
+                    } else {
+                        Some(false)
+                    };
+                    let weak_alive = Arc::downgrade(&arc);
+                    let tab_alive: Box<dyn Fn() -> bool> = Box::new(move || {
+                        let Some(arc) = weak_alive.upgrade() else {
+                            return false;
+                        };
+                        let state = arc.lock().unwrap();
+                        state.window.is_some()
+                            && state.model.get(id).is_some()
+                            && state.pages.get(&id).is_some_and(|p| p.view.is_some())
+                    });
+                    Some(super::windows::ScriptDialogContext {
+                        facts: super::windows::ScriptDialogFacts {
+                            agent_tab,
+                            driven,
+                            bridge_acted_last,
+                            turn_active,
+                        },
+                        hwnd,
+                        tab_alive,
+                    })
+                }),
             );
-            let is_agent_tab = self
-                .0
-                .lock()
-                .unwrap()
-                .model
-                .get(id)
-                .is_some_and(|t| !t.owner.is_user());
-            if is_agent_tab {
-                super::windows::set_default_script_dialogs_enabled(&wv, false);
-            }
             let weak_dl = Arc::downgrade(&self.0);
             super::downloads::install(
                 &wv,
@@ -7334,10 +7373,6 @@ impl Shared {
         }
         #[cfg(target_os = "macos")]
         self.with_cloned_wkwebview(id, |wv| set_occlusion_detection(wv, true));
-        #[cfg(windows)]
-        self.with_cloned_webview2(id, |wv| {
-            super::windows::set_default_script_dialogs_enabled(wv, true);
-        });
         self.emit_tabs();
         self.mark_dirty();
     }
@@ -7508,10 +7543,6 @@ impl Shared {
         self.close_suggestions();
         let Some(id) = self.active_id() else { return };
         self.take_over(id);
-        #[cfg(windows)]
-        self.with_cloned_webview2(id, |wv| {
-            super::windows::set_default_script_dialogs_enabled(wv, true);
-        });
         let engine = settings_snapshot().search_engine;
         let url = resolve_input_with(input, &engine);
         self.navigate_to(id, url);
@@ -10564,7 +10595,6 @@ impl Shared {
                     self.take_over(id);
                     #[cfg(windows)]
                     self.with_cloned_webview2(id, |wv| {
-                        super::windows::set_default_script_dialogs_enabled(wv, true);
                         super::windows::webview_go_back(wv);
                     });
                     #[cfg(not(windows))]
@@ -10578,7 +10608,6 @@ impl Shared {
                     self.take_over(id);
                     #[cfg(windows)]
                     self.with_cloned_webview2(id, |wv| {
-                        super::windows::set_default_script_dialogs_enabled(wv, true);
                         super::windows::webview_go_forward(wv);
                     });
                     #[cfg(not(windows))]
@@ -11172,7 +11201,6 @@ impl Shared {
             let _ = reply.send(Err(DriverError::TabNotVisible));
             return;
         };
-        super::windows::set_default_script_dialogs_enabled(&wv, false);
         super::windows::deliver_trusted_post(&wv, &ctrl, zoom_factor(zoom_percent), post, reply);
     }
 
@@ -11693,7 +11721,6 @@ impl Shared {
                         })
                     };
                     if let Some((wv, nav_flags)) = target {
-                        super::windows::set_default_script_dialogs_enabled(&wv, false);
                         super::windows::eval_in_isolated_world(&wv, nav_flags, cmd.script, reply);
                     } else {
                         let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
@@ -12337,6 +12364,7 @@ impl Drop for BrowserWindow {
         drop(self.appearance_observer.take());
         #[cfg(windows)]
         {
+            super::windows::cancel_script_dialogs_for_window(self.window.id());
             super::windows::downloads::cancel_for_window(self.window.id());
             super::windows::forget_keyboard_focus(self.window.id());
         }

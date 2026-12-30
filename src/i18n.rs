@@ -1051,6 +1051,12 @@ const PT: &[(&str, &str)] = &[
         "Check the connection or try again.",
         "Confira a conexão ou tente de novo.",
     ),
+    ("{host} says", "{host} diz"),
+    ("This page says", "Esta página diz"),
+    (
+        "Leave site? Changes you made may not be saved.",
+        "Sair do site? As alterações feitas podem não ser salvas.",
+    ),
 ];
 
 #[cfg(test)]
