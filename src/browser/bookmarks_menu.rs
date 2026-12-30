@@ -244,12 +244,15 @@ mod macos {
                 !is_folder,
                 None,
             ));
-            let _ = menu.append(&muda::MenuItem::with_id(
-                format!("{MENU_PREFIX}delete:{bookmark_id}"),
-                tr("Delete"),
-                true,
-                None,
-            ));
+            // A folder can hold hundreds of bookmarks: delete it on the page only.
+            if !is_folder {
+                let _ = menu.append(&muda::MenuItem::with_id(
+                    format!("{MENU_PREFIX}delete:{bookmark_id}"),
+                    tr("Delete"),
+                    true,
+                    None,
+                ));
+            }
             let _ = menu.append(&muda::PredefinedMenuItem::separator());
             let _ = menu.append(&muda::MenuItem::with_id(
                 format!("{MENU_PREFIX}manage:0"),
