@@ -1906,7 +1906,7 @@ fn opencode_env_deny_all_first_and_lume_config_dir() {
     assert_eq!(permissions[1]["effect"], "allow");
     assert_eq!(
         env["XDG_CONFIG_HOME"],
-        dir.join("appdata/lume/opencode-config").to_string_lossy()
+        params.opencode_config_dir.to_string_lossy()
     );
     assert!(
         !env.contains_key("HOME"),
@@ -2105,7 +2105,7 @@ fn fake_opencode_shape_permissions_and_env() {
         serde_json::from_str(spawn[0]["env"]["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap();
     assert_eq!(content["permissions"][0]["effect"], "deny");
     assert_eq!(content["permissions"][1]["action"], "lume_*");
-    let xdg = dir.join("appdata/opencode-config");
+    let xdg = dir.join("appdata").join("opencode-config");
     assert_eq!(
         spawn[0]["env"]["XDG_CONFIG_HOME"],
         serde_json::Value::String(xdg.to_string_lossy().into_owned())

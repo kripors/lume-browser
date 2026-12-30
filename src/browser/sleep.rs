@@ -124,32 +124,35 @@ pub fn decode_scroll(body: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
-    fn idle_tab(inactive_for: Duration) -> TabState {
+    /// `now` lies ahead of the clock: subtracting from it stays valid on a
+    /// machine that booted minutes ago (Windows panics below boot time).
+    fn future_now() -> Instant {
+        Instant::now() + Duration::from_secs(7200)
+    }
+
+    fn idle_tab(now: Instant, inactive_for: Duration) -> TabState {
         let mut tab = TabState::new(TabId(7));
-        tab.last_active_at = Instant::now() - inactive_for;
+        tab.last_active_at = now - inactive_for;
         tab
     }
 
     #[test]
     fn eligible_at_10min_clean() {
-        let now = Instant::now();
-        let mut tab = idle_tab(Duration::from_secs(600));
-        tab.last_active_at = now - Duration::from_secs(600);
+        let now = future_now();
+        let tab = idle_tab(now, Duration::from_secs(600));
         let probe = SleepProbe::default();
         assert!(is_sleep_eligible(&tab, Some(TabId(1)), Some(&probe), now));
     }
 
     #[test]
     fn ineligible_cases() {
-        let now = Instant::now();
+        let now = future_now();
         let clean = SleepProbe::default();
         // too recent
-        let mut tab = idle_tab(Duration::ZERO);
-        tab.last_active_at = now;
+        let tab = idle_tab(now, Duration::ZERO);
         assert!(!is_sleep_eligible(&tab, Some(TabId(1)), Some(&clean), now));
         // media playing / dirty form
-        let mut tab = idle_tab(Duration::from_secs(3600));
-        tab.last_active_at = now - Duration::from_secs(3600);
+        let mut tab = idle_tab(now, Duration::from_secs(3600));
         assert!(!is_sleep_eligible(
             &tab,
             Some(TabId(1)),

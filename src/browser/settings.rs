@@ -655,7 +655,7 @@ mod tests {
         assert!(s.set("sleep_minutes", json!(0)));
         assert!(s.set("sleep_minutes", json!(1440)));
         assert!(s.set("download_dir", json!("")));
-        assert!(s.set("download_dir", json!("/Users/me/Downloads")));
+        assert!(s.set("download_dir", json!(std::env::temp_dir())));
         assert!(s.set("wallpaper", json!("x".repeat(200))));
         assert!(s.set("color_theme", json!("x".repeat(200))));
 
