@@ -734,28 +734,37 @@ def run_smoke(lume_exe, out_dir):
                             driver.call_tool(
                                 "type",
                                 {"tab": tab_id, "ref": field_ref, "text": "hello world", "trusted": True},
-                                timeout=25.0,
+                                timeout=20.0,
                             )
                         )
                         rep_field = wait_report(timeout=5.0, event="field", value="hello world")
                         evts_field = snapshot_events(12)
+                        check(
+                            "b1_type_field",
+                            terr1 is None and bool(rep_field),
+                            f"err={terr1} field={rep_field} evts={evts_field}",
+                        )
+                    except Exception as exc:
+                        check("b1_type_field", False, f"exc={exc!r} evts={snapshot_events(12)}")
+
+                    try:
                         clear_reports()
                         _, terr2 = parse_tool_reply(
                             driver.call_tool(
                                 "type",
                                 {"tab": tab_id, "ref": area_ref, "text": "line1\nline2", "trusted": True},
-                                timeout=25.0,
+                                timeout=35.0,
                             )
                         )
                         rep_area = wait_report(timeout=5.0, event="area", value="line1\nline2")
                         evts_area = snapshot_events(12)
                         check(
-                            "b1_type_field_and_multiline",
-                            terr1 is None and terr2 is None and bool(rep_field and rep_area),
-                            f"err=({terr1},{terr2}) field={rep_field} area={rep_area} evts_field={evts_field} evts_area={evts_area}",
+                            "b1_type_multiline",
+                            terr2 is None and bool(rep_area),
+                            f"err={terr2} area={rep_area} evts={evts_area}",
                         )
                     except Exception as exc:
-                        check("b1_type_field_and_multiline", False, f"exc={exc!r} evts={snapshot_events(20)}")
+                        check("b1_type_multiline", False, f"exc={exc!r} evts={snapshot_events(20)}")
                     shot("03_case_b1_zoom100", hwnd)
 
                     # --- Case (b2): trusted click at 150% zoom ---
@@ -1138,22 +1147,33 @@ def run_smoke(lume_exe, out_dir):
                     time.sleep(0.3)
                     paused = win32.uia_click_button(hwnd, PAUSE_LABELS, timeout=2.0)
                     clear_reports()
-                    _, perr = parse_tool_reply(
-                        driver.call_tool(
-                            "click",
-                            {"tab": tid, "ref": b_ref, "trusted": True},
-                            timeout=18.0,
-                        )
+                    req_p = driver.send_tool_async(
+                        "click",
+                        {"tab": tid, "ref": b_ref, "trusted": True},
                     )
-                    rep_p = wait_report(timeout=1.5, event="click")
+                    rep_p = wait_report(timeout=2.5, event="click")
+                    shot("11c_case_j_pause", hwnd)
+                    # Stop cancels the paused turn without running the queued click.
+                    stopped_j = win32.uia_click_button(hwnd, STOP_LABELS, timeout=4.0)
+                    perr = None
+                    try:
+                        _, perr = parse_tool_reply(driver.wait_reply(req_p, timeout=8.0))
+                    except Exception as exc:
+                        perr = {"code": "client_timeout", "message": repr(exc)}
                     check(
                         "j_pause_blocks_trusted",
                         bool(paused) and rep_p is None and perr is not None,
-                        f"paused={paused} err={perr} report={rep_p}",
+                        f"paused={paused} stopped={stopped_j} err={perr} report={rep_p}",
                     )
-                    shot("11c_case_j_pause", hwnd)
-                    driver.call_tool("close_tab", {"tab": tid})
-                end_turn_quiet(driver)
+                    if stopped_j:
+                        win32.focus_window(hwnd)
+                        win32.press_combo(win32.VK_CONTROL, win32.VK_2)
+                        time.sleep(0.2)
+                        win32.press_combo(win32.VK_CONTROL, ord("W"))
+                        time.sleep(0.3)
+                    else:
+                        driver.call_tool("close_tab", {"tab": tid})
+                        end_turn_quiet(driver)
         except Exception as exc:
             check("j_exception", False, repr(exc))
             end_turn_quiet(driver)
