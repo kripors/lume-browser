@@ -672,6 +672,7 @@ def run_smoke(lume_exe, out_dir):
     env["LUME_ACP_FAKE"] = shim
     env["FAKE_ACP_MODE"] = "remote"
     env["FAKE_REMOTE"] = remote_base
+    # Wait for the window and WebView2 cold start.
     env["RUST_LOG"] = "lume=info"
     diag_log_path = os.path.join(out_dir, "diag.log")
     env["LUME_DIAG_LOG"] = diag_log_path
