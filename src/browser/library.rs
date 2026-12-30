@@ -407,7 +407,13 @@ fn open(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)?;
     conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+    // Cleared history must leave the file, not only the list.
+    conn.query_row("PRAGMA secure_delete=ON", [], |_| Ok(()))?;
     conn.execute_batch(SCHEMA_V1)?;
+    conn.execute(
+        "INSERT INTO history_fts(history_fts, rank) VALUES ('secure-delete', 1)",
+        [],
+    )?;
     conn.execute(
         "UPDATE downloads SET state = 'failed' WHERE state = 'running'",
         [],
@@ -430,14 +436,11 @@ fn run(conn: &Connection, job: Job) -> Result<()> {
         Job::DeleteVisit(id) => {
             conn.execute("DELETE FROM history WHERE id = ?1", [id])?;
         }
-        Job::ClearHistory(since) => match since {
-            Some(at) => {
-                conn.execute("DELETE FROM history WHERE at >= ?1", [at])?;
-            }
-            None => {
-                conn.execute("DELETE FROM history", [])?;
-            }
-        },
+        Job::ClearHistory(since) => {
+            conn.execute("DELETE FROM history WHERE at >= ?1", [since.unwrap_or(0)])?;
+            // The write-ahead log still holds the old pages.
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
         Job::Bookmarks(reply) => {
             let _ = reply.send(bookmarks(conn)?);
         }
@@ -1377,6 +1380,27 @@ mod tests {
         let (dir, path) = temp_path(name);
         let lib = LibraryStore::spawn(path.clone());
         (lib, dir, path)
+    }
+
+    #[test]
+    fn cleared_history_leaves_no_trace_in_the_files() {
+        let (lib, dir, path) = store("clear-trace");
+        for i in 0..50 {
+            lib.visit(
+                &format!("https://segredozinho.example/{i}"),
+                "Segredozinho visitado",
+            );
+        }
+        assert_eq!(lib.history("segredozinho", None, 100).len(), 50);
+        lib.clear_history(None);
+        assert!(lib.history("", None, 100).is_empty());
+        for file in [path.clone(), path.with_extension("db-wal")] {
+            let text =
+                String::from_utf8_lossy(&std::fs::read(&file).unwrap_or_default()).to_lowercase();
+            assert!(!text.contains("segredozinho"), "{file:?}");
+        }
+        drop(lib);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
