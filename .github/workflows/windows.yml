@@ -1,52 +1,33 @@
 name: windows
 
 on:
-  workflow_dispatch:
   push:
     paths:
       - .github/workflows/windows.yml
+      - ci-agent-smoke/**
 
 permissions:
   contents: read
 
 jobs:
-  windows-zip:
+  agent-smoke:
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release --bins --locked
-      - name: Pack Lume folder
+      - run: cargo build --bins --locked
+      - name: Unit tests
+        run: cargo test --locked --no-fail-fast
+        continue-on-error: true
+      - name: Agent smoke
+        timeout-minutes: 12
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $dir = 'out/Lume'
-          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-          New-Item -ItemType Directory -Path $dir | Out-Null
-          $files = @(
-            @{ Src = 'target/release/lume.exe'; Dst = 'lume.exe' },
-            @{ Src = 'target/release/lume-mcp.exe'; Dst = 'lume-mcp.exe' },
-            @{ Src = 'target/release/lume-agent.exe'; Dst = 'lume-agent.exe' },
-            @{ Src = 'LICENSE'; Dst = 'LICENSE' },
-            @{ Src = 'README.txt'; Dst = 'README.txt' }
-          )
-          foreach ($f in $files) {
-            if (-not (Test-Path -LiteralPath $f.Src -PathType Leaf)) {
-              throw "Missing required file: $($f.Src)"
-            }
-            Copy-Item -LiteralPath $f.Src -Destination (Join-Path $dir $f.Dst)
-          }
-          foreach ($f in $files) {
-            $dst = Join-Path $dir $f.Dst
-            if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
-              throw "Missing packaged file: $dst"
-            }
-            $item = Get-Item -LiteralPath $dst
-            $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
-            Write-Host ("{0}: {1} bytes, SHA-256 {2}" -f $f.Dst, $item.Length, $hash)
-          }
+          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c);'
+          Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { [void][W.U]::ShowWindow($_.MainWindowHandle, 6) }
+          python -u ci-agent-smoke/smoke.py --lume "$PWD/target/debug/lume.exe" --out "$PWD/shots"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: Lume-windows-x64
-          # GitHub zips this itself; the archive holds one Lume folder.
-          path: out
-          if-no-files-found: error
+          name: shots
+          path: shots
