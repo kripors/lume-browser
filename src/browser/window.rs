@@ -12209,7 +12209,10 @@ pub fn open_private_window<T: 'static>(
     // Creating the webviews can take seconds, and Windows may give the
     // keyboard to another window meanwhile.
     #[cfg(windows)]
-    win.window.set_focus();
+    {
+        win.window.set_focus();
+        win.restore_keyboard();
+    }
     Ok(win)
 }
 
