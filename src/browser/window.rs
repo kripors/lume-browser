@@ -12205,7 +12205,12 @@ pub fn open_private_window<T: 'static>(
     target: &EventLoopWindowTarget<T>,
     runtime: Option<tokio::runtime::Handle>,
 ) -> Result<BrowserWindow> {
-    BrowserWindow::new_with_kind(target, WindowKind::Private, runtime)
+    let win = BrowserWindow::new_with_kind(target, WindowKind::Private, runtime)?;
+    // Creating the webviews can take seconds, and Windows may give the
+    // keyboard to another window meanwhile.
+    #[cfg(windows)]
+    win.window.set_focus();
+    Ok(win)
 }
 
 impl BrowserWindow {
