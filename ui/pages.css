@@ -173,6 +173,94 @@ input[type="number"] { width: 96px; }
 .check-row input, .radio-row input { flex: none; }
 .check-group { display: flex; flex-direction: column; gap: 2px; }
 .radio-list { display: flex; flex-direction: column; gap: 2px; }
+.swatch-block { margin: 12px 0; }
+.swatch-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.swatch-option {
+  position: relative;
+  display: flex; flex-direction: column; align-items: center; gap: 5px;
+  width: 78px; padding: 6px; border-radius: 9px;
+  border: 1px solid var(--separator); background: var(--dominant);
+  color: var(--text); cursor: pointer; text-align: center;
+}
+.swatch-option:hover { background: var(--secondary); }
+.swatch-option input {
+  position: absolute; width: 1px; height: 1px; opacity: 0; margin: 0;
+}
+.swatch-option:has(input:focus-visible) {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.swatch-option:has(input:checked) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+  background: var(--secondary);
+}
+.swatch-option:has(input:checked) .swatch-name { font-weight: 600; }
+.swatch-preview {
+  display: block; width: 100%; height: 34px; border-radius: 5px;
+  border: 1px solid var(--separator);
+}
+.swatch-name { font-size: 11px; line-height: 1.3; overflow-wrap: anywhere; }
+.swatch-color-lume { background: linear-gradient(135deg, #E6E9F5 0% 58%, #2B50F0 58% 100%); }
+.swatch-color-graphite { background: linear-gradient(135deg, #E4E6EB 0% 58%, #3F4756 58% 100%); }
+.swatch-color-forest { background: linear-gradient(135deg, #DFECE4 0% 58%, #1E6B47 58% 100%); }
+.swatch-color-sunset { background: linear-gradient(135deg, #F2E5D7 0% 58%, #A84106 58% 100%); }
+.swatch-color-rose { background: linear-gradient(135deg, #F1E1E8 0% 58%, #AD2458 58% 100%); }
+.swatch-wp-none { background: var(--dominant); }
+.swatch-wp-aurora {
+  background:
+    radial-gradient(ellipse 85% 65% at 15% 15%, #DFF5EE 0%, transparent 65%),
+    radial-gradient(ellipse 80% 60% at 85% 20%, #EFE6FB 0%, transparent 65%),
+    linear-gradient(180deg, #E4EEFC 0%, #EEF4FC 100%);
+}
+.swatch-wp-dunes {
+  background:
+    radial-gradient(ellipse 90% 55% at 20% 90%, #F5DFC9 0%, transparent 70%),
+    radial-gradient(ellipse 85% 55% at 85% 20%, #F9ECDC 0%, transparent 68%),
+    linear-gradient(180deg, #FBF4EA 0%, #F7E8D8 100%);
+}
+.swatch-wp-mist {
+  background:
+    radial-gradient(ellipse 90% 65% at 25% 20%, #E3E9F0 0%, transparent 70%),
+    radial-gradient(ellipse 80% 60% at 80% 85%, #E6EDF5 0%, transparent 70%),
+    linear-gradient(180deg, #EEF2F7 0%, #E6ECF4 100%);
+}
+.swatch-wp-night {
+  background:
+    radial-gradient(ellipse 85% 65% at 20% 15%, #DFE4F7 0%, transparent 68%),
+    radial-gradient(ellipse 80% 60% at 80% 25%, #E6E3F6 0%, transparent 68%),
+    linear-gradient(180deg, #E2E6F7 0%, #EDF0FA 100%);
+}
+@media (prefers-color-scheme: dark) {
+  .swatch-color-lume { background: linear-gradient(135deg, #141829 0% 58%, #7F9BFF 58% 100%); }
+  .swatch-color-graphite { background: linear-gradient(135deg, #111317 0% 58%, #B4BCCB 58% 100%); }
+  .swatch-color-forest { background: linear-gradient(135deg, #0D1511 0% 58%, #6FD4A0 58% 100%); }
+  .swatch-color-sunset { background: linear-gradient(135deg, #17100C 0% 58%, #F5A35C 58% 100%); }
+  .swatch-color-rose { background: linear-gradient(135deg, #170F14 0% 58%, #F28EB5 58% 100%); }
+  .swatch-wp-aurora {
+    background:
+      radial-gradient(ellipse 85% 65% at 15% 15%, #102826 0%, transparent 65%),
+      radial-gradient(ellipse 80% 60% at 85% 20%, #211733 0%, transparent 65%),
+      linear-gradient(180deg, #141F38 0%, #111829 100%);
+  }
+  .swatch-wp-dunes {
+    background:
+      radial-gradient(ellipse 90% 55% at 20% 90%, #332118 0%, transparent 70%),
+      radial-gradient(ellipse 85% 55% at 85% 20%, #2A1E16 0%, transparent 68%),
+      linear-gradient(180deg, #1E1714 0%, #261B15 100%);
+  }
+  .swatch-wp-mist {
+    background:
+      radial-gradient(ellipse 90% 65% at 25% 20%, #1E2633 0%, transparent 70%),
+      radial-gradient(ellipse 80% 60% at 80% 85%, #18202B 0%, transparent 70%),
+      linear-gradient(180deg, #141922 0%, #1A222E 100%);
+  }
+  .swatch-wp-night {
+    background:
+      radial-gradient(ellipse 85% 65% at 20% 15%, #171B38 0%, transparent 68%),
+      radial-gradient(ellipse 80% 60% at 80% 25%, #1E1730 0%, transparent 68%),
+      linear-gradient(180deg, #0F1429 0%, #14182C 100%);
+  }
+}
 .site-list-block { margin: 12px 0; }
 .site-add { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
 .site-add input { flex: 1 1 180px; max-width: 320px; }

@@ -397,22 +397,42 @@ function clearThinking() {
   }
 }
 
-const pickerEl = $("agent-picker");
-const pickerWrapEl = $("agent-picker-wrap");
-const pickerReasonEl = $("agent-picker-reason");
+const COLOR_THEMES = new Set(["lume", "graphite", "forest", "sunset", "rose"]);
+const WALLPAPERS = new Set(["", "aurora", "dunes", "mist", "night"]);
+
+function applyAppearance(event) {
+  const color = typeof event.color_theme === "string" && COLOR_THEMES.has(event.color_theme)
+    ? event.color_theme
+    : "lume";
+  const wallpaper = typeof event.wallpaper === "string" && WALLPAPERS.has(event.wallpaper)
+    ? event.wallpaper
+    : "";
+  document.documentElement.dataset.color = color;
+  document.documentElement.dataset.wallpaper = wallpaper;
+}
+
+const modelReasonEl = $("model-btn-reason");
 const newConvBtn = $("new-conversation-btn");
+const modelBtn = $("model-btn");
+const modelMenu = $("model-menu");
+const modelSearch = $("model-search");
+const modelStatus = $("model-status");
+const modelList = $("model-list");
+let currentAgentName = "Claude Code";
+let activeAgentId = null;
 let starting = false;
+let models = { current: "", name: "", options: null }; // options: null = not asked yet
+let modelIndex = 0;
 
 function agentName() {
-  const opt = pickerEl && pickerEl.selectedOptions && pickerEl.selectedOptions[0];
-  return opt ? opt.textContent : "Claude Code";
+  return currentAgentName;
 }
 
 function restorePlaceholder() {
   inputEl.placeholder = tr("Message {agent}…", { agent: agentName() });
 }
 
-// Empty state + composer placeholder name the picked agent (E3).
+// Empty state + composer placeholder name the active agent.
 function updateAgentChrome(name) {
   const heading = $("empty-heading");
   const body = $("empty-body");
@@ -423,76 +443,30 @@ function updateAgentChrome(name) {
   if (!starting) restorePlaceholder();
 }
 
-// Picker options render from the host's AgentDef registry list, so
-// options and definitions cannot drift. The host owns the active id:
-// an AgentList for a different agent than a pending switch is the
-// revert render (bar stays); for the pending target it is the
-// confirmation render (bar hides).
-let switchPendingTo = null;
 function renderAgentList(event) {
-  if (!pickerEl) return;
-  while (pickerEl.firstChild) pickerEl.removeChild(pickerEl.firstChild);
-  for (const opt of event.options || []) {
-    const el = document.createElement("option");
-    el.value = opt.id;
-    el.textContent = opt.name;
-    pickerEl.appendChild(el);
+  const opts = Array.isArray(event.options) ? event.options : [];
+  const active = opts.find((o) => o.id === event.active_id) || opts[0];
+  if (activeAgentId != null && event.active_id && event.active_id !== activeAgentId) {
+    models = { current: "", name: "", options: null };
   }
-  pickerEl.value = event.active_id || "";
-  const opt = pickerEl.selectedOptions && pickerEl.selectedOptions[0];
-  if (opt) updateAgentChrome(opt.textContent);
-  if (switchPendingTo && event.active_id === switchPendingTo) {
-    hideSwitchBar();
+  if (event.active_id) activeAgentId = event.active_id;
+  if (active && active.name) {
+    currentAgentName = active.name;
+    updateAgentChrome(currentAgentName);
   }
   applyHeaderDisabled();
 }
 
-function hideSwitchBar() {
-  const bar = $("switch-bar");
-  const move = bar.contains(document.activeElement);
-  bar.hidden = true;
-  if (move) inputEl.focus();
-  switchPendingTo = null;
-}
-
-function showSwitchWarning(event) {
-  const bar = $("switch-bar");
-  if (!bar) return;
-  const text = $("switch-bar-text");
-  if (text) {
-    text.textContent =
-      tr("Start a new conversation with {agent}? The current conversation will end.", { agent: event.to_name });
-  }
-  const keep = $("switch-keep");
-  if (keep) keep.textContent = tr("Keep {agent}", { agent: event.from_name });
-  bar.hidden = false;
-  switchPendingTo = event.to_id || null;
-  const start = $("switch-start");
-  if (start) start.focus();
-}
-
-function cancelSwitch() {
-  hideSwitchBar();
-  send({ type: "cancel_switch" });
-  if (pickerEl) pickerEl.focus();
-}
-
-window.__lume_switch_bar_present = () => {
-  const bar = $("switch-bar");
-  return !!(bar && !bar.hidden);
-};
-
-// Header states: while starting/running the picker carries the real
-// disabled attribute (reason on wrapper title + describedby span)
+// Header states: while starting/running the model button carries the
+// real disabled attribute (reason on aria-describedby span + tooltip)
 // and new-conversation goes aria-disabled with appended tooltip.
 function applyHeaderDisabled() {
   const busy = running || starting;
-  if (pickerEl) pickerEl.disabled = busy;
-  const reason = busy ? tr("Stop the current reply before switching agent") : "";
+  const reason = busy ? tr("Wait for the current reply to finish") : "";
   modelBtn.disabled = busy;
   if (busy) closeModels();
-  if (pickerWrapEl) pickerWrapEl.title = reason;
-  if (pickerReasonEl) pickerReasonEl.textContent = reason;
+  if (modelReasonEl) modelReasonEl.textContent = reason;
+  renderModelButton();
   if (newConvBtn) {
     newConvBtn.setAttribute("aria-disabled", busy ? "true" : "false");
     newConvBtn.title = busy
@@ -502,19 +476,18 @@ function applyHeaderDisabled() {
 }
 
 // ---- model picker (the agent lists its models; the host asks it) ----
-const modelBtn = $("model-btn");
-const modelMenu = $("model-menu");
-const modelSearch = $("model-search");
-const modelStatus = $("model-status");
-const modelList = $("model-list");
-let models = { current: "", name: "", options: null }; // options: null = not asked yet
-let modelIndex = 0;
 
 function renderModelButton() {
   const name = tr(models.name);
+  const base = name ? tr("Model: {name}", { name }) : tr("Model");
   $("model-name").textContent = name || tr("Model");
-  modelBtn.title = name ? tr("Model: {name}", { name }) : tr("Model");
-  modelBtn.setAttribute("aria-label", modelBtn.title);
+  modelBtn.title = modelBtn.disabled ? tr("Wait for the current reply to finish") : base;
+  modelBtn.setAttribute("aria-label", base);
+}
+
+function openAgentSettings() {
+  closeModels();
+  send({ type: "open_settings", section: "agent" });
 }
 
 function renderModelList() {
@@ -527,15 +500,23 @@ function renderModelList() {
     const option = optionRow(`model-${i}`, tr(model.name), tr(model.description || ""));
     option.classList.toggle("current", model.value === models.current);
     option.addEventListener("click", () => pickModel(model));
-    option.model = model;
+    option.onActivate = () => pickModel(model);
     modelList.appendChild(option);
   });
+  const changeConn = optionRow("model-change-connection", tr("Change connection…"), "");
+  changeConn.classList.add("model-action");
+  changeConn.addEventListener("click", openAgentSettings);
+  changeConn.onActivate = openAgentSettings;
+  modelList.appendChild(changeConn);
   modelStatus.textContent = !models.options
     ? tr("Loading models…")
     : !all.length
       ? tr("This agent does not offer a choice of model")
       : found.length ? "" : tr("No model found");
-  modelIndex = highlight(modelList, modelSearch, query ? 0 : Math.max(0, found.findIndex((m) => m.value === models.current)));
+  const initial = found.length
+    ? (query ? 0 : Math.max(0, found.findIndex((m) => m.value === models.current)))
+    : 0;
+  modelIndex = highlight(modelList, modelSearch, initial);
 }
 
 function openModels() {
@@ -575,7 +556,8 @@ modelSearch.addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown") modelIndex = highlight(modelList, modelSearch, modelIndex + 1);
   else if (e.key === "ArrowUp") modelIndex = highlight(modelList, modelSearch, modelIndex - 1);
   else if (e.key === "Enter") {
-    if (modelList.children.length) pickModel(modelList.children[modelIndex].model);
+    const opt = modelList.children[modelIndex];
+    if (opt && opt.onActivate) opt.onActivate();
   } else if (e.key === "Escape") closeModels();
   else return;
   e.preventDefault();
@@ -960,7 +942,6 @@ function renderChats(event) {
 
 function resetConversation() {
   hideCard();
-  hideSwitchBar();
   gateWaiting = false;
   applyGateWaiting();
   clearThinking();
@@ -997,7 +978,6 @@ function openChat(events) {
 
 function setRunning(next) {
   running = next;
-  if (next) hideSwitchBar();
   if (!next) stopping = false;
   sendIcon.toggleAttribute("hidden", running);
   stopIcon.toggleAttribute("hidden", !running);
@@ -1163,17 +1143,12 @@ function imeActiveNow(e) {
 }
 
 // Esc priority (UI-SPEC): IME composition first (Esc belongs to the
-// input method), then the agent-switch bar (present bar: Esc cancels
-// the switch back to the picker and never closes), then the card
-// only when focus is inside it (handled above), else close the
-// panel. Esc never stops a running reply.
+// input method), then the card only when focus is inside it (handled
+// above), then the activity log, else close the panel. Esc never stops
+// a running reply.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || imeActiveNow(e)) return;
   if (typeof dragState !== "undefined" && dragState) return;
-  if (window.__lume_switch_bar_present && window.__lume_switch_bar_present()) {
-    cancelSwitch();
-    return;
-  }
   if (cardEl.contains(document.activeElement)) return;
   if (auditOpen) {
     e.preventDefault();
@@ -1482,8 +1457,8 @@ window.__lume_receive = (event) => {
       renderModelButton();
       if (!modelMenu.hidden) renderModelList();
       break;
-    case "switch_warning":
-      showSwitchWarning(event);
+    case "appearance":
+      applyAppearance(event);
       break;
     case "summary_requested":
       appendUserBubble(tr("Summarize this page"), event.chip_label || chipLabel);
@@ -1517,26 +1492,6 @@ if (closePanelBtn) {
     send({ type: "close_panel" });
   });
 }
-if (pickerEl) {
-  // The host decides silent switch vs warning bar and owns the
-  // active id; it answers with AgentList (revert or confirm).
-  pickerEl.addEventListener("change", () => {
-    send({ type: "pick_agent", id: pickerEl.value, fresh: onStart() });
-  });
-}
-const switchStartBtn = $("switch-start");
-if (switchStartBtn) {
-  switchStartBtn.addEventListener("click", () => {
-    hideSwitchBar();
-    send({ type: "confirm_switch" });
-  });
-}
-const switchKeepBtn = $("switch-keep");
-if (switchKeepBtn) {
-  switchKeepBtn.addEventListener("click", () => {
-    cancelSwitch();
-  });
-}
 inputEl.addEventListener("compositionstart", () => { composing = true; });
 inputEl.addEventListener("compositionend", () => { composing = false; });
 inputEl.addEventListener("keydown", (e) => {
@@ -1549,7 +1504,7 @@ inputEl.addEventListener("keydown", (e) => {
     if (!running) sendMessage();
   }
   // Esc here is handled by the document-level priority handler
-  // (IME → switch bar → card → close), draft kept either way.
+  // (IME → card → audit → close), draft kept either way.
 });
 inputEl.addEventListener("input", () => {
   autogrowComposer();
