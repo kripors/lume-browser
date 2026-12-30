@@ -29,13 +29,17 @@ const MENU_SHORTCUT_PREFIX: &str = "lume-sc-";
 /// that fires while a page WKWebView is first responder (tao never sees those keys).
 fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
     use muda::accelerator::{Accelerator, Code, Modifiers};
+    #[cfg(windows)]
+    const PRIMARY: Modifiers = Modifiers::CONTROL;
+    #[cfg(not(windows))]
+    const PRIMARY: Modifiers = Modifiers::META;
     let (mods, code) = match action {
-        ShortcutAction::NewTab => (Modifiers::META, Code::KeyT),
-        ShortcutAction::CloseTab => (Modifiers::META, Code::KeyW),
-        ShortcutAction::FocusAddressBar => (Modifiers::META, Code::KeyL),
-        ShortcutAction::Reload => (Modifiers::META, Code::KeyR),
+        ShortcutAction::NewTab => (PRIMARY, Code::KeyT),
+        ShortcutAction::CloseTab => (PRIMARY, Code::KeyW),
+        ShortcutAction::FocusAddressBar => (PRIMARY, Code::KeyL),
+        ShortcutAction::Reload => (PRIMARY, Code::KeyR),
         ShortcutAction::SwitchToTab(n) => (
-            Modifiers::META,
+            PRIMARY,
             [
                 Code::Digit1,
                 Code::Digit2,
@@ -48,25 +52,45 @@ fn accelerator(action: ShortcutAction) -> muda::accelerator::Accelerator {
                 Code::Digit9,
             ][usize::from(n.clamp(1, 9)) - 1],
         ),
-        ShortcutAction::PreviousTab => (Modifiers::META, Code::BracketLeft),
-        ShortcutAction::NextTab => (Modifiers::META, Code::BracketRight),
-        ShortcutAction::ZoomIn => (Modifiers::META, Code::Equal),
-        ShortcutAction::ZoomOut => (Modifiers::META, Code::Minus),
-        ShortcutAction::ActualSize => (Modifiers::META, Code::Digit0),
-        ShortcutAction::ToggleBookmark => (Modifiers::META, Code::KeyD),
-        ShortcutAction::TogglePinTab => (Modifiers::META | Modifiers::SHIFT, Code::KeyD),
-        ShortcutAction::ToggleBookmarksBar => (Modifiers::META | Modifiers::SHIFT, Code::KeyB),
-        ShortcutAction::OpenBookmarks => (Modifiers::META | Modifiers::ALT, Code::KeyB),
-        ShortcutAction::OpenHistory => (Modifiers::META, Code::KeyY),
-        ShortcutAction::OpenDownloads => (Modifiers::META | Modifiers::SHIFT, Code::KeyJ),
-        ShortcutAction::OpenSettings => (Modifiers::META, Code::Comma),
-        ShortcutAction::NewPrivateWindow => (Modifiers::META | Modifiers::SHIFT, Code::KeyN),
-        ShortcutAction::ToggleCheatSheet => (Modifiers::META, Code::Slash),
-        ShortcutAction::SummarizeThisPage => (Modifiers::META | Modifiers::SHIFT, Code::KeyS),
-        ShortcutAction::ToggleAgentChat => (Modifiers::META | Modifiers::SHIFT, Code::KeyA),
-        ShortcutAction::ToggleTabLayout => (Modifiers::META | Modifiers::SHIFT, Code::KeyL),
+        ShortcutAction::PreviousTab => (PRIMARY, Code::BracketLeft),
+        ShortcutAction::NextTab => (PRIMARY, Code::BracketRight),
+        ShortcutAction::ZoomIn => (PRIMARY, Code::Equal),
+        ShortcutAction::ZoomOut => (PRIMARY, Code::Minus),
+        ShortcutAction::ActualSize => (PRIMARY, Code::Digit0),
+        ShortcutAction::ToggleBookmark => (PRIMARY, Code::KeyD),
+        ShortcutAction::TogglePinTab => (PRIMARY | Modifiers::SHIFT, Code::KeyD),
+        ShortcutAction::ToggleBookmarksBar => (PRIMARY | Modifiers::SHIFT, Code::KeyB),
+        ShortcutAction::OpenBookmarks => (PRIMARY | Modifiers::ALT, Code::KeyB),
+        ShortcutAction::OpenHistory => (PRIMARY, Code::KeyY),
+        ShortcutAction::OpenDownloads => (PRIMARY | Modifiers::SHIFT, Code::KeyJ),
+        ShortcutAction::OpenSettings => (PRIMARY, Code::Comma),
+        ShortcutAction::NewPrivateWindow => (PRIMARY | Modifiers::SHIFT, Code::KeyN),
+        ShortcutAction::ToggleCheatSheet => (PRIMARY, Code::Slash),
+        ShortcutAction::SummarizeThisPage => (PRIMARY | Modifiers::SHIFT, Code::KeyS),
+        ShortcutAction::ToggleAgentChat => (PRIMARY | Modifiers::SHIFT, Code::KeyA),
+        ShortcutAction::ToggleTabLayout => (PRIMARY | Modifiers::SHIFT, Code::KeyL),
     };
     Accelerator::new(mods, code)
+}
+
+/// Resolve a menu-bar / popup-menu item id to its `ShortcutAction`.
+fn resolve_shortcut_menu_id(id: &str) -> Option<ShortcutAction> {
+    if id == MENU_CHEAT_SHEET {
+        Some(ShortcutAction::ToggleCheatSheet)
+    } else if id == MENU_TAB_LAYOUT {
+        Some(ShortcutAction::ToggleTabLayout)
+    } else if id == MENU_BOOKMARK_PAGE {
+        Some(ShortcutAction::ToggleBookmark)
+    } else if id == MENU_BOOKMARKS_BAR {
+        Some(ShortcutAction::ToggleBookmarksBar)
+    } else if id == MENU_MANAGE_BOOKMARKS {
+        Some(ShortcutAction::OpenBookmarks)
+    } else {
+        id.strip_prefix(MENU_SHORTCUT_PREFIX)
+            .and_then(|i| i.parse::<usize>().ok())
+            .and_then(|i| SHORTCUTS.get(i))
+            .map(|sc| sc.action)
+    }
 }
 
 /// Native menu (D-04). The shortcuts table is the single source for key
@@ -89,11 +113,20 @@ fn build_menu() -> (
         false,
         None,
     );
+    #[cfg(windows)]
+    let about_meta = Some(muda::AboutMetadata {
+        name: Some("Lume".into()),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        license: Some("Apache-2.0".into()),
+        ..Default::default()
+    });
+    #[cfg(not(windows))]
+    let about_meta = None;
     let app = muda::Submenu::with_items(
         "Lume",
         true,
         &[
-            &muda::PredefinedMenuItem::about(Some(tr("About Lume")), None),
+            &muda::PredefinedMenuItem::about(Some(tr("About Lume")), about_meta),
             &muda::PredefinedMenuItem::separator(),
             &external,
             &muda::PredefinedMenuItem::separator(),
@@ -324,8 +357,12 @@ fn main() -> Result<()> {
     i18n::init();
     browser::window::init_settings();
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    let (_menu, external_item, tab_layout_item, bookmarks_bar_item, extension_items) = build_menu();
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_variables))]
+    let (menu, external_item, tab_layout_item, bookmarks_bar_item, extension_items) = build_menu();
+    #[cfg(not(windows))]
+    let _ = &menu;
+    #[cfg(not(target_os = "macos"))]
+    let _ = &extension_items;
     // Sheet answers land here and are applied on the main loop.
     let (confirm_tx, confirm_rx) = std::sync::mpsc::channel::<bool>();
     // Debug-only headless flip: a thread mirrors
@@ -408,8 +445,10 @@ fn main() -> Result<()> {
             // revokes its conversation), the bridge (socket +
             // external.json removal), then the runtime.
             windows.clear();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             browser::downloads::shutdown();
+            #[cfg(windows)]
+            browser::windows::forget_private_environment();
             bridge_server = None;
             // Bounded: a task that waits for this thread must not hang the quit.
             if let Some(runtime) = acp_runtime.take() {
@@ -423,6 +462,8 @@ fn main() -> Result<()> {
         if !startup_inited {
             startup_inited = true;
             set_dock_icon();
+            #[cfg(windows)]
+            browser::windows::cleanup_stale_private_dirs();
             #[cfg(target_os = "macos")]
             browser::adblock::start();
             browser::window::apply_startup_settings();
@@ -562,6 +603,30 @@ fn main() -> Result<()> {
                     windows[i].apply_bounds(size);
                 }
             }
+            #[cfg(windows)]
+            Event::WindowEvent {
+                event: WindowEvent::Moved(_),
+                window_id,
+                ..
+            } => {
+                if let Some(i) = by_id(&windows, window_id) {
+                    windows[i].on_moved();
+                }
+            }
+            #[cfg(windows)]
+            Event::WindowEvent {
+                event:
+                    WindowEvent::ScaleFactorChanged {
+                        scale_factor,
+                        new_inner_size,
+                    },
+                window_id,
+                ..
+            } => {
+                if let Some(i) = by_id(&windows, window_id) {
+                    windows[i].on_scale_factor_changed(scale_factor, *new_inner_size);
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::ThemeChanged(theme),
                 window_id,
@@ -588,9 +653,13 @@ fn main() -> Result<()> {
                         bridge_entry = None;
                         bridge_window_id = None;
                     }
-                    #[cfg(target_os = "macos")]
                     if removed.is_private() && !windows.iter().any(|w| w.is_private()) {
+                        #[cfg(any(target_os = "macos", windows))]
+                        browser::downloads::forget_private();
+                        #[cfg(target_os = "macos")]
                         browser::adblock::forget_private();
+                        #[cfg(windows)]
+                        browser::windows::forget_private_environment();
                     }
                 }
                 if windows.is_empty() {
@@ -634,13 +703,29 @@ fn main() -> Result<()> {
                 }
                 // Host-side only (T-02-02): page content can never synthesise
                 // a shortcut. Fires even with a page text field focused.
-                if modifiers.super_key() || modifiers.control_key() {
+                #[cfg(windows)]
+                let primary_mod = modifiers.control_key() && !modifiers.super_key();
+                #[cfg(not(windows))]
+                let primary_mod = modifiers.super_key() || modifiers.control_key();
+                if primary_mod {
                     let shift = modifiers.shift_key();
                     let alt = modifiers.alt_key();
-                    if let Some(ch) = shortcut_key(key.physical_key, shift)
-                        && let Some(action) = lookup(ch, true, shift, alt)
-                    {
-                        // ⌘⇧N needs the event-loop target to build a whole
+                    #[cfg(windows)]
+                    let action = if key.physical_key == KeyCode::Tab && !alt {
+                        Some(if shift {
+                            ShortcutAction::PreviousTab
+                        } else {
+                            ShortcutAction::NextTab
+                        })
+                    } else {
+                        shortcut_key(key.physical_key, shift)
+                            .and_then(|ch| lookup(ch, true, shift, alt))
+                    };
+                    #[cfg(not(windows))]
+                    let action = shortcut_key(key.physical_key, shift)
+                        .and_then(|ch| lookup(ch, true, shift, alt));
+                    if let Some(action) = action {
+                        // ⌘⇧N / Ctrl+Shift+N needs the event-loop target to build a whole
                         // new tao window; every other action is scoped to
                         // the focused window's TabModel (SHELL-01/06).
                         if action == browser::shortcuts::ShortcutAction::NewPrivateWindow {
@@ -657,6 +742,27 @@ fn main() -> Result<()> {
                 }
             }
             Event::MainEventsCleared => {
+                #[cfg(windows)]
+                {
+                    browser::windows::run_pending_popups(&menu);
+                    BrowserWindow::poll_folder_pickers();
+                    for (wid, action) in browser::windows::drain_shortcut_actions() {
+                        if action == ShortcutAction::NewPrivateWindow {
+                            if let Ok(w) = open_private_window(
+                                event_loop,
+                                acp_runtime.as_ref().map(|r| r.handle().clone()),
+                            ) {
+                                windows.push(w);
+                            }
+                        } else if let Some(win) = by_id(&windows, wid)
+                            .and_then(|idx| windows.get(idx))
+                            .or_else(|| windows.iter().find(|w| w.is_focused()))
+                            .or_else(|| windows.last())
+                        {
+                            win.execute_action(action);
+                        }
+                    }
+                }
                 while let Ok(ev) = muda::MenuEvent::receiver().try_recv() {
                     if ev.id.0 == MENU_EXTERNAL_ACCESS {
                         let owner = bridge_server
@@ -689,7 +795,6 @@ fn main() -> Result<()> {
                         }
                         continue;
                     }
-                    #[cfg(target_os = "macos")]
                     if let Some(what) = ev.id.0.strip_prefix(browser::tab_menu::MENU_PREFIX) {
                         let target = browser::tab_menu::take_target_window()
                             .and_then(|id| by_id(&windows, id))
@@ -703,7 +808,6 @@ fn main() -> Result<()> {
                         }
                         continue;
                     }
-                    #[cfg(target_os = "macos")]
                     if let Some(what) = ev.id.0.strip_prefix(browser::bookmarks_menu::MENU_PREFIX) {
                         let target = browser::bookmarks_menu::take_target_window()
                             .and_then(|id| by_id(&windows, id))
@@ -731,7 +835,7 @@ fn main() -> Result<()> {
                         }
                         continue;
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if let Some(what) = ev.id.0.strip_prefix(browser::downloads::MENU_PREFIX) {
                         if what == "all:0" {
                             if let Some(win) = windows
@@ -768,25 +872,9 @@ fn main() -> Result<()> {
                         }
                         continue;
                     }
-                    let action = if ev.id.0 == MENU_CHEAT_SHEET {
-                        Some(ShortcutAction::ToggleCheatSheet)
-                    } else if ev.id.0 == MENU_TAB_LAYOUT {
-                        Some(ShortcutAction::ToggleTabLayout)
-                    } else if ev.id.0 == MENU_BOOKMARK_PAGE {
-                        Some(ShortcutAction::ToggleBookmark)
-                    } else if ev.id.0 == MENU_BOOKMARKS_BAR {
-                        Some(ShortcutAction::ToggleBookmarksBar)
-                    } else if ev.id.0 == MENU_MANAGE_BOOKMARKS {
-                        Some(ShortcutAction::OpenBookmarks)
-                    } else {
-                        ev.id
-                            .0
-                            .strip_prefix(MENU_SHORTCUT_PREFIX)
-                            .and_then(|i| i.parse::<usize>().ok())
-                            .and_then(|i| SHORTCUTS.get(i))
-                            .map(|sc| sc.action)
+                    let Some(action) = resolve_shortcut_menu_id(&ev.id.0) else {
+                        continue;
                     };
-                    let Some(action) = action else { continue };
                     #[cfg(target_os = "macos")]
                     if action == ShortcutAction::CloseTab
                         && browser::extensions::close_focused_popup()
@@ -850,10 +938,13 @@ fn main() -> Result<()> {
                         idx += 1;
                     }
                 }
-                #[cfg(target_os = "macos")]
                 if !windows.iter().any(|w| w.is_private()) {
+                    #[cfg(any(target_os = "macos", windows))]
                     browser::downloads::forget_private();
+                    #[cfg(target_os = "macos")]
                     browser::adblock::forget_private();
+                    #[cfg(windows)]
+                    browser::windows::forget_private_environment();
                 }
                 if windows.is_empty() {
                     *control_flow = ControlFlow::Exit;
@@ -878,7 +969,7 @@ fn main() -> Result<()> {
     });
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod menu_id_tests {
     use super::*;
 
@@ -893,10 +984,11 @@ mod menu_id_tests {
             MENU_MANAGE_BOOKMARKS,
             MENU_EXTERNAL_ACCESS,
         ];
-        let prefixes = [
+        let prefixes: &[&str] = &[
             browser::tab_menu::MENU_PREFIX,
             browser::bookmarks_menu::MENU_PREFIX,
             browser::downloads::MENU_PREFIX,
+            #[cfg(target_os = "macos")]
             MENU_EXTENSION_PREFIX,
             MENU_SHORTCUT_PREFIX,
         ];
@@ -909,6 +1001,86 @@ mod menu_id_tests {
                     .all(|(j, other)| i == j || !other.starts_with(prefix)),
                 "{prefix}"
             );
+        }
+    }
+
+    #[test]
+    fn every_menu_id_has_a_handler() {
+        let handled = |id: &str| -> bool {
+            if id == MENU_EXTERNAL_ACCESS {
+                return true;
+            }
+            if let Some(what) = id.strip_prefix(browser::tab_menu::MENU_PREFIX) {
+                return browser::tab_menu::parse_menu_action(what).is_some();
+            }
+            if let Some(what) = id.strip_prefix(browser::bookmarks_menu::MENU_PREFIX) {
+                return browser::bookmarks_menu::parse_menu_action(what).is_some();
+            }
+            if let Some(what) = id.strip_prefix(browser::downloads::MENU_PREFIX) {
+                return what == "all:0"
+                    || matches!(
+                        what.split_once(':'),
+                        Some(("cancel" | "pause" | "resume" | "open" | "reveal" | "folder", rest))
+                            if rest.parse::<i64>().is_ok()
+                    );
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(ext_id) = id.strip_prefix(MENU_EXTENSION_PREFIX) {
+                return browser::extensions::KNOWN.iter().any(|(k, _)| *k == ext_id);
+            }
+            resolve_shortcut_menu_id(id).is_some()
+        };
+
+        for id in [
+            MENU_CHEAT_SHEET,
+            MENU_TAB_LAYOUT,
+            MENU_BOOKMARK_PAGE,
+            MENU_BOOKMARKS_BAR,
+            MENU_MANAGE_BOOKMARKS,
+            MENU_EXTERNAL_ACCESS,
+        ] {
+            assert!(handled(id), "unhandled fixed menu id: {id}");
+        }
+
+        for (i, sc) in SHORTCUTS.iter().enumerate() {
+            let id = format!("{MENU_SHORTCUT_PREFIX}{i}");
+            assert_eq!(
+                resolve_shortcut_menu_id(&id),
+                Some(sc.action),
+                "shortcut menu id {id} must resolve to {:?}",
+                sc.action
+            );
+            assert!(handled(&id), "unhandled shortcut menu id: {id}");
+        }
+
+        for suffix in [
+            "pin:1",
+            "unpin:1",
+            "return:1",
+            "newgroup:1",
+            "movegroup:1:2",
+            "ungrouptab:1",
+            "close:1",
+            "renamegroup:2",
+            "groupcolor:2:blue",
+            "newtabgroup:2",
+            "dissolvegroup:2",
+            "closegroup:2",
+        ] {
+            let id = format!("{}{suffix}", browser::tab_menu::MENU_PREFIX);
+            assert!(handled(&id), "unhandled tab menu id: {id}");
+        }
+
+        for suffix in ["open:1", "newtab:1", "delete:1", "manage:0"] {
+            let id = format!("{}{suffix}", browser::bookmarks_menu::MENU_PREFIX);
+            assert!(handled(&id), "unhandled bookmark menu id: {id}");
+        }
+
+        for suffix in [
+            "pause:1", "resume:1", "cancel:1", "open:1", "reveal:1", "all:0", "folder:0",
+        ] {
+            let id = format!("{}{suffix}", browser::downloads::MENU_PREFIX);
+            assert!(handled(&id), "unhandled download menu id: {id}");
         }
     }
 }

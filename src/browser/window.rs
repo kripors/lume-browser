@@ -32,7 +32,9 @@ use super::chrome_ipc::{
     AgentGroupInfo, BookmarkBarItem, ChromeCommand, ChromeEvent, GroupInfo, PinInfo, ShortcutRow,
     TabInfo, parse_command,
 };
-use super::driver::js::{CONTENT_WORLD_NAME, DriverCommand, PRELUDE_JS, RECORDER_JS};
+#[cfg(target_os = "macos")]
+use super::driver::js::{CONTENT_WORLD_NAME, RECORDER_JS};
+use super::driver::js::{DriverCommand, PRELUDE_JS};
 use super::pages_ipc::{
     self, AgentItem, ApiConnectionItem, BookmarkItem, DownloadAction, ExtensionItem, PageCommand,
     PageEvent, Section,
@@ -48,7 +50,7 @@ use super::sleep::{
     never_sleeps, sleep_threshold_for,
 };
 use super::tab_menu::TabMenuAction;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use super::tab_menu::TabMenuInfo;
 use super::tabs::{GroupColor, GroupId, Pin, TabGroup, TabId, TabModel};
 use super::zoom::{ACTUAL_SIZE, next_zoom_in, next_zoom_out, snap_zoom, zoom_factor};
@@ -76,6 +78,7 @@ pub const CARD_INSET: f64 = 8.0;
 pub const CARD_GAP: f64 = 8.0;
 #[cfg(target_os = "macos")]
 pub const CARD_RADIUS: f64 = 10.0;
+#[cfg(any(not(windows), test))]
 const MIN_PAGE_WIDTH: f64 = 160.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -179,7 +182,7 @@ fn apply_interface_appearance(wv: &objc2_web_kit::WKWebView, theme: &str) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn apply_interface_appearance(_wv: &(), _theme: &str) {}
 
 #[cfg(target_os = "macos")]
@@ -200,7 +203,7 @@ fn set_webview_background(wv: &objc2_web_kit::WKWebView, rgba: (u8, u8, u8, u8))
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn set_webview_background(_wv: &(), _rgba: (u8, u8, u8, u8)) {}
 
 #[cfg(target_os = "macos")]
@@ -589,11 +592,13 @@ fn should_poll_page_downloads(
     None
 }
 
-/// Configuration WebKit hands over for a page-opened window; the new
+/// Configuration/environment handed over for a page-opened window; the new
 /// webview must be built from it to keep `window.opener`.
 #[cfg(target_os = "macos")]
 type PopupConfig = objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>;
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+type PopupConfig = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+#[cfg(not(any(target_os = "macos", windows)))]
 type PopupConfig = std::convert::Infallible;
 
 /// Schemes a page may load at top level.
@@ -609,7 +614,15 @@ fn page_may_load(url: &str) -> bool {
 /// A page that belongs to an extension, like the Bitwarden vault. Agents
 /// never see these tabs, and they are not restored.
 fn is_extension_url(url: &str) -> bool {
-    url.starts_with("webkit-extension://")
+    #[cfg(target_os = "macos")]
+    {
+        url.starts_with("webkit-extension://")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        false
+    }
 }
 
 /// The tab's own record decides this, set by the host at creation. Never
@@ -889,7 +902,7 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `isLoading` drops for about 1 ms when one load replaces another (every
 /// tab wake), so WebKit must stay idle this long before a load counts as over.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const IDLE_GRACE: Duration = Duration::from_millis(250);
 
 /// True once a pending load is over. If it never committed, it failed.
@@ -910,6 +923,7 @@ fn load_ended(page: &mut PageRuntime) -> bool {
 
 /// The address of the document on screen. None while a load runs: WebKit
 /// then reports the address being loaded, not the one being shown.
+#[cfg(not(windows))]
 fn settled_url(view: &WebView) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -923,7 +937,25 @@ fn settled_url(view: &WebView) -> Option<String> {
         .filter(|u| !u.is_empty() && u != "about:blank")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn load_ended(page: &mut PageRuntime) -> bool {
+    if page.nav_flags.take_failed() {
+        return true;
+    }
+    if page
+        .load_started
+        .is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT)
+    {
+        return true;
+    }
+    if page.nav_flags.is_loading() {
+        page.idle_since = None;
+        return false;
+    }
+    page.idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_GRACE
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn load_ended(page: &mut PageRuntime) -> bool {
     page.load_started
         .is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT)
@@ -949,7 +981,7 @@ const NEW_TAB_HTML: &str = r##"<!doctype html>
   :root { --dominant:#FFFFFF; --text:#171A2B; --text-secondary:#5C6280; }
   @media (prefers-color-scheme: dark) { :root { --dominant:#1C2136; --text:#EEF0FA; --text-secondary:#A2A9C6; } }
   body { margin:0; height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px;
-    background:var(--dominant); color:var(--text); font-family:-apple-system,"SF Pro Text","Helvetica Neue",sans-serif; text-align:center; }
+    background:var(--dominant); color:var(--text); font-family:-apple-system,"SF Pro Text","Segoe UI","Helvetica Neue",sans-serif; text-align:center; }
   h1 { font-size:20px; font-weight:600; line-height:1.2; margin:0; }
   p { font-size:13px; line-height:1.5; color:var(--text-secondary); margin:0; }
 </style></head><body>
@@ -1122,6 +1154,7 @@ fn chrome_url(kind: WindowKind, layout: TabLayout, bookmarks_bar: bool) -> Strin
     }
 }
 
+#[cfg(any(not(windows), test))]
 pub fn chrome_bounds(size: PhysicalSize<u32>, layout: TabLayout, bookmarks_bar: bool) -> Rect {
     match effective_layout(layout, size) {
         TabLayout::Top => Rect {
@@ -1140,6 +1173,7 @@ pub fn chrome_bounds(size: PhysicalSize<u32>, layout: TabLayout, bookmarks_bar: 
 }
 
 /// Cheat-sheet open: chrome grows to full window (page webview NOT resized).
+#[cfg(any(not(windows), test))]
 pub fn full_bounds(size: PhysicalSize<u32>) -> Rect {
     Rect {
         position: tao::dpi::LogicalPosition::new(0, 0).into(),
@@ -1164,6 +1198,7 @@ fn clamp_panel_width(width: f64) -> f64 {
 /// Displayed panel width: stored clamped to keep ≥160px of page plus
 /// frame insets and 8px gap between page and panel; the clamp never
 /// writes back to the stored width. 0 when closed.
+#[cfg(any(not(windows), test))]
 fn displayed_panel_width(
     size: PhysicalSize<u32>,
     panel_open: bool,
@@ -1184,7 +1219,7 @@ fn displayed_panel_width(
 
 /// Z-order rule for the asserted stacking (test-only path): the panel
 /// sits above every page view and directly below chrome.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "macos", debug_assertions)), allow(dead_code))]
 fn panel_order_ok(panel_pos: usize, chrome_pos: usize, page_positions: &[usize]) -> bool {
     panel_pos + 1 == chrome_pos && page_positions.iter().all(|&p| p < panel_pos)
 }
@@ -1193,6 +1228,7 @@ fn panel_order_ok(panel_pos: usize, chrome_pos: usize, page_positions: &[usize])
 /// active, background agent, woken, popup — goes through here.
 /// In top mode, framed by 8px on left/right/bottom below the 88px chrome;
 /// in side mode, starts at x=236, y=8 with 8px right/bottom frame inset.
+#[cfg(any(not(windows), test))]
 pub fn page_bounds_for(
     size: PhysicalSize<u32>,
     panel_open: bool,
@@ -1239,6 +1275,7 @@ pub fn page_bounds_for(
 
 /// Panel docked right as a rounded card, with 8px right/bottom frame inset
 /// and an 8px gap separating it from the page.
+#[cfg(any(not(windows), test))]
 pub fn panel_bounds(
     size: PhysicalSize<u32>,
     panel_open: bool,
@@ -1268,11 +1305,41 @@ pub fn panel_bounds(
 
 impl State {
     fn effective_layout(&self) -> TabLayout {
-        effective_layout(self.tab_layout, self.size)
+        #[cfg(windows)]
+        {
+            let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+                self.scale_factor
+            } else {
+                1.0
+            };
+            let logical = PhysicalSize::new(
+                (f64::from(self.size.width) / scale).round() as u32,
+                (f64::from(self.size.height) / scale).round() as u32,
+            );
+            effective_layout(self.tab_layout, logical)
+        }
+        #[cfg(not(windows))]
+        {
+            effective_layout(self.tab_layout, self.size)
+        }
     }
 
     fn chrome_expanded(&self) -> bool {
         self.cheat_open || self.suggest.is_open()
+    }
+
+    #[cfg(windows)]
+    fn windows_rects(&self) -> (Rect, Rect, Rect, TabLayout) {
+        super::windows::physical_window_bounds(
+            self.size,
+            self.scale_factor,
+            self.tab_layout,
+            self.bookmarks_bar,
+            self.panel_open,
+            self.panel_width,
+            self.home.is_some(),
+            self.chrome_expanded(),
+        )
     }
 
     /// The user's own blank tab in front, if any. A page's popup starts
@@ -1294,17 +1361,24 @@ impl State {
     }
 
     fn panel_rect(&self) -> Rect {
-        let layout = self.effective_layout();
-        if self.home.is_some() {
-            page_bounds_for(self.size, false, 0.0, layout, self.bookmarks_bar)
-        } else {
-            panel_bounds(
-                self.size,
-                self.panel_open,
-                self.panel_width,
-                layout,
-                self.bookmarks_bar,
-            )
+        #[cfg(windows)]
+        {
+            self.windows_rects().2
+        }
+        #[cfg(not(windows))]
+        {
+            let layout = self.effective_layout();
+            if self.home.is_some() {
+                page_bounds_for(self.size, false, 0.0, layout, self.bookmarks_bar)
+            } else {
+                panel_bounds(
+                    self.size,
+                    self.panel_open,
+                    self.panel_width,
+                    layout,
+                    self.bookmarks_bar,
+                )
+            }
         }
     }
 }
@@ -1315,9 +1389,13 @@ impl PageRuntime {
         self.load_started = Some(Instant::now());
         self.last_progress = -1.0;
         self.history_skip = false;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             self.idle_since = None;
+        }
+        #[cfg(windows)]
+        {
+            self.nav_flags.reset();
         }
     }
 }
@@ -1337,9 +1415,11 @@ struct PageRuntime {
     failed_url: Option<String>,
     showing_error: bool,
     load_started: Option<Instant>,
-    /// macOS: when WebKit went idle during an uncommitted load.
-    #[cfg(target_os = "macos")]
+    /// macOS / Windows: when the engine went idle during an uncommitted load.
+    #[cfg(any(target_os = "macos", windows))]
     idle_since: Option<Instant>,
+    #[cfg(windows)]
+    nav_flags: Arc<super::windows::PageNavFlags>,
     last_progress: f64,
     last_probe_at: Option<Instant>,
     restore_scroll: Option<f64>,
@@ -1439,6 +1519,12 @@ struct State {
     bridge_socket: Option<std::path::PathBuf>,
     window: Option<Arc<Window>>,
     size: PhysicalSize<u32>,
+    #[cfg(windows)]
+    scale_factor: f64,
+    #[cfg(windows)]
+    private_profile: Option<String>,
+    #[cfg(windows)]
+    html_fullscreen_entered_window: bool,
     tab_layout: TabLayout,
     bookmarks_bar: bool,
     bookmarks_side_open: bool,
@@ -1461,7 +1547,7 @@ struct State {
     /// Last blocker state sent to the toolbar; `None` sends it again.
     #[cfg(target_os = "macos")]
     blocker_sent: Option<Option<bool>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     downloads_sent: Option<super::downloads::Summary>,
     /// The one Lume page tab of this window and the section it shows.
     lume_page: Option<(TabId, Section)>,
@@ -1978,11 +2064,11 @@ fn clear_site_data(window_id: String, cookies: bool, cache: bool, since_ms: Opti
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn clear_site_data(window_id: String, _cookies: bool, _cache: bool, _since_ms: Option<i64>) {
     push_site_result(SiteDataResult::Cleared {
         window_id,
-        ok: true,
+        ok: false,
     });
 }
 
@@ -2271,10 +2357,15 @@ fn api_key_worker() -> &'static std::sync::mpsc::Sender<ApiKeyJob> {
                                     });
                                 }
                                 Err(_) => {
+                                    #[cfg(windows)]
+                                    let msg =
+                                        tr("Couldn't save the key in Windows Credential Manager.");
+                                    #[cfg(not(windows))]
+                                    let msg = tr("Couldn't save the key in Keychain.");
                                     push_api_key_result(ApiKeyResult::SaveFailed {
                                         window_id,
                                         tab_id,
-                                        error: tr("Couldn't save the key in Keychain.").into(),
+                                        error: msg.into(),
                                     });
                                 }
                             }
@@ -2563,10 +2654,20 @@ fn error_card_data_for_def(
     };
     match StartError::classify(def, code, reason.as_deref()) {
         Some(StartError::KeychainFailed) => {
+            #[cfg(windows)]
+            let (heading, body) = (
+                tr("Couldn't read the key from Windows Credential Manager."),
+                tr("Check Windows Credential Manager for Lume, then try again."),
+            );
+            #[cfg(not(windows))]
+            let (heading, body) = (
+                tr("Couldn't read the key from Keychain."),
+                tr("Allow Keychain access for Lume, then try again."),
+            );
             return Some(ErrorCardData {
                 kind: "retry",
-                heading: tr("Couldn't read the key from Keychain.").into(),
-                body: tr("Allow Keychain access for Lume, then try again.").into(),
+                heading: heading.into(),
+                body: body.into(),
                 reason: None,
                 primary_label: tr("Try again").into(),
                 link: None,
@@ -2760,6 +2861,13 @@ impl Shared {
             bridge_socket: None,
             window: Some(window),
             size,
+            #[cfg(windows)]
+            scale_factor: 1.0,
+            #[cfg(windows)]
+            private_profile: (kind == WindowKind::Private)
+                .then(super::windows::new_private_profile_name),
+            #[cfg(windows)]
+            html_fullscreen_entered_window: false,
             tab_layout,
             bookmarks_bar,
             bookmarks_side_open: settings_snapshot().bookmarks_side_open,
@@ -2780,7 +2888,7 @@ impl Shared {
             private_store: make_private_store(kind),
             #[cfg(target_os = "macos")]
             blocker_sent: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             downloads_sent: None,
             lume_page: None,
             bookmark_sent: None,
@@ -2920,7 +3028,15 @@ impl Shared {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let wv = self.0.lock().unwrap().chrome.as_ref().map(|v| v.webview());
+            if let Some(wv) = wv {
+                super::windows::eval_script(&wv, &script);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let state = self.0.lock().unwrap();
             if let Some(chrome) = &state.chrome {
@@ -3135,6 +3251,10 @@ impl Shared {
             }
             // Takes the keyboard back from a panel that just closed.
             self.guard_keyboard_focus(std::iter::empty());
+        }
+        #[cfg(windows)]
+        {
+            self.guard_keyboard_focus_windows(std::iter::empty());
         }
         self.reapply_panel_bounds();
         self.emit_home();
@@ -3356,6 +3476,28 @@ impl Shared {
         };
         #[cfg(target_os = "macos")]
         self.guard_keyboard_focus(decisions.iter().map(|(id, _)| *id));
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            self.guard_keyboard_focus_windows(decisions.iter().map(|(id, _)| *id));
+            let targets: Vec<_> = {
+                let state = self.0.lock().unwrap();
+                decisions
+                    .iter()
+                    .filter_map(|&(id, visible)| {
+                        state
+                            .pages
+                            .get(&id)
+                            .and_then(|p| p.view.as_ref())
+                            .map(|v| (v.hwnd(), v.controller(), visible))
+                    })
+                    .collect()
+            };
+            for (hwnd, controller, visible) in targets {
+                super::windows::set_controller_visible(hwnd, &controller, visible);
+            }
+        }
+        #[cfg(not(windows))]
         for (id, visible) in decisions {
             self.with_page(id, |view| {
                 let _ = view.set_visible(visible);
@@ -3445,7 +3587,64 @@ impl Shared {
         PanelPrevFocus::Page
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    fn guard_keyboard_focus_windows(&self, ids: impl Iterator<Item = TabId>) {
+        use wry::WebViewExtWindows;
+        let active = self.active_id();
+        let (bg_hwnds, panel_closed_hwnd, active_ctrl) = {
+            let state = self.0.lock().unwrap();
+            let bg: Vec<_> = ids
+                .filter(|id| Some(*id) != active)
+                .filter_map(|id| {
+                    state
+                        .pages
+                        .get(&id)
+                        .and_then(|p| p.view.as_ref())
+                        .map(|v| v.hwnd())
+                })
+                .collect();
+            let panel = (!state.panel_shown())
+                .then(|| state.panel.as_ref().map(|v| v.hwnd()))
+                .flatten();
+            let active_ctrl = active
+                .and_then(|id| state.pages.get(&id))
+                .and_then(|p| p.view.as_ref())
+                .map(|v| v.controller());
+            (bg, panel, active_ctrl)
+        };
+        let mut held_in_background = bg_hwnds.into_iter().any(super::windows::hwnd_has_focus);
+        if let Some(panel_hwnd) = panel_closed_hwnd {
+            held_in_background |= super::windows::hwnd_has_focus(panel_hwnd);
+        }
+        if held_in_background && let Some(ctrl) = active_ctrl {
+            super::windows::focus_controller(&ctrl);
+        }
+    }
+
+    #[cfg(windows)]
+    fn current_keyboard_focus(&self) -> PanelPrevFocus {
+        use wry::WebViewExtWindows;
+        let (address, chrome_hwnd, panel_hwnd) = {
+            let state = self.0.lock().unwrap();
+            (
+                state.address_focused,
+                state.chrome.as_ref().map(|v| v.hwnd()),
+                state.panel.as_ref().map(|v| v.hwnd()),
+            )
+        };
+        if address {
+            return PanelPrevFocus::Address;
+        }
+        if chrome_hwnd.is_some_and(super::windows::hwnd_has_focus) {
+            return PanelPrevFocus::Chrome;
+        }
+        if panel_hwnd.is_some_and(super::windows::hwnd_has_focus) {
+            return PanelPrevFocus::None;
+        }
+        PanelPrevFocus::Page
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn current_keyboard_focus(&self) -> PanelPrevFocus {
         if self.0.lock().unwrap().address_focused {
             PanelPrevFocus::Address
@@ -3474,7 +3673,20 @@ impl Shared {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    fn focus_chrome_js(&self, script: &str) {
+        use wry::WebViewExtWindows;
+        let chrome = {
+            let state = self.0.lock().unwrap();
+            state.chrome.as_ref().map(|v| (v.controller(), v.webview()))
+        };
+        if let Some((ctrl, wv)) = chrome {
+            super::windows::focus_controller(&ctrl);
+            super::windows::eval_script(&wv, script);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn focus_chrome_js(&self, script: &str) {
         let state = self.0.lock().unwrap();
         if let Some(chrome) = &state.chrome {
@@ -3516,25 +3728,51 @@ impl Shared {
         if cheat_open {
             return;
         }
+        #[cfg(windows)]
+        let _ = (active, size, panel_open, panel_width, layout, bookmarks_bar);
         for id in candidates {
-            let html_fs = self
-                .0
-                .lock()
-                .unwrap()
-                .pages
-                .get(&id)
-                .is_some_and(|p| p.html_fullscreen);
-            if !html_fs {
-                self.with_page(id, |view| {
-                    let _ = view.set_bounds(page_bounds_for(
-                        size,
-                        panel_open,
-                        panel_width,
-                        layout,
-                        bookmarks_bar,
-                    ));
-                    let _ = view.set_visible(true);
-                });
+            #[cfg(windows)]
+            {
+                use wry::WebViewExtWindows;
+                let info = {
+                    let state = self.0.lock().unwrap();
+                    let html_fs = state.pages.get(&id).is_some_and(|p| p.html_fullscreen);
+                    (!html_fs)
+                        .then(|| {
+                            state
+                                .pages
+                                .get(&id)
+                                .and_then(|p| p.view.as_ref())
+                                .map(|v| (v.hwnd(), v.controller(), state.windows_rects().1))
+                        })
+                        .flatten()
+                };
+                if let Some((hwnd, ctrl, rect)) = info {
+                    super::windows::set_controller_bounds(hwnd, &ctrl, rect);
+                    super::windows::set_controller_visible(hwnd, &ctrl, true);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let html_fs = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pages
+                    .get(&id)
+                    .is_some_and(|p| p.html_fullscreen);
+                if !html_fs {
+                    self.with_page(id, |view| {
+                        let _ = view.set_bounds(page_bounds_for(
+                            size,
+                            panel_open,
+                            panel_width,
+                            layout,
+                            bookmarks_bar,
+                        ));
+                        let _ = view.set_visible(true);
+                    });
+                }
             }
             #[cfg(target_os = "macos")]
             if let Some(active_id) = active.filter(|a| *a != id) {
@@ -3623,7 +3861,43 @@ impl Shared {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    fn panel_has_keyboard(&self) -> bool {
+        use wry::WebViewExtWindows;
+        let panel = self.0.lock().unwrap().panel.as_ref().map(|v| v.hwnd());
+        panel.is_some_and(super::windows::hwnd_has_focus)
+    }
+
+    #[cfg(windows)]
+    fn order_panel(&self) {
+        use wry::WebViewExtWindows;
+        let (chrome, panel, active, bg_pages, fs_page) = {
+            let state = self.0.lock().unwrap();
+            let active_id = state.model.active_id();
+            let chrome = state.chrome.as_ref().map(|v| v.hwnd());
+            let panel = state.panel.as_ref().map(|v| v.hwnd());
+            let active = active_id
+                .and_then(|id| state.pages.get(&id))
+                .and_then(|p| p.view.as_ref())
+                .map(|v| v.hwnd());
+            let fs_page = state
+                .pages
+                .values()
+                .find(|p| p.html_fullscreen)
+                .and_then(|p| p.view.as_ref())
+                .map(|v| v.hwnd());
+            let bg_pages: Vec<_> = state
+                .pages
+                .iter()
+                .filter(|(id, p)| Some(**id) != active_id && p.stacked)
+                .filter_map(|(_, p)| p.view.as_ref().map(|v| v.hwnd()))
+                .collect();
+            (chrome, panel, active, bg_pages, fs_page)
+        };
+        super::windows::order_child_windows(chrome, panel, active, &bg_pages, fs_page);
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     fn order_panel(&self) {}
 
     /// Park idle agent tabs: hidden again, occlusion detection back on.
@@ -3648,6 +3922,11 @@ impl Shared {
         };
         for id in due {
             if Some(id) != active {
+                #[cfg(windows)]
+                self.with_cloned_controller2(id, |hwnd, ctrl| {
+                    super::windows::set_controller_visible(hwnd, ctrl, false);
+                });
+                #[cfg(not(windows))]
                 self.with_page(id, |view| {
                     let _ = view.set_visible(false);
                 });
@@ -3877,7 +4156,9 @@ impl Shared {
         };
         #[cfg(target_os = "macos")]
         let config = Some(features.opener.target_configuration);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let config = Some(features.opener.environment);
+        #[cfg(not(any(target_os = "macos", windows)))]
         let config = {
             let _ = features;
             None
@@ -3902,8 +4183,15 @@ impl Shared {
                 webview: objc2::rc::Retained::into_super(webview),
             }
         };
-        // shortcut: no window.opener here; return the platform webview when Windows/Linux ship.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let response = {
+            use wry::WebViewExtWindows;
+            wry::NewWindowResponse::Create {
+                webview: view.webview(),
+            }
+        };
+        // shortcut: no window.opener here; return the platform webview when Linux ships.
+        #[cfg(not(any(target_os = "macos", windows)))]
         let response = {
             let _ = view.load_url(url);
             Deny
@@ -3944,6 +4232,39 @@ impl Shared {
         }
     }
 
+    #[cfg(windows)]
+    fn close_page_closed_tabs(&self) {
+        let Some(window_id) = self.0.lock().unwrap().window.as_ref().map(|w| w.id()) else {
+            return;
+        };
+        for id in super::windows::take_page_closed_tabs(window_id) {
+            let opener = self.0.lock().unwrap().pages.get(&id).and_then(|p| p.opener);
+            let Some(opener) = opener else { continue };
+            if self.active_id() == Some(id) && self.tab(opener) {
+                self.activate_tab(opener);
+            }
+            self.close_tab(id);
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_env_and_profile(
+        &self,
+    ) -> Result<(
+        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+        Option<String>,
+    )> {
+        let (kind, profile) = {
+            let state = self.0.lock().unwrap();
+            (state.kind, state.private_profile.clone())
+        };
+        let env = match kind {
+            WindowKind::Normal => super::windows::normal_environment()?,
+            WindowKind::Private => super::windows::private_environment()?,
+        };
+        Ok((env, profile))
+    }
+
     /// `popup`: set when a page opened this tab; WebKit then loads it.
     fn create_page(
         &self,
@@ -3969,6 +4290,27 @@ impl Shared {
         let ipc = self.clone();
         let kind = self.0.lock().unwrap().kind;
         let builder = page_builder(kind);
+        #[cfg(windows)]
+        let block_autoplay = settings_snapshot().block_autoplay;
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            let (env, profile) = match popup {
+                Some(env) => {
+                    let profile = self.0.lock().unwrap().private_profile.clone();
+                    (env, profile)
+                }
+                None => self.windows_env_and_profile()?,
+            };
+            let mut b = builder
+                .with_environment(env)
+                .with_autoplay(!block_autoplay)
+                .with_devtools(cfg!(debug_assertions));
+            if let Some(profile) = profile {
+                b = b.with_profile_name(profile);
+            }
+            b
+        };
         // D-15: all tabs of one private window share its non-persistent store. WebKit
         // only honours the store at creation time, so it rides in a fresh configuration.
         #[cfg(target_os = "macos")]
@@ -4029,13 +4371,15 @@ impl Shared {
                 .with_autoplay(!block_autoplay)
         };
         let builder = if blank {
-            builder.with_html(translate_page(
+            let html = translate_page(
                 NEW_TAB_HTML,
                 &[
                     "New Tab",
                     "Search or enter an address to get started. Press ⌘L to jump to the address bar.",
                 ],
-            ))
+            );
+            let html = super::shortcuts::replace_glyphs_for_platform(&html, cfg!(windows));
+            builder.with_html(html)
         } else {
             builder
         };
@@ -4047,9 +4391,13 @@ impl Shared {
         let init_js = RECORDER_JS;
         #[cfg(not(target_os = "macos"))]
         let init_js = PRELUDE_JS;
-        let (panel_open, panel_width, layout, bookmarks_bar) = {
+        #[cfg(windows)]
+        let bounds = self.0.lock().unwrap().windows_rects().1;
+        #[cfg(not(windows))]
+        let bounds = {
             let state = self.0.lock().unwrap();
-            (
+            page_bounds_for(
+                size,
                 state.panel_open,
                 state.panel_width,
                 state.effective_layout(),
@@ -4063,14 +4411,17 @@ impl Shared {
                 .with_initialization_script(init_js)
                 .with_initialization_script(EDITED_JS)
         };
+        let builder = builder
+            // No with_background_color: on macOS wry then turns off WebKit's own
+            // white canvas, and unstyled pages go black-on-dark in dark mode.
+            .with_navigation_handler(|url| page_may_load(&url));
+        // On macOS `downloads::install` takes over from wry's delegate; without
+        // this wry cancels. On Windows we register `add_DownloadStarting`
+        // directly below, so setting wry's cancelling handler would cancel first.
+        #[cfg(not(windows))]
+        let builder = builder.with_download_started_handler(|_, _| false);
         let view = build_child(
             builder
-                // No with_background_color: on macOS wry then turns off WebKit's own
-                // white canvas, and unstyled pages go black-on-dark in dark mode.
-                .with_navigation_handler(|url| page_may_load(&url))
-                // Never called: `downloads::install` takes over. Without it
-                // wry cancels instead of downloading.
-                .with_download_started_handler(|_, _| false)
                 .with_new_window_req_handler(move |url, features| {
                     linked.open_linked_tab(id, &url, features)
                 })
@@ -4083,8 +4434,58 @@ impl Shared {
                     ipc.on_page_message(id, request.body());
                 }),
             window,
-            page_bounds_for(size, panel_open, panel_width, layout, bookmarks_bar),
+            bounds,
         )?;
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            use wry::WebViewExtWindows;
+            let nav_flags = {
+                let mut state = self.0.lock().unwrap();
+                state.pages.entry(id).or_default().nav_flags.clone()
+            };
+            let wv = view.webview();
+            let ctrl = view.controller();
+            let win_id = window.id();
+            let weak_cheat = Arc::downgrade(&self.0);
+            super::windows::attach_accelerator_handler(
+                &ctrl,
+                win_id,
+                Box::new(move || {
+                    weak_cheat
+                        .upgrade()
+                        .is_some_and(|s| s.lock().unwrap().cheat_open)
+                }),
+            );
+            super::windows::attach_page_events(&wv, win_id, id, nav_flags, block_autoplay);
+            let weak_dl = Arc::downgrade(&self.0);
+            super::downloads::install(
+                &wv,
+                win_id,
+                id,
+                Box::new(move || {
+                    let arc = weak_dl.upgrade()?;
+                    let state = arc.lock().unwrap();
+                    let tab = state.model.get(id)?;
+                    let hwnd = state.window.as_ref()?.hwnd();
+                    let agent_tab = !tab.owner.is_user();
+                    let agent_last = state
+                        .pages
+                        .get(&id)
+                        .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
+                    let driven = state.driver_shared.is_driven(id)
+                        || state.driver_pending.iter().any(|p| p.cmd.tab == id);
+                    Some((
+                        super::downloads::Origin {
+                            private: state.kind == WindowKind::Private,
+                            agent: agent_tab || agent_last || driven,
+                        },
+                        hwnd,
+                    ))
+                }),
+            );
+            let _ = size;
+        }
         // A new view lands on top; on a new tab the panel covers the page.
         #[cfg(target_os = "macos")]
         {
@@ -4162,7 +4563,22 @@ impl Shared {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                state
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.webview())
+            };
+            if let Some(wv) = wv {
+                super::windows::eval_script(&wv, script);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let state = self.0.lock().unwrap();
             if let Some(view) = state.pages.get(&id).and_then(|p| p.view.as_ref()) {
@@ -4341,11 +4757,11 @@ impl Shared {
         let ver = super::library::shared().downloads_version();
         let running = {
             let state = self.0.lock().unwrap();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             {
                 state.downloads_sent.map_or(0, |s| s.running)
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
             {
                 let _ = &state;
                 0
@@ -4444,6 +4860,11 @@ impl Shared {
                     anchor,
                 },
             );
+            #[cfg(windows)]
+            self.with_cloned_controller2(id, |_, ctrl| {
+                super::windows::focus_controller(ctrl);
+            });
+            #[cfg(not(windows))]
             self.with_page(id, |view| {
                 let _ = view.focus();
             });
@@ -4452,6 +4873,11 @@ impl Shared {
         let Some(id) = self.spawn_lume_tab(section, anchor) else {
             return;
         };
+        #[cfg(windows)]
+        self.with_cloned_controller2(id, |_, ctrl| {
+            super::windows::focus_controller(ctrl);
+        });
+        #[cfg(not(windows))]
         self.with_page(id, |view| {
             let _ = view.focus();
         });
@@ -4529,24 +4955,58 @@ impl Shared {
         } else {
             content_dominant(&settings.color_theme, effective)
         };
-        let view = build_child(
-            WebViewBuilder::new()
-                .with_custom_protocol("lume".into(), chrome_protocol)
-                .with_url(lume_page_url(section))
-                .with_background_color(bg)
-                .with_navigation_handler(|url| {
-                    url == "lume://chrome/pages.html"
-                        || url.starts_with("lume://chrome/pages.html#")
-                })
-                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-                .with_ipc_handler(move |request: Request<String>| {
-                    if let Some(cmd) = pages_ipc::parse_command(request.body()) {
-                        ipc.handle_page_command(id, cmd);
-                    }
+        #[cfg(windows)]
+        let bounds = self.0.lock().unwrap().windows_rects().1;
+        #[cfg(not(windows))]
+        let bounds = page_bounds_for(size, panel_open, panel_width, layout, bookmarks_bar);
+        let builder = WebViewBuilder::new()
+            .with_custom_protocol("lume".into(), chrome_protocol)
+            .with_url(lume_page_url(section))
+            .with_background_color(bg)
+            .with_navigation_handler(|url| {
+                url == "lume://chrome/pages.html"
+                    || url.starts_with("lume://chrome/pages.html#")
+                    || url == "http://lume.chrome/pages.html"
+                    || url.starts_with("http://lume.chrome/pages.html#")
+            })
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_ipc_handler(move |request: Request<String>| {
+                if let Some(cmd) = pages_ipc::parse_command(request.body()) {
+                    ipc.handle_page_command(id, cmd);
+                }
+            });
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            let (env, profile) = self.windows_env_and_profile()?;
+            let mut b = builder
+                .with_environment(env)
+                .with_devtools(cfg!(debug_assertions));
+            if let Some(profile) = profile {
+                b = b.with_profile_name(profile);
+            }
+            b
+        };
+        let view = build_child(builder, window, bounds)?;
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let wv = view.webview();
+            let ctrl = view.controller();
+            let weak_cheat = Arc::downgrade(&self.0);
+            super::windows::attach_accelerator_handler(
+                &ctrl,
+                window.id(),
+                Box::new(move || {
+                    weak_cheat
+                        .upgrade()
+                        .is_some_and(|s| s.lock().unwrap().cheat_open)
                 }),
-            window,
-            page_bounds_for(size, panel_open, panel_width, layout, bookmarks_bar),
-        )?;
+            );
+            super::windows::apply_interface_appearance(&wv, &settings.theme);
+            super::windows::set_webview_background(&ctrl, bg);
+            let _ = (size, panel_open, panel_width, layout, bookmarks_bar);
+        }
         #[cfg(target_os = "macos")]
         {
             use wry::WebViewExtMacOS;
@@ -4687,6 +5147,11 @@ impl Shared {
                 use wry::WebViewExtMacOS;
                 page.view.as_ref().map(|v| v.webview())
             };
+            #[cfg(windows)]
+            let wv = {
+                use wry::WebViewExtWindows;
+                page.view.as_ref().map(|v| v.webview())
+            };
             let skip = page.history_skip;
             if consume_skip {
                 page.history_skip = false;
@@ -4701,9 +5166,9 @@ impl Shared {
                 error_page,
                 restored_or_woken: skip,
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             let out = (facts, url, title, wv);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
             let out = (facts, url, title);
             out
         };
@@ -4714,7 +5179,12 @@ impl Shared {
                 Some(wv) => unsafe { wv.title() }.map_or_else(String::new, |t| t.to_string()),
                 None => info.2,
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            let title = match info.3 {
+                Some(wv) => super::windows::webview_title(&wv).unwrap_or(info.2),
+                None => info.2,
+            };
+            #[cfg(not(any(target_os = "macos", windows)))]
             let title = info.2;
             super::library::shared().visit(&info.1, &title);
             self.notify_history_changed();
@@ -4894,28 +5364,38 @@ impl Shared {
                 self.refresh_bookmarks();
             }
             PageCommand::BookmarksImport => {
-                let path = dirs::home_dir()
-                    .map(|h| h.join("Library/Application Support/Comet/Default/Bookmarks"));
-                let event = match path {
-                    Some(path) if path.exists() => {
-                        match super::library::shared().import_chromium(&path) {
-                            Ok(added) => {
-                                self.refresh_bookmarks();
-                                PageEvent::ImportDone { added, error: None }
-                            }
-                            Err(e) => {
-                                tracing::warn!("bookmarks import: {e}");
-                                PageEvent::ImportDone {
-                                    added: 0,
-                                    error: Some(tr("Comet bookmarks file is not valid.").into()),
+                #[cfg(windows)]
+                let event = PageEvent::ImportDone {
+                    added: 0,
+                    error: Some(tr("Comet import is not available on Windows.").into()),
+                };
+                #[cfg(not(windows))]
+                let event = {
+                    let path = dirs::home_dir()
+                        .map(|h| h.join("Library/Application Support/Comet/Default/Bookmarks"));
+                    match path {
+                        Some(path) if path.exists() => {
+                            match super::library::shared().import_chromium(&path) {
+                                Ok(added) => {
+                                    self.refresh_bookmarks();
+                                    PageEvent::ImportDone { added, error: None }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("bookmarks import: {e}");
+                                    PageEvent::ImportDone {
+                                        added: 0,
+                                        error: Some(
+                                            tr("Comet bookmarks file is not valid.").into(),
+                                        ),
+                                    }
                                 }
                             }
                         }
+                        _ => PageEvent::ImportDone {
+                            added: 0,
+                            error: Some(tr("Comet bookmarks file not found.").into()),
+                        },
                     }
-                    _ => PageEvent::ImportDone {
-                        added: 0,
-                        error: Some(tr("Comet bookmarks file not found.").into()),
-                    },
                 };
                 self.send_page_event_to(id, &event);
             }
@@ -5026,8 +5506,38 @@ impl Shared {
                     super::library::shared().clear_history(since);
                 }
                 if cookies || cache {
-                    let window_id = self.0.lock().unwrap().window_id.clone();
-                    clear_site_data(window_id, cookies, cache, since);
+                    #[cfg(windows)]
+                    {
+                        use wry::WebViewExtWindows;
+                        let (window_id, wv) = {
+                            let state = self.0.lock().unwrap();
+                            let wv = state
+                                .pages
+                                .get(&id)
+                                .and_then(|p| p.view.as_ref())
+                                .or(state.chrome.as_ref())
+                                .map(|v| v.webview());
+                            (state.window_id.clone(), wv)
+                        };
+                        super::windows::clear_site_data(
+                            wv,
+                            cookies,
+                            cache,
+                            since,
+                            now,
+                            move |ok| {
+                                push_site_result(SiteDataResult::Cleared {
+                                    window_id: window_id.clone(),
+                                    ok,
+                                });
+                            },
+                        );
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let window_id = self.0.lock().unwrap().window_id.clone();
+                        clear_site_data(window_id, cookies, cache, since);
+                    }
                 } else {
                     self.send_page_event_to(id, &PageEvent::DataCleared { ok: true });
                     self.notify_history_changed();
@@ -5069,6 +5579,15 @@ impl Shared {
     }
 
     fn choose_download_dir(&self) {
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            let hwnd = self.0.lock().unwrap().window.as_ref().map(|w| w.hwnd());
+            if let Some(hwnd) = hwnd {
+                let initial = super::downloads::effective_download_folder();
+                super::windows::queue_folder_picker(hwnd, initial);
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             use block2::RcBlock;
@@ -5128,9 +5647,23 @@ impl Shared {
             wv.and_then(|wv| wkwebview_url(&wv))
                 .and_then(|u| Section::from_key(u.split_once('#')?.1))
         };
+        #[cfg(windows)]
+        let live = {
+            use wry::WebViewExtWindows;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                state
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.webview())
+            };
+            wv.and_then(|wv| super::windows::webview_url(&wv))
+                .and_then(|u| Section::from_key(u.split_once('#')?.1))
+        };
         let changed = {
             let mut state = self.0.lock().unwrap();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
             let live = state
                 .pages
                 .get(&id)
@@ -5403,9 +5936,9 @@ impl Shared {
             let now_ver = super::library::shared().downloads_version();
             let poll = {
                 let state = self.0.lock().unwrap();
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 let now_running = state.downloads_sent.map_or(0, |s| s.running);
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", windows)))]
                 let now_running = 0;
                 should_poll_page_downloads(
                     state.lume_downloads_shown,
@@ -5510,6 +6043,58 @@ impl Shared {
         }
     }
 
+    #[cfg(windows)]
+    fn poll_windows_fullscreen(&self) {
+        use wry::WebViewExtWindows;
+        let Some(window_id) = self.0.lock().unwrap().window.as_ref().map(|w| w.id()) else {
+            return;
+        };
+        let events = super::windows::take_fullscreen_events(window_id);
+        for (id, in_fs) in events {
+            let (window, size, already_win_fs, target_view) = {
+                let mut state = self.0.lock().unwrap();
+                let Some(page) = state.pages.get_mut(&id) else {
+                    continue;
+                };
+                if page.html_fullscreen == in_fs {
+                    continue;
+                }
+                page.html_fullscreen = in_fs;
+                let view = page.view.as_ref().map(|v| (v.hwnd(), v.controller()));
+                (
+                    state.window.clone(),
+                    state.size,
+                    state.html_fullscreen_entered_window,
+                    view,
+                )
+            };
+            if in_fs {
+                if let Some(window) = &window
+                    && window.fullscreen().is_none()
+                {
+                    self.0.lock().unwrap().html_fullscreen_entered_window = true;
+                    window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
+                }
+                let fs_size = window.as_ref().map(|w| w.inner_size()).unwrap_or(size);
+                if let Some((hwnd, ctrl)) = target_view {
+                    let full = Rect {
+                        position: tao::dpi::PhysicalPosition::new(0, 0).into(),
+                        size: fs_size.into(),
+                    };
+                    super::windows::set_controller_bounds(hwnd, &ctrl, full);
+                }
+                self.order_panel();
+            } else {
+                if already_win_fs && let Some(window) = &window {
+                    self.0.lock().unwrap().html_fullscreen_entered_window = false;
+                    window.set_fullscreen(None);
+                }
+                self.relayout();
+                self.order_panel();
+            }
+        }
+    }
+
     fn toggle_tab_layout(&self) {
         let (kind, next) = {
             let state = self.0.lock().unwrap();
@@ -5576,7 +6161,42 @@ impl Shared {
             }
             layout
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let effective = {
+            use wry::WebViewExtWindows;
+            let (layout, chrome, chrome_rect, pages, page_rect, panel, panel_rect) = {
+                let state = self.0.lock().unwrap();
+                let (chrome_rect, page_rect, panel_rect, layout) = state.windows_rects();
+                let chrome = state.chrome.as_ref().map(|v| (v.hwnd(), v.controller()));
+                let pages = state
+                    .pages
+                    .values()
+                    .filter(|p| !p.html_fullscreen)
+                    .filter_map(|p| p.view.as_ref().map(|v| (v.hwnd(), v.controller())))
+                    .collect::<Vec<_>>();
+                let panel = state.panel.as_ref().map(|v| (v.hwnd(), v.controller()));
+                (
+                    layout,
+                    chrome,
+                    chrome_rect,
+                    pages,
+                    page_rect,
+                    panel,
+                    panel_rect,
+                )
+            };
+            if let Some((hwnd, ctrl)) = chrome {
+                super::windows::set_controller_bounds(hwnd, &ctrl, chrome_rect);
+            }
+            for (hwnd, ctrl) in pages {
+                super::windows::set_controller_bounds(hwnd, &ctrl, page_rect);
+            }
+            if let Some((hwnd, ctrl)) = panel {
+                super::windows::set_controller_bounds(hwnd, &ctrl, panel_rect);
+            }
+            layout
+        };
+        #[cfg(not(any(target_os = "macos", windows)))]
         let effective = {
             let state = self.0.lock().unwrap();
             let layout = state.effective_layout();
@@ -5671,7 +6291,55 @@ impl Shared {
                 apply_native_window_bg(&window, frame);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            use wry::WebViewExtWindows;
+            let (system_theme, kind) = {
+                let state = self.0.lock().unwrap();
+                (state.theme, state.kind)
+            };
+            let effective = effective_ui_theme(&settings.theme, system_theme);
+            let frame = frame_color_for(kind, &settings.color_theme, effective);
+            let content = if kind == WindowKind::Private {
+                FRAME_PRIVATE
+            } else {
+                content_dominant(&settings.color_theme, effective)
+            };
+            let dark_titlebar =
+                kind == WindowKind::Private || effective == tao::window::Theme::Dark;
+            let (window, chrome, panel, lume) = {
+                let state = self.0.lock().unwrap();
+                let lume = state
+                    .lume_page
+                    .and_then(|(id, _)| state.pages.get(&id))
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| (v.webview(), v.controller()));
+                (
+                    state.window.clone(),
+                    state.chrome.as_ref().map(|v| (v.webview(), v.controller())),
+                    state.panel.as_ref().map(|v| (v.webview(), v.controller())),
+                    lume,
+                )
+            };
+            if let Some((wv, ctrl)) = &chrome {
+                super::windows::apply_interface_appearance(wv, &settings.theme);
+                super::windows::set_webview_background(ctrl, (0, 0, 0, 0));
+            }
+            if let Some((wv, ctrl)) = &panel {
+                super::windows::apply_interface_appearance(wv, &settings.theme);
+                super::windows::set_webview_background(ctrl, content);
+            }
+            if let Some((wv, ctrl)) = &lume {
+                super::windows::apply_interface_appearance(wv, &settings.theme);
+                super::windows::set_webview_background(ctrl, content);
+            }
+            if let Some(window) = window {
+                apply_native_window_bg(&window, frame);
+                super::windows::apply_titlebar_dark_mode(window.hwnd(), dark_titlebar);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let (system_theme, kind) = {
                 let state = self.0.lock().unwrap();
@@ -6385,6 +7053,11 @@ impl Shared {
         self.close_suggestions();
         // Focus loss: capture the outgoing tab's scroll position (D-14).
         if let Some(prev) = self.active_id().filter(|p| *p != id) {
+            #[cfg(windows)]
+            self.with_cloned_webview2(prev, |wv| {
+                super::windows::eval_script(wv, SCROLL_JS);
+            });
+            #[cfg(not(windows))]
             self.with_page(prev, |view| {
                 let _ = view.evaluate_script(SCROLL_JS);
             });
@@ -6411,6 +7084,11 @@ impl Shared {
         // Bind first: an `if let` scrutinee keeps the guard alive into the body, and with_page re-locks.
         let zoom = self.0.lock().unwrap().model.get(id).map(|t| t.zoom);
         if let Some(z) = zoom {
+            #[cfg(windows)]
+            self.with_cloned_controller2(id, |_, ctrl| {
+                super::windows::set_controller_zoom(ctrl, zoom_factor(z));
+            });
+            #[cfg(not(windows))]
             self.with_page(id, |view| {
                 let _ = view.zoom(zoom_factor(z));
             });
@@ -6429,12 +7107,67 @@ impl Shared {
         }
     }
 
+    #[cfg(not(windows))]
     fn with_page(&self, id: TabId, f: impl FnOnce(&WebView)) {
         let state = self.0.lock().unwrap();
         if let Some(page) = state.pages.get(&id)
             && let Some(view) = &page.view
         {
             f(view);
+        }
+    }
+
+    /// Windows: clone the COM `ICoreWebView2` out of `State`, RELEASE the lock,
+    /// then run `f`. WebView2 calls can pump messages and re-enter handlers that
+    /// lock `State`.
+    #[cfg(windows)]
+    fn with_cloned_webview2(
+        &self,
+        id: TabId,
+        f: impl FnOnce(&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2),
+    ) -> bool {
+        use wry::WebViewExtWindows;
+        let wv = {
+            let state = self.0.lock().unwrap();
+            state
+                .pages
+                .get(&id)
+                .and_then(|p| p.view.as_ref())
+                .map(|v| v.webview())
+        };
+        if let Some(wv) = wv {
+            f(&wv);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Windows: clone `(HWND, ICoreWebView2Controller)` out of `State`, RELEASE
+    /// the lock, then run `f`.
+    #[cfg(windows)]
+    fn with_cloned_controller2(
+        &self,
+        id: TabId,
+        f: impl FnOnce(
+            windows::Win32::Foundation::HWND,
+            &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+        ),
+    ) -> bool {
+        use wry::WebViewExtWindows;
+        let pair = {
+            let state = self.0.lock().unwrap();
+            state
+                .pages
+                .get(&id)
+                .and_then(|p| p.view.as_ref())
+                .map(|v| (v.hwnd(), v.controller()))
+        };
+        if let Some((hwnd, ctrl)) = pair {
+            f(hwnd, &ctrl);
+            true
+        } else {
+            false
         }
     }
 
@@ -6688,6 +7421,14 @@ impl Shared {
         if !self.mark_loading(id, &url) {
             return;
         }
+        #[cfg(windows)]
+        {
+            let _ = from_cache;
+            self.with_cloned_webview2(id, |wv| {
+                super::windows::webview_navigate(wv, &url);
+            });
+        }
+        #[cfg(not(windows))]
         self.with_page(id, |view| {
             if from_cache {
                 load_cached(view, &url);
@@ -6758,6 +7499,11 @@ impl Shared {
             .unwrap()
             .driver_shared
             .note_nav_started(id, &cur);
+        #[cfg(windows)]
+        self.with_cloned_webview2(id, |wv| {
+            super::windows::webview_reload(wv);
+        });
+        #[cfg(not(windows))]
         self.with_page(id, |view| {
             let _ = view.reload();
         });
@@ -6771,6 +7517,11 @@ impl Shared {
         if !self.tab(id) {
             return;
         }
+        #[cfg(windows)]
+        self.with_cloned_webview2(id, |wv| {
+            super::windows::webview_stop(wv);
+        });
+        #[cfg(not(windows))]
         {
             let state = self.0.lock().unwrap();
             stop_page(state.pages.get(&id).and_then(|p| p.view.as_ref()));
@@ -6828,6 +7579,11 @@ impl Shared {
             ],
         )
         .replace("__LUME_HOST__", &escape_html(&host));
+        #[cfg(windows)]
+        self.with_cloned_webview2(id, |wv| {
+            super::windows::webview_navigate_to_string(wv, &html);
+        });
+        #[cfg(not(windows))]
         self.with_page(id, |view| {
             let _ = view.load_html(&html);
         });
@@ -6880,6 +7636,49 @@ impl Shared {
             }
             return;
         }
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let (failed, wv) = {
+                let state = self.0.lock().unwrap();
+                let page = state.pages.get(&id);
+                let failed = page.is_some_and(|p| p.nav_flags.take_failed());
+                let wv = page.and_then(|p| p.view.as_ref()).map(|v| v.webview());
+                (failed, wv)
+            };
+            if failed {
+                self.fail(id);
+                return;
+            }
+            let live_url = wv
+                .as_ref()
+                .and_then(super::windows::webview_url)
+                .filter(|u| !u.is_empty() && u != "about:blank");
+            let (back, forward) = wv
+                .as_ref()
+                .map_or((false, false), super::windows::webview_can_go_back_forward);
+            {
+                let mut state = self.0.lock().unwrap();
+                let Some(tab) = state.model.get_mut(id) else {
+                    return;
+                };
+                tab.loading = false;
+                if let Some(url) = live_url {
+                    tab.secure = is_secure(&url);
+                    tab.url = url;
+                }
+                tab.can_go_back = back;
+                tab.can_go_forward = forward;
+                let finished_url = tab.url.clone();
+                if let Some(page) = state.pages.get_mut(&id) {
+                    page.load_started = None;
+                }
+                state
+                    .driver_shared
+                    .note_finished(id, &finished_url, back, forward);
+            }
+        }
+        #[cfg(not(windows))]
         {
             let mut state = self.0.lock().unwrap();
             let page = state.pages.get(&id);
@@ -6928,8 +7727,14 @@ impl Shared {
             .get_mut(&id)
             .and_then(|p| p.restore_scroll.take());
         if let Some(y) = restore {
+            let js = format!("window.scrollTo(0,{y})");
+            #[cfg(windows)]
+            self.with_cloned_webview2(id, |wv| {
+                super::windows::eval_script(wv, &js);
+            });
+            #[cfg(not(windows))]
             self.with_page(id, |view| {
-                let _ = view.evaluate_script(&format!("window.scrollTo(0,{y})"));
+                let _ = view.evaluate_script(&js);
             });
         }
         self.extract_favicon(id);
@@ -6956,6 +7761,22 @@ impl Shared {
             };
             wv.and_then(|wv| wkwebview_url(&wv))
         };
+        #[cfg(windows)]
+        let live = {
+            use wry::WebViewExtWindows;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                if state.model.get(id).is_some_and(is_lume_tab) {
+                    return;
+                }
+                state
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.webview())
+            };
+            wv.and_then(|wv| super::windows::webview_url(&wv))
+        };
         let title_url = {
             let mut state = self.0.lock().unwrap();
             if state.model.get(id).is_some_and(is_lume_tab) {
@@ -6966,7 +7787,7 @@ impl Shared {
                 !p.showing_error && p.failed_url.as_ref().is_none_or(|u| u.is_empty())
             });
             // A new title can arrive before the tab follows the new address.
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
             let live = state
                 .pages
                 .get(&id)
@@ -6999,6 +7820,11 @@ impl Shared {
 
     fn extract_favicon(&self, id: TabId) {
         let script = r#"(()=>{try{const l=document.querySelector('link[rel="icon"],link[rel="shortcut icon"],link[rel="apple-touch-icon"]');window.ipc.postMessage(JSON.stringify({type:"favicon",url:l?l.href:null}));}catch(e){try{window.ipc.postMessage(JSON.stringify({type:"favicon",url:null}));}catch(_){}}})()"#;
+        #[cfg(windows)]
+        self.with_cloned_webview2(id, |wv| {
+            super::windows::eval_script(wv, script);
+        });
+        #[cfg(not(windows))]
         self.with_page(id, |view| {
             let _ = view.evaluate_script(script);
         });
@@ -7233,6 +8059,11 @@ impl Shared {
             if let Some(page) = self.0.lock().unwrap().pages.get_mut(&id) {
                 page.last_probe_at = Some(now);
             }
+            #[cfg(windows)]
+            self.with_cloned_webview2(id, |wv| {
+                super::windows::eval_script(wv, PROBE_JS);
+            });
+            #[cfg(not(windows))]
             self.with_page(id, |view| {
                 let _ = view.evaluate_script(PROBE_JS);
             });
@@ -7274,6 +8105,11 @@ impl Shared {
             };
             tab.zoom = snapped;
         }
+        #[cfg(windows)]
+        self.with_cloned_controller2(id, |_, ctrl| {
+            super::windows::set_controller_zoom(ctrl, zoom_factor(snapped));
+        });
+        #[cfg(not(windows))]
         self.with_page(id, |view| {
             let _ = view.zoom(zoom_factor(snapped));
         });
@@ -7325,6 +8161,22 @@ impl Shared {
             state.suggest.set_open(false);
             state.size
         };
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let chrome = {
+                let state = self.0.lock().unwrap();
+                state
+                    .chrome
+                    .as_ref()
+                    .map(|c| (c.hwnd(), c.controller(), state.windows_rects().0))
+            };
+            if let Some((hwnd, ctrl, bounds)) = chrome {
+                super::windows::set_controller_bounds(hwnd, &ctrl, bounds);
+            }
+            let _ = size;
+        }
+        #[cfg(not(windows))]
         {
             let state = self.0.lock().unwrap();
             if let Some(chrome) = &state.chrome {
@@ -7356,6 +8208,22 @@ impl Shared {
         // The card becomes visible again under the cheat sheet: the
         // 500 ms answers guard restarts (60 s clock does not).
         self.restart_my_gate_guards();
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let chrome = {
+                let state = self.0.lock().unwrap();
+                state
+                    .chrome
+                    .as_ref()
+                    .map(|c| (c.hwnd(), c.controller(), state.windows_rects().0))
+            };
+            if let Some((hwnd, ctrl, bounds)) = chrome {
+                super::windows::set_controller_bounds(hwnd, &ctrl, bounds);
+            }
+            let _ = size;
+        }
+        #[cfg(not(windows))]
         {
             let state = self.0.lock().unwrap();
             if let Some(chrome) = &state.chrome {
@@ -7371,6 +8239,22 @@ impl Shared {
         if was_address_focus {
             self.focus_address_js();
         } else if let Some(id) = self.active_id() {
+            #[cfg(windows)]
+            {
+                use wry::WebViewExtWindows;
+                let ctrl = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pages
+                    .get(&id)
+                    .and_then(|p| p.view.as_ref())
+                    .map(|v| v.controller());
+                if let Some(ctrl) = ctrl {
+                    super::windows::focus_controller(&ctrl);
+                }
+            }
+            #[cfg(not(windows))]
             self.with_page(id, |view| {
                 let _ = view.focus();
             });
@@ -7430,7 +8314,31 @@ impl Shared {
                 set_wkwebview_bounds(&chrome, bounds);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let work = {
+                let mut state = self.0.lock().unwrap();
+                let next = open && !state.cheat_open;
+                if !state.suggest.set_open(next) {
+                    return;
+                }
+                if state.cheat_open {
+                    None
+                } else {
+                    let bounds = state.windows_rects().0;
+                    state
+                        .chrome
+                        .as_ref()
+                        .map(|c| (c.hwnd(), c.controller(), bounds))
+                }
+            };
+            if let Some((hwnd, ctrl, bounds)) = work {
+                super::windows::set_controller_bounds(hwnd, &ctrl, bounds);
+                self.order_panel();
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let mut state = self.0.lock().unwrap();
             let next = open && !state.cheat_open;
@@ -7672,7 +8580,18 @@ impl Shared {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let wv = {
+                let state = self.0.lock().unwrap();
+                state.panel.as_ref().map(|v| v.webview())
+            };
+            if let Some(wv) = wv {
+                super::windows::eval_script(&wv, script);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let state = self.0.lock().unwrap();
             if let Some(panel) = &state.panel {
@@ -7705,21 +8624,35 @@ impl Shared {
             content_dominant(&settings.color_theme, effective)
         };
         let panel_ipc = self.clone();
-        let built = build_child(
-            WebViewBuilder::new()
-                .with_custom_protocol("lume".into(), chrome_protocol)
-                .with_url("lume://chrome/panel.html")
-                .with_background_color(bg)
-                .with_navigation_handler(|url| url.starts_with("lume://chrome/panel"))
-                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-                .with_ipc_handler(move |request: Request<String>| {
-                    if let Some(cmd) = super::panel_ipc::parse_panel_command(request.body()) {
-                        panel_ipc.handle_panel_command(cmd);
-                    }
-                }),
-            &window,
-            bounds,
-        );
+        let builder = WebViewBuilder::new()
+            .with_custom_protocol("lume".into(), chrome_protocol)
+            .with_url("lume://chrome/panel.html")
+            .with_background_color(bg)
+            .with_navigation_handler(|url| {
+                url.starts_with("lume://chrome/panel")
+                    || url.starts_with("http://lume.chrome/panel")
+            })
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_ipc_handler(move |request: Request<String>| {
+                if let Some(cmd) = super::panel_ipc::parse_panel_command(request.body()) {
+                    panel_ipc.handle_panel_command(cmd);
+                }
+            });
+        #[cfg(windows)]
+        let builder = {
+            use wry::WebViewBuilderExtWindows;
+            let Ok((env, profile)) = self.windows_env_and_profile() else {
+                return;
+            };
+            let mut b = builder
+                .with_environment(env)
+                .with_devtools(cfg!(debug_assertions));
+            if let Some(profile) = profile {
+                b = b.with_profile_name(profile);
+            }
+            b
+        };
+        let built = build_child(builder, &window, bounds);
         match built {
             Ok(view) => {
                 let _ = view.set_visible(open);
@@ -7732,6 +8665,24 @@ impl Shared {
                     apply_interface_appearance(&wv, &settings.theme);
                     set_webview_background(&wv, bg);
                 }
+                #[cfg(windows)]
+                {
+                    use wry::WebViewExtWindows;
+                    let wv = view.webview();
+                    let ctrl = view.controller();
+                    let weak_cheat = Arc::downgrade(&self.0);
+                    super::windows::attach_accelerator_handler(
+                        &ctrl,
+                        window.id(),
+                        Box::new(move || {
+                            weak_cheat
+                                .upgrade()
+                                .is_some_and(|s| s.lock().unwrap().cheat_open)
+                        }),
+                    );
+                    super::windows::apply_interface_appearance(&wv, &settings.theme);
+                    super::windows::set_webview_background(&ctrl, bg);
+                }
                 self.0.lock().unwrap().panel = Some(view);
                 self.order_panel();
             }
@@ -7740,6 +8691,30 @@ impl Shared {
     }
 
     fn reapply_panel_bounds(&self) {
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let (pages, page_rect, panel, panel_rect, panel_shown) = {
+                let state = self.0.lock().unwrap();
+                let (_, page_rect, panel_rect, _) = state.windows_rects();
+                let pages: Vec<_> = state
+                    .pages
+                    .values()
+                    .filter(|p| !p.html_fullscreen)
+                    .filter_map(|p| p.view.as_ref().map(|v| (v.hwnd(), v.controller())))
+                    .collect();
+                let panel = state.panel.as_ref().map(|v| (v.hwnd(), v.controller()));
+                (pages, page_rect, panel, panel_rect, state.panel_shown())
+            };
+            for (hwnd, ctrl) in pages {
+                super::windows::set_controller_bounds(hwnd, &ctrl, page_rect);
+            }
+            if let Some((hwnd, ctrl)) = panel {
+                super::windows::set_controller_bounds(hwnd, &ctrl, panel_rect);
+                super::windows::set_controller_visible(hwnd, &ctrl, panel_shown);
+            }
+        }
+        #[cfg(not(windows))]
         {
             let state = self.0.lock().unwrap();
             let bounds = page_bounds_for(
@@ -7787,6 +8762,20 @@ impl Shared {
                         window.makeFirstResponder(Some(&wv));
                     }
                 }
+                #[cfg(windows)]
+                {
+                    use wry::WebViewExtWindows;
+                    let ctrl = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .panel
+                        .as_ref()
+                        .map(|v| v.controller());
+                    if let Some(ctrl) = ctrl {
+                        super::windows::focus_controller(&ctrl);
+                    }
+                }
                 self.emit_panel(&super::panel_ipc::PanelEvent::PanelOpened);
             }
             return;
@@ -7809,7 +8798,7 @@ impl Shared {
         if open {
             self.ensure_panel();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let had_keyboard = self.panel_has_keyboard();
         #[cfg(target_os = "macos")]
         let panel_wv = {
@@ -7823,12 +8812,27 @@ impl Shared {
         self.reapply_panel_bounds();
         // The user opened the panel to type in it; closing it from
         // inside gives the keyboard back to the page.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if open {
+            #[cfg(target_os = "macos")]
             if let Some(wv) = &panel_wv
                 && let Some(window) = wv.window()
             {
                 window.makeFirstResponder(Some(wv));
+            }
+            #[cfg(windows)]
+            {
+                use wry::WebViewExtWindows;
+                let ctrl = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .panel
+                    .as_ref()
+                    .map(|v| v.controller());
+                if let Some(ctrl) = ctrl {
+                    super::windows::focus_controller(&ctrl);
+                }
             }
             self.emit_panel(&super::panel_ipc::PanelEvent::PanelOpened);
             self.emit_agent_list();
@@ -7871,11 +8875,25 @@ impl Shared {
                                 }
                             });
                         }
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(windows)]
+                        if let Some(active) = self.active_id() {
+                            use wry::WebViewExtWindows;
+                            let ctrl = self
+                                .0
+                                .lock()
+                                .unwrap()
+                                .pages
+                                .get(&active)
+                                .and_then(|p| p.view.as_ref())
+                                .map(|v| v.controller());
+                            if let Some(ctrl) = ctrl {
+                                super::windows::focus_controller(&ctrl);
+                            }
+                        }
+                        #[cfg(not(any(target_os = "macos", windows)))]
                         let _ = prev;
                     }
-                    PanelPrevFocus::None =>
-                    {
+                    PanelPrevFocus::None => {
                         #[cfg(target_os = "macos")]
                         if had_keyboard && let Some(active) = self.active_id() {
                             self.with_cloned_wkwebview(active, |wv| {
@@ -7883,6 +8901,21 @@ impl Shared {
                                     window.makeFirstResponder(Some(wv));
                                 }
                             });
+                        }
+                        #[cfg(windows)]
+                        if had_keyboard && let Some(active) = self.active_id() {
+                            use wry::WebViewExtWindows;
+                            let ctrl = self
+                                .0
+                                .lock()
+                                .unwrap()
+                                .pages
+                                .get(&active)
+                                .and_then(|p| p.view.as_ref())
+                                .map(|v| v.controller());
+                            if let Some(ctrl) = ctrl {
+                                super::windows::focus_controller(&ctrl);
+                            }
                         }
                     }
                 },
@@ -8595,6 +9628,86 @@ impl Shared {
             self.close_tab(id);
             return;
         }
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.loading = false;
+                tab.secure = is_secure(&shown);
+                tab.url = shown;
+                tab.title = title;
+                tab.can_go_back = back;
+                tab.can_go_forward = forward;
+            }
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.load_started = None;
+                page.committed = true;
+            }
+            state.driver_shared.note_load_failed(id);
+        }
+        self.emit_tabs();
+        if self.active_id() == Some(id) {
+            self.emit_active();
+            self.emit(&ChromeEvent::ProgressChanged { progress: None });
+        }
+        self.mark_dirty();
+    }
+
+    #[cfg(windows)]
+    fn run_downloads(&self) {
+        use super::downloads;
+        let window_id = self.0.lock().unwrap().window.as_ref().map(|w| w.id());
+        if let Some(win_id) = window_id {
+            for id in super::windows::take_download_settles(win_id) {
+                self.settle_after_download_windows(id);
+            }
+        }
+        downloads::decide_ready();
+        let now = {
+            let mut state = self.0.lock().unwrap();
+            let now = downloads::summary(state.kind == WindowKind::Private);
+            if state.downloads_sent == Some(now) {
+                return;
+            }
+            state.downloads_sent = Some(now);
+            now
+        };
+        self.emit(&ChromeEvent::DownloadsState {
+            any: now.any,
+            running: now.running,
+            progress: now.progress,
+        });
+    }
+
+    #[cfg(windows)]
+    fn settle_after_download_windows(&self, id: TabId) {
+        use wry::WebViewExtWindows;
+        let (wv, opener) = {
+            let state = self.0.lock().unwrap();
+            let Some(page) = state.pages.get(&id) else {
+                return;
+            };
+            if page.committed || page.showing_error {
+                return;
+            }
+            let Some(view) = page.view.as_ref() else {
+                return;
+            };
+            (view.webview(), page.opener)
+        };
+        let shown = super::windows::webview_url(&wv)
+            .filter(|u| u != "about:blank")
+            .unwrap_or_default();
+        if shown.is_empty()
+            && let Some(opener) = opener
+        {
+            if self.active_id() == Some(id) && self.tab(opener) {
+                self.activate_tab(opener);
+            }
+            self.close_tab(id);
+            return;
+        }
+        let title = super::windows::webview_title(&wv).unwrap_or_default();
+        let (back, forward) = super::windows::webview_can_go_back_forward(&wv);
         {
             let mut state = self.0.lock().unwrap();
             if let Some(tab) = state.model.get_mut(id) {
@@ -9336,6 +10449,11 @@ impl Shared {
             ChromeCommand::Back => {
                 if let Some(id) = self.active_id() {
                     self.take_over(id);
+                    #[cfg(windows)]
+                    self.with_cloned_webview2(id, |wv| {
+                        super::windows::webview_go_back(wv);
+                    });
+                    #[cfg(not(windows))]
                     self.with_page(id, |v| {
                         let _ = v.go_back();
                     });
@@ -9344,6 +10462,11 @@ impl Shared {
             ChromeCommand::Forward => {
                 if let Some(id) = self.active_id() {
                     self.take_over(id);
+                    #[cfg(windows)]
+                    self.with_cloned_webview2(id, |wv| {
+                        super::windows::webview_go_forward(wv);
+                    });
+                    #[cfg(not(windows))]
                     self.with_page(id, |v| {
                         let _ = v.go_forward();
                     });
@@ -9445,7 +10568,70 @@ impl Shared {
                     super::tab_menu::show_group_menu(toolbar, rect, win_id, group_id, color);
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            ChromeCommand::TabContextMenu { tab_id, rect } => {
+                use tao::platform::windows::WindowExtWindows;
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    let Some(tab) = state.model.get(TabId(tab_id)) else {
+                        return;
+                    };
+                    let can_pin = can_pin_in_window(state.kind, state.writer_tx.is_some())
+                        && tab.owner.is_user()
+                        && !is_lume_tab(tab)
+                        && is_http_url(&tab.url);
+                    let return_host = tab
+                        .pin
+                        .as_ref()
+                        .filter(|p| pin_page_differs(&p.url, &tab.url))
+                        .map(|p| pin_host(&p.url));
+                    let info = TabMenuInfo {
+                        tab_id,
+                        is_agent: !tab.owner.is_user(),
+                        is_pinned: tab.pin.is_some(),
+                        can_pin,
+                        return_host,
+                        current_group: tab.group.map(|g| g.0),
+                        groups: state
+                            .model
+                            .groups()
+                            .iter()
+                            .map(|g| (g.id.0, g.name.clone()))
+                            .collect(),
+                    };
+                    state
+                        .window
+                        .as_ref()
+                        .map(|win| (win.hwnd(), win.id(), info))
+                };
+                if let Some((hwnd, win_id, info)) = target {
+                    super::tab_menu::show_tab_menu(hwnd, rect, win_id, info);
+                }
+            }
+            #[cfg(windows)]
+            ChromeCommand::GroupContextMenu { group_id, rect } => {
+                use tao::platform::windows::WindowExtWindows;
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    let Some(color) = state
+                        .model
+                        .groups()
+                        .iter()
+                        .find(|g| g.id == GroupId(group_id))
+                        .map(|g| g.color)
+                    else {
+                        return;
+                    };
+                    state
+                        .window
+                        .as_ref()
+                        .map(|win| (win.hwnd(), win.id(), color))
+                };
+                if let Some((hwnd, win_id, color)) = target {
+                    super::tab_menu::show_group_menu(hwnd, rect, win_id, group_id, color);
+                }
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
             ChromeCommand::TabContextMenu { .. } | ChromeCommand::GroupContextMenu { .. } => {}
             ChromeCommand::PreviousTab => self.step_tab(false),
             ChromeCommand::NextTab => self.step_tab(true),
@@ -9507,10 +10693,43 @@ impl Shared {
                     super::downloads::show_menu(toolbar, rect, side, private);
                 }
             }
+            #[cfg(windows)]
+            ChromeCommand::DownloadsMenu { rect } => {
+                use tao::platform::windows::WindowExtWindows;
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    state.window.as_ref().map(|w| {
+                        (
+                            w.hwnd(),
+                            state.effective_layout() == TabLayout::Side,
+                            state.kind == WindowKind::Private,
+                        )
+                    })
+                };
+                if let Some((hwnd, side, private)) = target {
+                    super::downloads::show_menu(hwnd, rect, side, private);
+                }
+            }
+            #[cfg(windows)]
+            ChromeCommand::AppMenu { rect } => {
+                use tao::platform::windows::WindowExtWindows;
+                let target = {
+                    let state = self.0.lock().unwrap();
+                    state
+                        .window
+                        .as_ref()
+                        .map(|w| (w.hwnd(), state.effective_layout() == TabLayout::Side))
+                };
+                if let Some((hwnd, side)) = target {
+                    super::windows::queue_app_menu(hwnd, rect, side);
+                }
+            }
+            #[cfg(not(windows))]
+            ChromeCommand::AppMenu { .. } => {}
             #[cfg(not(target_os = "macos"))]
-            ChromeCommand::ExtensionClicked { .. }
-            | ChromeCommand::ExtensionsMenu { .. }
-            | ChromeCommand::DownloadsMenu { .. } => {}
+            ChromeCommand::ExtensionClicked { .. } | ChromeCommand::ExtensionsMenu { .. } => {}
+            #[cfg(not(any(target_os = "macos", windows)))]
+            ChromeCommand::DownloadsMenu { .. } => {}
             ChromeCommand::ToggleBlocker =>
             {
                 #[cfg(target_os = "macos")]
@@ -9618,7 +10837,60 @@ impl Shared {
                     );
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            ChromeCommand::BookmarkFolderMenu { id, rect } => {
+                use tao::platform::windows::WindowExtWindows;
+                let bookmarks = super::library::shared().bookmarks();
+                let target = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .window
+                    .as_ref()
+                    .map(|win| (win.hwnd(), win.id()));
+                if let Some((hwnd, win_id)) = target {
+                    super::bookmarks_menu::show_folder_menu(hwnd, rect, win_id, id, bookmarks);
+                }
+            }
+            #[cfg(windows)]
+            ChromeCommand::BookmarkOverflowMenu { ids, rect } => {
+                use tao::platform::windows::WindowExtWindows;
+                let bookmarks = super::library::shared().bookmarks();
+                let target = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .window
+                    .as_ref()
+                    .map(|win| (win.hwnd(), win.id()));
+                if let Some((hwnd, win_id)) = target {
+                    super::bookmarks_menu::show_overflow_menu(hwnd, rect, win_id, ids, bookmarks);
+                }
+            }
+            #[cfg(windows)]
+            ChromeCommand::BookmarkContextMenu { id, rect } => {
+                use tao::platform::windows::WindowExtWindows;
+                let Some(bm) = super::library::shared().bookmark(id) else {
+                    return;
+                };
+                let target = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .window
+                    .as_ref()
+                    .map(|win| (win.hwnd(), win.id()));
+                if let Some((hwnd, win_id)) = target {
+                    super::bookmarks_menu::show_context_menu(
+                        hwnd,
+                        rect,
+                        win_id,
+                        id,
+                        bm.url.is_none(),
+                    );
+                }
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
             ChromeCommand::BookmarkFolderMenu { .. }
             | ChromeCommand::BookmarkOverflowMenu { .. }
             | ChromeCommand::BookmarkContextMenu { .. } => {}
@@ -10139,7 +11411,22 @@ impl Shared {
                                 eval_in_world(wv, &script, tx.clone(), true, || {});
                             });
                         }
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(windows)]
+                        {
+                            use wry::WebViewExtWindows;
+                            let wv = self
+                                .0
+                                .lock()
+                                .unwrap()
+                                .pages
+                                .get(&cmd.tab)
+                                .and_then(|p| p.view.as_ref())
+                                .map(|v| v.webview());
+                            if let Some(wv) = wv {
+                                super::windows::eval_script(&wv, &script);
+                            }
+                        }
+                        #[cfg(not(any(target_os = "macos", windows)))]
                         self.with_page(cmd.tab, |v| {
                             let _ = v.evaluate_script(&script);
                         });
@@ -10152,6 +11439,11 @@ impl Shared {
                             .unwrap()
                             .driver_shared
                             .note_nav_started(cmd.tab, &cur);
+                        #[cfg(windows)]
+                        self.with_cloned_webview2(cmd.tab, |wv| {
+                            super::windows::webview_go_back(wv);
+                        });
+                        #[cfg(not(windows))]
                         self.with_page(cmd.tab, |v| {
                             let _ = v.go_back();
                         });
@@ -10164,6 +11456,11 @@ impl Shared {
                             .unwrap()
                             .driver_shared
                             .note_nav_started(cmd.tab, &cur);
+                        #[cfg(windows)]
+                        self.with_cloned_webview2(cmd.tab, |wv| {
+                            super::windows::webview_go_forward(wv);
+                        });
+                        #[cfg(not(windows))]
                         self.with_page(cmd.tab, |v| {
                             let _ = v.go_forward();
                         });
@@ -10196,7 +11493,27 @@ impl Shared {
             }) {
                 let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            {
+                if !cmd.page_world {
+                    let _ = err_tx.send(Err(super::driver::DriverError::Js(
+                        "isolated script world is not available on Windows yet".into(),
+                    )));
+                    continue;
+                }
+                if !self.with_cloned_webview2(cmd.tab, |wv| {
+                    if let Err(e) =
+                        super::windows::eval_script_with_callback(wv, &cmd.script, move |json| {
+                            let _ = reply.send(Ok(json));
+                        })
+                    {
+                        let _ = err_tx.send(Err(super::driver::DriverError::Js(e.to_string())));
+                    }
+                }) {
+                    let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
+                }
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
             self.with_page(cmd.tab, |view| {
                 if let Err(e) = view.evaluate_script_with_callback(&cmd.script, move |json| {
                     let _ = reply.send(Ok(json));
@@ -10218,6 +11535,12 @@ impl Shared {
         self.park_due_agent_tabs();
         #[cfg(target_os = "macos")]
         {
+            self.close_page_closed_tabs();
+            self.run_downloads();
+        }
+        #[cfg(windows)]
+        {
+            self.poll_windows_fullscreen();
             self.close_page_closed_tabs();
             self.run_downloads();
         }
@@ -10244,6 +11567,31 @@ impl Shared {
         self.sweep_sleep_eligible();
         let tab_ids: Vec<TabId> = self.0.lock().unwrap().model.order();
         for id in tab_ids {
+            #[cfg(windows)]
+            let (win_bounds, win_live_url) = {
+                use wry::WebViewExtWindows;
+                let probe = {
+                    let s = self.0.lock().unwrap();
+                    let lume = s.model.get(id).is_some_and(is_lume_tab);
+                    s.pages.get(&id).and_then(|page| {
+                        let wv = page.view.as_ref()?.webview();
+                        let check_url =
+                            !page.showing_error && !lume && !page.nav_flags.is_loading();
+                        Some((wv, check_url))
+                    })
+                };
+                match probe {
+                    Some((wv, check_url)) => {
+                        let bounds = Some(super::windows::webview_can_go_back_forward(&wv));
+                        let url = check_url
+                            .then(|| super::windows::webview_url(&wv))
+                            .flatten()
+                            .filter(|u| !u.is_empty() && u != "about:blank");
+                        (bounds, url)
+                    }
+                    None => (None, None),
+                }
+            };
             let (failed, moved, moved_url) = {
                 let mut s = self.0.lock().unwrap();
                 let loading = s.model.get(id).is_some_and(|t| t.loading);
@@ -10259,18 +11607,22 @@ impl Shared {
                     && load_ended(page);
                 // TOOL-04: keep driver history bounds fresh across
                 // same-document moves (no Finished event fires there).
-                let bounds = page.view.as_ref().map(|view| {
-                    (
-                        view.can_go_back().unwrap_or(false),
-                        view.can_go_forward().unwrap_or(false),
-                    )
-                });
-                // The error page keeps its own address and history state.
-                let live_url = page
-                    .view
-                    .as_ref()
-                    .filter(|_| !page.showing_error && !lume)
-                    .and_then(settled_url);
+                #[cfg(windows)]
+                let (bounds, live_url) = (win_bounds, win_live_url);
+                #[cfg(not(windows))]
+                let (bounds, live_url) = (
+                    page.view.as_ref().map(|view| {
+                        (
+                            view.can_go_back().unwrap_or(false),
+                            view.can_go_forward().unwrap_or(false),
+                        )
+                    }),
+                    // The error page keeps its own address and history state.
+                    page.view
+                        .as_ref()
+                        .filter(|_| !page.showing_error && !lume)
+                        .and_then(settled_url),
+                );
                 if let Some((back, forward)) = bounds {
                     s.driver_shared.note_history_bounds(id, back, forward);
                 }
@@ -10351,24 +11703,24 @@ impl Shared {
 }
 
 fn effective_download_dir() -> String {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         super::downloads::effective_download_folder()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         settings_snapshot().download_dir
     }
 }
 
 fn live_download(id: i64) -> Option<(&'static str, i64, Option<i64>)> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         super::downloads::live(id)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = id;
         None
@@ -10376,23 +11728,23 @@ fn live_download(id: i64) -> Option<(&'static str, i64, Option<i64>)> {
 }
 
 fn open_download_path(path: &std::path::Path) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     super::downloads::open_path(path);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = path;
 }
 
 fn reveal_download_path(path: &std::path::Path) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     super::downloads::reveal_path(path);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = path;
 }
 
 fn cancel_download(id: i64) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     super::downloads::cancel_download(id);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = id;
 }
 
@@ -10421,13 +11773,13 @@ fn load_cached(page: &WebView, url: &str) {
     unsafe { page.webview().loadRequest(&request) };
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn load_cached(page: &WebView, url: &str) {
-    // shortcut: no cache-policy load in wry; waking refetches on Windows/Linux until a platform seam exists.
+    // shortcut: no cache-policy load in wry; waking refetches on Linux until a platform seam exists.
     let _ = page.load_url(url);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn stop_page(page: Option<&WebView>) {
     // shortcut: wry exposes no stop on this platform yet; about:blank cancels the load.
     if let Some(page) = page {
@@ -10507,9 +11859,23 @@ fn chrome_protocol(_id: wry::WebViewId, request: Request<Vec<u8>>) -> Response<C
     } else {
         (CHROME_HTML, "text/html")
     };
+    #[cfg(windows)]
+    let bytes: Cow<'static, [u8]> = if mime == "text/html" {
+        // wry serves `lume://chrome/...` at `http://lume.chrome/...` on WebView2;
+        // subresource `<link>`/`<script>` tags must match that origin for both
+        // wry's filter and pages/panel CSP `'self'`.
+        Cow::Owned(
+            body.replace("lume://chrome/", "http://lume.chrome/")
+                .into_bytes(),
+        )
+    } else {
+        Cow::Borrowed(body.as_bytes())
+    };
+    #[cfg(not(windows))]
+    let bytes: Cow<'static, [u8]> = Cow::Borrowed(body.as_bytes());
     Response::builder()
         .header("Content-Type", mime)
-        .body(Cow::Borrowed(body.as_bytes()))
+        .body(bytes)
         .expect("static response headers are valid")
 }
 
@@ -10793,6 +12159,13 @@ impl Drop for BrowserWindow {
             SAVED_TRUSTED_RESPONDERS.with(|m| {
                 m.borrow_mut().remove(&s.window_id);
             });
+            #[cfg(windows)]
+            if s.kind == WindowKind::Private
+                && let Some(chrome) = s.chrome.as_ref()
+            {
+                use wry::WebViewExtWindows;
+                super::windows::delete_webview_profile(&chrome.webview());
+            }
             #[cfg(target_os = "macos")]
             let store = (s.private_store.take(), s.last_mouse_down.take());
             #[cfg(not(target_os = "macos"))]
@@ -10864,13 +12237,19 @@ impl BrowserWindow {
         }
         let window = Arc::new(builder.build(target)?);
         let theme = window.theme();
-        let bg = frame_color_for(
-            kind,
-            &settings.color_theme,
-            effective_ui_theme(&settings.theme, theme),
-        );
+        let effective_theme = effective_ui_theme(&settings.theme, theme);
+        let bg = frame_color_for(kind, &settings.color_theme, effective_theme);
         apply_native_window_bg(&window, bg);
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            let dark_titlebar =
+                kind == WindowKind::Private || effective_theme == tao::window::Theme::Dark;
+            super::windows::apply_titlebar_dark_mode(window.hwnd(), dark_titlebar);
+        }
         let size = window.inner_size();
+        #[cfg(windows)]
+        let scale_factor = window.scale_factor();
         // Writer thread spawn + launch restore are NORMAL-window only
         // (tao has no `resumed` handler in 0.38 — see 01-01 deviation;
         // BrowserWindow::new runs at launch). A private window never
@@ -10888,6 +12267,15 @@ impl BrowserWindow {
         } else {
             TabLayout::Top
         };
+        #[cfg(windows)]
+        let initial_layout = {
+            let logical = PhysicalSize::new(
+                (f64::from(size.width) / scale_factor.max(0.5)).round() as u32,
+                (f64::from(size.height) / scale_factor.max(0.5)).round() as u32,
+            );
+            effective_layout(tab_layout, logical)
+        };
+        #[cfg(not(windows))]
         let initial_layout = effective_layout(tab_layout, size);
         let (initial_bookmarks_bar, _) = fetch_bookmarks_bar_state();
         let shared = Shared::new(
@@ -10900,6 +12288,10 @@ impl BrowserWindow {
             writer_tx,
             runtime,
         );
+        #[cfg(windows)]
+        {
+            shared.0.lock().unwrap().scale_factor = scale_factor;
+        }
         ALL_WINDOWS.with(|list| {
             let mut list = list.borrow_mut();
             list.retain(|w| w.strong_count() > 0);
@@ -10914,24 +12306,56 @@ impl BrowserWindow {
         }
 
         let ipc = shared.clone();
-        let chrome = build_child(
-            WebViewBuilder::new()
-                .with_custom_protocol("lume".into(), chrome_protocol)
-                .with_url(chrome_url(kind, initial_layout, initial_bookmarks_bar))
-                .with_transparent(true)
-                .with_ipc_handler(move |request: Request<String>| {
-                    if let Some(cmd) = parse_command(request.body()) {
-                        ipc.handle_command(cmd);
-                    }
-                }),
-            &window,
-            chrome_bounds(size, initial_layout, initial_bookmarks_bar),
-        )?;
+        let chrome_builder = WebViewBuilder::new()
+            .with_custom_protocol("lume".into(), chrome_protocol)
+            .with_url(chrome_url(kind, initial_layout, initial_bookmarks_bar))
+            .with_transparent(true)
+            .with_ipc_handler(move |request: Request<String>| {
+                if let Some(cmd) = parse_command(request.body()) {
+                    ipc.handle_command(cmd);
+                }
+            });
+        #[cfg(windows)]
+        let chrome_builder = {
+            use wry::WebViewBuilderExtWindows;
+            let (env, profile) = shared.windows_env_and_profile()?;
+            let mut b = chrome_builder
+                .with_environment(env)
+                .with_incognito(kind == WindowKind::Private)
+                .with_devtools(cfg!(debug_assertions));
+            if let Some(profile) = profile {
+                b = b.with_profile_name(profile);
+            }
+            b
+        };
+        #[cfg(windows)]
+        let initial_chrome_bounds = shared.0.lock().unwrap().windows_rects().0;
+        #[cfg(not(windows))]
+        let initial_chrome_bounds = chrome_bounds(size, initial_layout, initial_bookmarks_bar);
+        let chrome = build_child(chrome_builder, &window, initial_chrome_bounds)?;
         let _ = chrome.set_background_color((0, 0, 0, 0));
         #[cfg(target_os = "macos")]
         {
             use wry::WebViewExtMacOS;
             apply_interface_appearance(&chrome.webview(), &settings.theme);
+        }
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let wv = chrome.webview();
+            let ctrl = chrome.controller();
+            let weak_cheat = Arc::downgrade(&shared.0);
+            super::windows::attach_accelerator_handler(
+                &ctrl,
+                window.id(),
+                Box::new(move || {
+                    weak_cheat
+                        .upgrade()
+                        .is_some_and(|s| s.lock().unwrap().cheat_open)
+                }),
+            );
+            super::windows::apply_interface_appearance(&wv, &settings.theme);
+            super::windows::set_webview_background(&ctrl, (0, 0, 0, 0));
         }
         shared.0.lock().unwrap().chrome = Some(chrome);
         shared.emit(&ChromeEvent::WindowKindChanged {
@@ -11059,6 +12483,21 @@ impl BrowserWindow {
 
     pub fn apply_bounds(&self, size: PhysicalSize<u32>) {
         self.shared.sync_window_fullscreen();
+        #[cfg(windows)]
+        let layout_changed = {
+            let mut state = self.shared.0.lock().unwrap();
+            let prev = state.effective_layout();
+            state.size = size;
+            state.scale_factor = self.window.scale_factor();
+            let layout = state.effective_layout();
+            (prev != layout).then_some(layout)
+        };
+        #[cfg(windows)]
+        {
+            self.shared.relayout();
+            self.on_moved();
+        }
+        #[cfg(not(windows))]
         let layout_changed = {
             let mut state = self.shared.0.lock().unwrap();
             let prev = state.effective_layout();
@@ -11096,7 +12535,43 @@ impl BrowserWindow {
                 side: layout == TabLayout::Side,
             });
         }
+        #[cfg(not(windows))]
         self.shared.restack_agent_tabs();
+    }
+
+    /// Notify child WebView2 controllers that the window moved so dropdowns,
+    /// popups, and DPI scaling stay aligned with the window.
+    #[cfg(windows)]
+    pub fn on_moved(&self) {
+        use wry::WebViewExtWindows;
+        let controllers: Vec<_> = {
+            let state = self.shared.0.lock().unwrap();
+            let mut list = Vec::new();
+            if let Some(c) = &state.chrome {
+                list.push(c.controller());
+            }
+            if let Some(p) = &state.panel {
+                list.push(p.controller());
+            }
+            for page in state.pages.values() {
+                if let Some(v) = &page.view {
+                    list.push(v.controller());
+                }
+            }
+            list
+        };
+        for ctrl in controllers {
+            super::windows::notify_position_changed(&ctrl);
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn on_scale_factor_changed(&self, scale_factor: f64, size: PhysicalSize<u32>) {
+        {
+            let mut state = self.shared.0.lock().unwrap();
+            state.scale_factor = scale_factor;
+        }
+        self.apply_bounds(size);
     }
 
     /// Window-bound PageDriver handle (per-window TabIds).
@@ -11194,9 +12669,49 @@ impl BrowserWindow {
                 let _ = tx.send(yes);
             },
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            let hwnd = self.window.hwnd();
+            let approved = super::windows::confirm_external_access(
+                hwnd,
+                tr("Allow external agents to control tabs?"),
+                tr(
+                    "An external agent (for example Claude Code in a terminal) will act \
+                     with your own logins across the tabs it creates. Approvals do not \
+                     exist yet: the agent can open pages and follow page instructions \
+                     without asking you first. A tab becomes yours, and the agent loses \
+                     it, when you click, type or navigate in it. Turning this off stops \
+                     access immediately.",
+                ),
+            );
+            let _ = tx.send(approved);
+            wake_loop();
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = tx.send(false);
+        }
+    }
+
+    /// Run deferred Windows folder-picker requests off-lock on the main loop.
+    #[cfg(windows)]
+    pub fn poll_folder_pickers() {
+        for (hwnd, initial) in super::windows::drain_folder_picker_requests() {
+            let Some(path) = super::windows::pick_folder(hwnd, initial.as_deref()) else {
+                continue;
+            };
+            let path_str = path.to_string_lossy().into_owned();
+            let changed = update_settings(|s| {
+                s.set("download_dir", serde_json::json!(path_str));
+            });
+            if !changed {
+                for w in all_windows() {
+                    if w.lume_page_id().is_some() {
+                        w.send_page_settings_to_current();
+                    }
+                }
+            }
         }
     }
 
@@ -11767,6 +13282,13 @@ mod tests {
         let kc = error_card_data_for_def(&def, "keychain_failed", None, &conn.name)
             .expect("keychain card");
         assert_eq!(kc.kind, "retry");
+        #[cfg(windows)]
+        assert!(
+            kc.heading.contains("Windows Credential Manager"),
+            "{}",
+            kc.heading
+        );
+        #[cfg(not(windows))]
         assert!(kc.heading.contains("Keychain"), "{}", kc.heading);
         assert_eq!(kc.primary_label, "Try again");
         cards.push(kc);
@@ -12810,6 +14332,12 @@ mod tests {
             bridge_socket: None,
             window: None,
             size: PhysicalSize::new(1024, 768),
+            #[cfg(windows)]
+            scale_factor: 1.0,
+            #[cfg(windows)]
+            private_profile: None,
+            #[cfg(windows)]
+            html_fullscreen_entered_window: false,
             tab_layout: TabLayout::Top,
             bookmarks_bar: false,
             bookmarks_side_open: false,
@@ -12830,7 +14358,7 @@ mod tests {
             private_store: None,
             #[cfg(target_os = "macos")]
             blocker_sent: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             downloads_sent: None,
             lume_page: None,
             lume_anchor: None,
