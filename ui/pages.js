@@ -1219,6 +1219,7 @@ function openApiEditorEdit(conn, opener) {
 function closeApiEditor(restoreFocus = true) {
   const ed = apiEditor;
   apiEditor = null;
+  endApiSaving();
   $("api-conn-key").value = "";
   $("api-conn-clear-key").checked = false;
   setApiEditorError("");
@@ -1274,10 +1275,19 @@ function saveApiEditor() {
   } else {
     msg.key = null;
   }
+  // macOS may be asking for permission; the result event ends this state.
+  $("api-conn-save").disabled = true;
+  $("api-conn-save").textContent = tr("Saving…");
   send(msg);
 }
 
+function endApiSaving() {
+  $("api-conn-save").disabled = false;
+  $("api-conn-save").textContent = tr("Save");
+}
+
 function onApiConnectionResult(event) {
+  endApiSaving();
   if (event.ok) {
     $("api-conn-key").value = "";
     closeApiEditor(true);

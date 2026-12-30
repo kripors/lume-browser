@@ -861,6 +861,7 @@ const PT: &[(&str, &str)] = &[
         "Lume couldn't find its API agent helper.",
         "O Lume não encontrou o auxiliar do agente de API.",
     ),
+    ("Saving…", "Salvando…"),
     (
         "The service did not accept the API key.",
         "O serviço não aceitou a chave de API.",
