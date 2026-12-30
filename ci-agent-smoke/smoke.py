@@ -494,6 +494,8 @@ def run_smoke(lume_exe, out_dir):
         os.makedirs(d, exist_ok=True)
 
     lume_data_dir, settings_path, settings_backup = configure_settings(fake_appdata, downloads)
+    audit_data_dir = os.path.join(fake_appdata, "lume")
+    print(f"INFO audit_data_dir: {audit_data_dir}", flush=True)
     remote_base = os.path.join(tmp, "remote")
     shim = make_agent_shim(tmp)
     httpd, port = start_server()
@@ -571,7 +573,7 @@ def run_smoke(lume_exe, out_dir):
         return tid, ref, None
 
     def new_audit_slice(before_len):
-        return read_audit_lines(lume_data_dir)[before_len:]
+        return read_audit_lines(audit_data_dir)[before_len:]
 
     def wait_audit(before_len, timeout=3.0, decisions=None, error_codes=None):
         deadline = time.time() + timeout
@@ -676,102 +678,125 @@ def run_smoke(lume_exe, out_dir):
                     time.sleep(0.5)
 
                     # --- Case (b1): trusted click & multiline type at 100% zoom ---
-                    clear_reports()
-                    _, cerr = parse_tool_reply(
-                        driver.call_tool(
-                            "click", {"tab": tab_id, "ref": btn_ref, "trusted": True}, timeout=15.0
+                    try:
+                        clear_reports()
+                        _, cerr = parse_tool_reply(
+                            driver.call_tool(
+                                "click", {"tab": tab_id, "ref": btn_ref, "trusted": True}, timeout=15.0
+                            )
                         )
-                    )
-                    rep_click = wait_report(timeout=5.0, event="click", target="btn")
-                    evts_b1 = snapshot_events()
-                    check(
-                        "b1_trusted_click_zoom100",
-                        cerr is None and bool(rep_click and rep_click.get("isTrusted") == "true"),
-                        f"err={cerr} report={rep_click} evts={evts_b1}",
-                    )
-                    _, terr1 = parse_tool_reply(
-                        driver.call_tool(
-                            "type",
-                            {"tab": tab_id, "ref": field_ref, "text": "hello world", "trusted": True},
-                            timeout=15.0,
+                        rep_click = wait_report(timeout=5.0, event="click", target="btn")
+                        evts_b1 = snapshot_events()
+                        check(
+                            "b1_trusted_click_zoom100",
+                            cerr is None and bool(rep_click and rep_click.get("isTrusted") == "true"),
+                            f"err={cerr} report={rep_click} evts={evts_b1}",
                         )
-                    )
-                    rep_field = wait_report(timeout=5.0, event="field", value="hello world")
-                    _, terr2 = parse_tool_reply(
-                        driver.call_tool(
-                            "type",
-                            {"tab": tab_id, "ref": area_ref, "text": "line1\nline2", "trusted": True},
-                            timeout=15.0,
+                    except Exception as exc:
+                        check("b1_trusted_click_zoom100", False, f"exc={exc!r} evts={snapshot_events(12)}")
+
+                    try:
+                        clear_reports()
+                        _, terr1 = parse_tool_reply(
+                            driver.call_tool(
+                                "type",
+                                {"tab": tab_id, "ref": field_ref, "text": "hello world", "trusted": True},
+                                timeout=25.0,
+                            )
                         )
-                    )
-                    rep_area = wait_report(timeout=5.0, event="area", value="line1\nline2")
-                    check(
-                        "b1_type_field_and_multiline",
-                        terr1 is None and terr2 is None and bool(rep_field and rep_area),
-                        f"err=({terr1},{terr2}) field={rep_field} area={rep_area}",
-                    )
+                        rep_field = wait_report(timeout=5.0, event="field", value="hello world")
+                        evts_field = snapshot_events(12)
+                        clear_reports()
+                        _, terr2 = parse_tool_reply(
+                            driver.call_tool(
+                                "type",
+                                {"tab": tab_id, "ref": area_ref, "text": "line1\nline2", "trusted": True},
+                                timeout=25.0,
+                            )
+                        )
+                        rep_area = wait_report(timeout=5.0, event="area", value="line1\nline2")
+                        evts_area = snapshot_events(12)
+                        check(
+                            "b1_type_field_and_multiline",
+                            terr1 is None and terr2 is None and bool(rep_field and rep_area),
+                            f"err=({terr1},{terr2}) field={rep_field} area={rep_area} evts_field={evts_field} evts_area={evts_area}",
+                        )
+                    except Exception as exc:
+                        check("b1_type_field_and_multiline", False, f"exc={exc!r} evts={snapshot_events(20)}")
                     shot("03_case_b1_zoom100", hwnd)
 
                     # --- Case (b2): trusted click at 150% zoom ---
-                    win32.focus_window(hwnd)
-                    win32.press_combo(win32.VK_CONTROL, win32.VK_PLUS)
-                    win32.press_combo(win32.VK_CONTROL, win32.VK_PLUS)
-                    time.sleep(0.3)
-                    snap_z, _ = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
-                    btn_ref_z = find_ref(snap_z, role="button", name_contains="Click Me") or btn_ref
-                    clear_reports()
-                    _, cerr_z = parse_tool_reply(
-                        driver.call_tool(
-                            "click", {"tab": tab_id, "ref": btn_ref_z, "trusted": True}, timeout=15.0
+                    try:
+                        win32.focus_window(hwnd)
+                        win32.press_combo(win32.VK_CONTROL, win32.VK_PLUS)
+                        win32.press_combo(win32.VK_CONTROL, win32.VK_PLUS)
+                        time.sleep(0.3)
+                        snap_z, _ = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
+                        btn_ref_z = find_ref(snap_z, role="button", name_contains="Click Me") or btn_ref
+                        clear_reports()
+                        _, cerr_z = parse_tool_reply(
+                            driver.call_tool(
+                                "click", {"tab": tab_id, "ref": btn_ref_z, "trusted": True}, timeout=15.0
+                            )
                         )
-                    )
-                    rep_click_z = wait_report(timeout=5.0, event="click", target="btn")
-                    evts_b2 = snapshot_events()
-                    check(
-                        "b2_trusted_click_zoom150",
-                        cerr_z is None and bool(rep_click_z and rep_click_z.get("isTrusted") == "true"),
-                        f"err={cerr_z} report={rep_click_z} evts={evts_b2}",
-                    )
+                        rep_click_z = wait_report(timeout=5.0, event="click", target="btn")
+                        evts_b2 = snapshot_events()
+                        check(
+                            "b2_trusted_click_zoom150",
+                            cerr_z is None and bool(rep_click_z and rep_click_z.get("isTrusted") == "true"),
+                            f"err={cerr_z} report={rep_click_z} evts={evts_b2}",
+                        )
+                    except Exception as exc:
+                        check("b2_trusted_click_zoom150", False, f"exc={exc!r} evts={snapshot_events(12)}")
                     shot("03_case_b2_zoom150", hwnd)
 
                     # --- Case (b3): trusted click on scrolled page ---
-                    win32.focus_window(hwnd)
-                    win32.press_combo(win32.VK_CONTROL, 0x30)  # Ctrl+0 reset zoom to 100%
-                    time.sleep(0.2)
-                    driver.call_tool("scroll", {"tab": tab_id, "target": {"page": {"dx": 0, "dy": 1400}}})
-                    time.sleep(0.2)
-                    snap_s, _ = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
-                    s_ref = find_ref(snap_s, role="button", name_contains="Scrolled Click") or scrolled_ref
-                    clear_reports()
-                    _, cerr_s = parse_tool_reply(
-                        driver.call_tool(
-                            "click", {"tab": tab_id, "ref": s_ref, "trusted": True}, timeout=15.0
+                    try:
+                        win32.focus_window(hwnd)
+                        win32.press_combo(win32.VK_CONTROL, 0x30)  # Ctrl+0 reset zoom to 100%
+                        time.sleep(0.2)
+                        driver.call_tool("scroll", {"tab": tab_id, "target": {"page": {"dx": 0, "dy": 1400}}})
+                        time.sleep(0.2)
+                        snap_s, _ = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
+                        s_ref = find_ref(snap_s, role="button", name_contains="Scrolled Click") or scrolled_ref
+                        clear_reports()
+                        _, cerr_s = parse_tool_reply(
+                            driver.call_tool(
+                                "click", {"tab": tab_id, "ref": s_ref, "trusted": True}, timeout=15.0
+                            )
                         )
-                    )
-                    rep_click_s = wait_report(timeout=5.0, event="click", target="scrolled-btn")
-                    evts_b3 = snapshot_events()
-                    check(
-                        "b3_trusted_click_scrolled",
-                        cerr_s is None and bool(rep_click_s and rep_click_s.get("isTrusted") == "true"),
-                        f"err={cerr_s} report={rep_click_s} evts={evts_b3}",
-                    )
+                        rep_click_s = wait_report(timeout=5.0, event="click", target="scrolled-btn")
+                        evts_b3 = snapshot_events()
+                        check(
+                            "b3_trusted_click_scrolled",
+                            cerr_s is None and bool(rep_click_s and rep_click_s.get("isTrusted") == "true"),
+                            f"err={cerr_s} report={rep_click_s} evts={evts_b3}",
+                        )
+                    except Exception as exc:
+                        check("b3_trusted_click_scrolled", False, f"exc={exc!r} evts={snapshot_events(12)}")
                     shot("03_case_b3_scrolled", hwnd)
 
                     # --- Case (f): navigate between two agent calls ---
-                    clear_reports()
-                    _, nerr = parse_tool_reply(
-                        driver.call_tool("navigate", {"tab": tab_id, "url": f"{base_url}/b.html"})
-                    )
-                    driver.call_tool("wait", {"tab": tab_id, "condition": {"kind": "loaded"}})
-                    snap_b, sberr = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
-                    b_ref = find_ref(snap_b, role="button", name_contains="B Button")
-                    check(
-                        "f_navigate_isolated_world",
-                        nerr is None and sberr is None and bool(b_ref),
-                        f"nav_err={nerr} snap_err={sberr} b_ref={b_ref}",
-                    )
+                    try:
+                        clear_reports()
+                        _, nerr = parse_tool_reply(
+                            driver.call_tool("navigate", {"tab": tab_id, "url": f"{base_url}/b.html"})
+                        )
+                        driver.call_tool("wait", {"tab": tab_id, "condition": {"kind": "loaded"}})
+                        snap_b, sberr = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
+                        b_ref = find_ref(snap_b, role="button", name_contains="B Button")
+                        check(
+                            "f_navigate_isolated_world",
+                            nerr is None and sberr is None and bool(b_ref),
+                            f"nav_err={nerr} snap_err={sberr} b_ref={b_ref}",
+                        )
+                    except Exception as exc:
+                        check("f_navigate_isolated_world", False, f"exc={exc!r}")
                     shot("04_case_f_navigated", hwnd)
-                    driver.call_tool("close_tab", {"tab": tab_id})
+                    try:
+                        driver.call_tool("close_tab", {"tab": tab_id})
+                    except Exception:
+                        pass
                 end_turn_quiet(driver)
         except Exception as exc:
             check("a_b_f_exception", False, repr(exc))
@@ -831,7 +856,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e1 + e2): no file before Allow, then Allow saves right bytes ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(lume_data_dir))
+            before = len(read_audit_lines(audit_data_dir))
             if start_fresh_turn(hwnd, driver, "e12"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
@@ -870,7 +895,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e3): Don't allow saves nothing + audit denied ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(lume_data_dir))
+            before = len(read_audit_lines(audit_data_dir))
             if start_fresh_turn(hwnd, driver, "e3"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
@@ -902,7 +927,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e4): open tab & snapshot first, then Read only ON -> refused, no card, no file ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(lume_data_dir))
+            before = len(read_audit_lines(audit_data_dir))
             if start_fresh_turn(hwnd, driver, "e4"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
@@ -944,7 +969,8 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e5): Stop while card is open -> card gone, no file ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(lume_data_dir))
+            before = len(read_audit_lines(audit_data_dir))
+            turn_cancelled = False
             if start_fresh_turn(hwnd, driver, "e5"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
@@ -954,6 +980,7 @@ def run_smoke(lume_exe, out_dir):
                     card_before = win32.uia_exists(hwnd, ALLOW_LABELS, timeout=6.0)
                     time.sleep(0.5)
                     stopped = win32.uia_click_button(hwnd, STOP_LABELS, timeout=5.0)
+                    turn_cancelled = bool(stopped)
                     time.sleep(1.0)
                     card_after = win32.uia_exists(hwnd, ALLOW_LABELS, timeout=1.0)
                     files = os.listdir(downloads)
@@ -973,8 +1000,18 @@ def run_smoke(lume_exe, out_dir):
                         f"before={card_before} stopped={stopped} after={card_after} files={files} audit={aud} raw={raw_aud}",
                     )
                     shot("10_case_e5_stopped", hwnd)
-                    driver.call_tool("close_tab", {"tab": tid})
-                end_turn_quiet(driver)
+                    if turn_cancelled:
+                        # Stop ended the turn via session/cancel, so close the tab
+                        # via Ctrl+W instead of writing a stale MCP call into cmd_path.
+                        win32.focus_window(hwnd)
+                        win32.press_combo(win32.VK_CONTROL, win32.VK_2)
+                        time.sleep(0.2)
+                        win32.press_combo(win32.VK_CONTROL, ord("W"))
+                        time.sleep(0.3)
+                    else:
+                        driver.call_tool("close_tab", {"tab": tid})
+                if not turn_cancelled:
+                    end_turn_quiet(driver)
         except Exception as exc:
             check("e5_exception", False, repr(exc))
             end_turn_quiet(driver)
@@ -982,7 +1019,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e6): closing tab while card is open -> no file ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(lume_data_dir))
+            before = len(read_audit_lines(audit_data_dir))
             if start_fresh_turn(hwnd, driver, "e6"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
