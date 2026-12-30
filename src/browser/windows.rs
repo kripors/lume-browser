@@ -1954,14 +1954,20 @@ mod platform {
     /// Deliver one `TrustedPost` through CDP `Input.dispatchMouseEvent`,
     /// `Input.dispatchKeyEvent`, and `Input.insertText` on the page's own
     /// `ICoreWebView2`. Never uses Win32 `SendInput`, never steals OS focus,
-    /// and never counts as user input.
+    /// and never counts as user input. Stops immediately if `deadline` passes
+    /// so a late CDP reply never causes a second click or second text.
     pub fn deliver_trusted_post(
         wv: &ICoreWebView2,
         controller: &ICoreWebView2Controller,
         zoom_fallback: f64,
         post: &TrustedPost,
+        deadline: Instant,
         reply: mpsc::Sender<Result<String, DriverError>>,
     ) {
+        if Instant::now() >= deadline {
+            let _ = reply.send(Err(DriverError::Timeout));
+            return;
+        }
         let steps = match post {
             TrustedPost::Click { client_x, client_y } => {
                 let zoom = controller_zoom_factor(controller, zoom_fallback);
@@ -1977,15 +1983,20 @@ mod platform {
                 return;
             }
         };
-        run_cdp_input_steps(wv.clone(), steps, 0, reply);
+        run_cdp_input_steps(wv.clone(), steps, 0, deadline, reply);
     }
 
     fn run_cdp_input_steps(
         wv: ICoreWebView2,
         steps: Vec<super::CdpInputStep>,
         index: usize,
+        deadline: Instant,
         reply: mpsc::Sender<Result<String, DriverError>>,
     ) {
+        if Instant::now() >= deadline {
+            let _ = reply.send(Err(DriverError::Timeout));
+            return;
+        }
         let Some(step) = steps.get(index) else {
             let _ = reply.send(Ok("trusted:posted".into()));
             return;
@@ -1994,6 +2005,10 @@ mod platform {
         let params = step.params.clone();
         let wv_next = wv.clone();
         call_cdp(&wv, method, &params, move |ok, json| {
+            if Instant::now() >= deadline {
+                let _ = reply.send(Err(DriverError::Timeout));
+                return;
+            }
             let proto_err = serde_json::from_str::<serde_json::Value>(&json)
                 .ok()
                 .and_then(|v| super::extract_cdp_error_message(&v).map(str::to_owned));
@@ -2001,10 +2016,11 @@ mod platform {
                 let detail = proto_err
                     .or_else(|| (!json.trim().is_empty()).then(|| json.trim().to_owned()))
                     .unwrap_or_else(|| format!("{method} failed"));
+                tracing::warn!("cdp {method} failed: {detail}");
                 let _ = reply.send(Err(DriverError::Js(format!("trusted: {detail}"))));
                 return;
             }
-            run_cdp_input_steps(wv_next, steps, index + 1, reply);
+            run_cdp_input_steps(wv_next, steps, index + 1, deadline, reply);
         });
     }
 

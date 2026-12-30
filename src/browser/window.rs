@@ -6805,6 +6805,8 @@ impl Shared {
                 if let Some(hub) = hub {
                     hub.forget_gate_tab(id);
                 }
+                #[cfg(windows)]
+                wake_loop();
                 let should_close =
                     close_window_keep_pins || self.0.lock().unwrap().model.should_close_window();
                 if should_close {
@@ -11151,6 +11153,7 @@ impl Shared {
         &self,
         tab: TabId,
         post: &super::driver::js::TrustedPost,
+        deadline: Instant,
         reply: std::sync::mpsc::Sender<Result<String, super::driver::DriverError>>,
     ) {
         use super::driver::DriverError;
@@ -11201,7 +11204,14 @@ impl Shared {
             let _ = reply.send(Err(DriverError::TabNotVisible));
             return;
         };
-        super::windows::deliver_trusted_post(&wv, &ctrl, zoom_factor(zoom_percent), post, reply);
+        super::windows::deliver_trusted_post(
+            &wv,
+            &ctrl,
+            zoom_factor(zoom_percent),
+            post,
+            deadline,
+            reply,
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -11587,7 +11597,9 @@ impl Shared {
             #[cfg(windows)]
             {
                 match &cmd.trusted {
-                    Some(post) => self.execute_trusted_post_windows(cmd.tab, post, cmd.reply),
+                    Some(post) => {
+                        self.execute_trusted_post_windows(cmd.tab, post, cmd.deadline, cmd.reply)
+                    }
                     None => {
                         let _ = cmd.reply.send(Err(super::driver::DriverError::TabNotFound));
                     }
