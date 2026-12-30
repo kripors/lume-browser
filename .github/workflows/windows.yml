@@ -56,6 +56,7 @@ jobs:
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           New-Item -ItemType Directory -Force shots | Out-Null
+          Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public static class D { delegate bool CB(IntPtr h, IntPtr l); [DllImport("user32.dll")] static extern bool EnumWindows(CB c, IntPtr l); [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n); [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n); [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow(); [StructLayout(LayoutKind.Sequential)] struct GI { public int cb; public int f; public IntPtr act, foc, cap, men, siz, car; public int l, t, r, b; } [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint t, ref GI g); public static string Dump(uint pid) { var o = new StringBuilder(); EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid && IsWindowVisible(h)) { var s = new StringBuilder(200); GetWindowText(h, s, 200); o.Append(h.ToInt64()+"="+s+"; "); } return true; }, IntPtr.Zero); var f = GetForegroundWindow(); var g = new GI(); g.cb = Marshal.SizeOf(typeof(GI)); GetGUIThreadInfo(0, ref g); var c = new StringBuilder(200); GetClassName(g.foc, c, 200); return o+"front="+f.ToInt64()+" focus="+g.foc.ToInt64()+":"+c; } }'
           function FrontTitle() { $s = New-Object System.Text.StringBuilder 200; [void][W.U]::GetWindowText([W.U]::GetForegroundWindow(), $s, 200); $s.ToString() }
           function Shot($n) {
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -91,10 +92,12 @@ jobs:
           Get-ChildItem "$env:USERPROFILE/Downloads" | Select-Object Name, Length
           Send '^+a' 4; Shot '11-chat'; Send '^+a' 2
           foreach ($i in 1..3) {
+            Write-Host "before $i $([D]::Dump($p.Id))"
             Send '^+n' 1; $w = 1; while ((FrontTitle) -notlike '*Private*' -and $w -lt 30) { Start-Sleep 1; $w++ }
-            Write-Host "private $i front after ${w}s"; Start-Sleep 5
-            Nav 'https://example.com'; Shot "12-private-$i"
-            Send '^w' 5; Shot "13-private-closed-$i"
+            Write-Host "private $i front after ${w}s $([D]::Dump($p.Id))"
+            Start-Sleep 8; Write-Host "ready $i $([D]::Dump($p.Id))"; Shot "12a-private-$i"
+            Send '^l' 1; Write-Host "after ctrl+l $([D]::Dump($p.Id))"; Send 'https://example.com' 1; Shot "12b-typed-$i"; Send '{ENTER}' 6; Shot "12c-private-$i"
+            Send '^w' 5; Write-Host "after ctrl+w $([D]::Dump($p.Id))"; Shot "13-private-closed-$i"
           }
           Get-ChildItem "$env:LOCALAPPDATA/lume" | Select-Object Name
           [void](Get-Process -Id $p.Id).CloseMainWindow(); Start-Sleep 5
