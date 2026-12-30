@@ -924,6 +924,7 @@ mod platform {
         tab_id: TabId,
         nav: Arc<PageNavFlags>,
         block_autoplay: bool,
+        finished: Box<dyn Fn() + 'static>,
     ) {
         let mut token = 0i64;
 
@@ -948,15 +949,24 @@ mod platform {
                     if let Some(args) = args {
                         let mut ok = BOOL(0);
                         let _ = args.IsSuccess(&mut ok);
-                        if !ok.as_bool() {
-                            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
-                            let _ = args.WebErrorStatus(&mut status);
-                            if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                                nav_done.failed.store(true, Ordering::Release);
-                                wake_loop();
-                            }
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        let _ = args.WebErrorStatus(&mut status);
+                        // A 404 or 403 also counts as "not successful", but
+                        // the server answered: show the site's own page.
+                        let mut http = 0i32;
+                        if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                        {
+                            let _ = args2.HttpStatusCode(&mut http);
+                        }
+                        if !ok.as_bool()
+                            && http == 0
+                            && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                        {
+                            nav_done.failed.store(true, Ordering::Release);
                         }
                     }
+                    finished();
+                    wake_loop();
                     Ok(())
                 })),
                 &mut token,

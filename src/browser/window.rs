@@ -4428,7 +4428,12 @@ impl Shared {
                 .with_document_title_changed_handler(move |t| title.on_title_changed(id, t))
                 .with_on_page_load_handler(move |event, url| match event {
                     wry::PageLoadEvent::Started => started.on_started(id, &url),
-                    wry::PageLoadEvent::Finished => finished.on_finished(id),
+                    // Windows: `attach_page_events` calls it, once it knows
+                    // whether the load failed.
+                    wry::PageLoadEvent::Finished => {
+                        #[cfg(not(windows))]
+                        finished.on_finished(id);
+                    }
                 })
                 .with_ipc_handler(move |request: Request<String>| {
                     ipc.on_page_message(id, request.body());
@@ -4457,7 +4462,14 @@ impl Shared {
                         .is_some_and(|s| s.lock().unwrap().cheat_open)
                 }),
             );
-            super::windows::attach_page_events(&wv, win_id, id, nav_flags, block_autoplay);
+            super::windows::attach_page_events(
+                &wv,
+                win_id,
+                id,
+                nav_flags,
+                block_autoplay,
+                Box::new(move || finished.on_finished(id)),
+            );
             let weak_dl = Arc::downgrade(&self.0);
             super::downloads::install(
                 &wv,
