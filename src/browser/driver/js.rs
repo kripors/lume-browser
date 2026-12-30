@@ -759,16 +759,25 @@ impl JsPageDriver {
                 });
             }
             let deadline = Instant::now() + Duration::from_millis(600);
+            let mut seen = false;
             loop {
-                let (hit, blocked) = self.trusted_hit_status(tab);
+                let (hit, done, blocked) = self.trusted_hit_status(tab);
                 if blocked {
                     let _ = self.disarm_trusted(tab);
                     return Err(DriverError::ActionChanged);
                 }
-                if hit {
+                // Stay armed until the click itself passed: a page may swap
+                // the target between mousedown and click. A hit that is gone
+                // again means the click already replaced the page.
+                if done || (seen && !hit) {
                     break;
                 }
+                seen |= hit;
                 if Instant::now() >= deadline {
+                    // Mousedown only: the page removed the target, no click follows.
+                    if seen {
+                        break;
+                    }
                     if self.disarm_trusted(tab) {
                         return Err(DriverError::ActionChanged);
                     }
@@ -870,7 +879,7 @@ impl JsPageDriver {
                 }
             };
             while readback.trim() != effective.trim() && Instant::now() < deadline {
-                if self.trusted_hit_status(tab).1 {
+                if self.trusted_hit_status(tab).2 {
                     let _ = self.disarm_trusted(tab);
                     return Err(DriverError::ActionChanged);
                 }
@@ -1102,19 +1111,20 @@ impl JsPageDriver {
         v.get("value").and_then(|x| x.as_str()).map(str::to_string)
     }
 
-    /// Whether a trusted mousedown/click was observed at the target and
-    /// whether the capture guard blocked an event (prelude `trustedHit`).
-    fn trusted_hit_status(&self, tab: TabId) -> (bool, bool) {
+    /// Whether a trusted mousedown/click was observed at the target, whether
+    /// the click itself is through, and whether the capture guard blocked an
+    /// event (prelude `trustedHit`).
+    fn trusted_hit_status(&self, tab: TabId) -> (bool, bool, bool) {
         let body = match self.dispatch(tab, self.verb_script("trustedHit()".to_string())) {
             Ok(b) => b,
-            Err(_) => return (false, false),
+            Err(_) => return (false, false, false),
         };
         match decode_envelope(&body) {
-            Ok(v) => (
-                v.get("hit").and_then(|x| x.as_bool()).unwrap_or(false),
-                v.get("blocked").and_then(|x| x.as_bool()).unwrap_or(false),
-            ),
-            Err(_) => (false, false),
+            Ok(v) => {
+                let flag = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+                (flag("hit"), flag("done"), flag("blocked"))
+            }
+            Err(_) => (false, false, false),
         }
     }
 

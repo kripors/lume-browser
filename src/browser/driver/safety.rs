@@ -2103,6 +2103,23 @@ const swapEv = fireCapture(new FakeEvent('mousedown', payBtn, { clientX: 151, cl
 if (!swapEv.defaultPrevented || !swapEv.stopped) throw new Error('guard failed to block swapped target');
 if (!drv.trustedHit().value.blocked) throw new Error('trustedHit must report blocked:true');
 if (!drv.disarmTrusted().value.blocked) throw new Error('disarmTrusted must report blocked:true');
+// 1d) The hit is not done on mousedown: a swap before the click is still blocked
+const own = {};
+nextBtn.addEventListener = (t, fn) => { own[t] = fn; };
+hitStack = [nextBtn];
+const arm = () => { if (!drv.prepareTrusted(nextRef, nextFacts).ok || !drv.armTrusted(nextRef).ok) throw new Error('arm failed'); };
+arm();
+own.mousedown(fireCapture(new FakeEvent('mousedown', nextBtn)));
+const half = drv.trustedHit().value;
+if (!half.hit || half.done || half.blocked) throw new Error('mousedown alone must not be done: ' + JSON.stringify(half));
+const lateSwap = fireCapture(new FakeEvent('click', payBtn));
+if (!lateSwap.defaultPrevented || !drv.trustedHit().value.blocked) throw new Error('swap between mousedown and click not blocked');
+arm();
+own.mousedown(fireCapture(new FakeEvent('mousedown', nextBtn)));
+fireCapture(new FakeEvent('click', nextBtn));
+if (!drv.trustedHit().value.done) throw new Error('approved click must be done');
+drv.disarmTrusted();
+
 
 // 2) Guard disarms after 1 s: after 1000 ms, even a click at (150, 120) on payBtn passes
 hitStack = [nextBtn];

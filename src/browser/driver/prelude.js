@@ -1023,6 +1023,8 @@
       g.blocked = true;
       try { if (nativePreventDefault) nativePreventDefault.call(e); else if (e.preventDefault) e.preventDefault(); } catch (err) {}
       try { if (nativeStopImmediatePropagation) nativeStopImmediatePropagation.call(e); else if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch (err) {}
+    } else if (t === 'click') {
+      g.clicked = true;
     }
   }
   function installTrustedGuard(win) {
@@ -1045,6 +1047,7 @@
       x: localX,
       y: localY,
       blocked: false,
+      clicked: false,
       armedAt: Date.now(),
       timer: null,
     };
@@ -1123,7 +1126,9 @@
     try {
       const h = trustedHitRec || null;
       const blocked = !!(trustedGuard && trustedGuard.blocked);
-      return { ok: true, value: h ? { hit: true, type: h.type, isTrusted: h.isTrusted, x: h.x, y: h.y, blocked } : { hit: false, blocked } };
+      // The mousedown lands first: `done` stays false until the click itself passed the guard.
+      const done = !!h && (!trustedGuard || trustedGuard.clicked);
+      return { ok: true, value: h ? { hit: true, done, type: h.type, isTrusted: h.isTrusted, x: h.x, y: h.y, blocked } : { hit: false, done, blocked } };
     } catch (e) { return fail(_str(e && e.message ? e.message : e)); }
   }
   function focusTrusted(ref, expected) {
