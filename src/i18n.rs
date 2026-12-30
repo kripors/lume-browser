@@ -641,8 +641,8 @@ const PT: &[(&str, &str)] = &[
         "Escolha o que limpar primeiro.",
     ),
     (
-        "Clear {what} for {period}? This cannot be undone.",
-        "Limpar {what} de {period}? Não dá para desfazer.",
+        "Clear {what}? Period: {period}. This cannot be undone.",
+        "Limpar {what}? Período: {period}. Não dá para desfazer.",
     ),
     ("Clear", "Limpar"),
     ("browsing history", "histórico de navegação"),

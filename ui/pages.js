@@ -880,6 +880,10 @@ $("clear-downloads").addEventListener("click", () => send({ type: "downloads_cle
 
 let lastSettings = {};
 let sitesRequested = false;
+// Other tabs store data while this one is in the back.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && currentSection === "settings") send({ type: "sites_get" });
+});
 let sitesItems = [];
 let agentSig = null;
 let extSig = null;
@@ -1148,7 +1152,7 @@ $("clear-data-btn").addEventListener("click", (e) => {
   const periodLabel = opt ? opt.textContent : period;
   askConfirm({
     title: tr("Clear data"),
-    message: tr("Clear {what} for {period}? This cannot be undone.", {
+    message: tr("Clear {what}? Period: {period}. This cannot be undone.", {
       what: labels.join(", "),
       period: periodLabel,
     }),

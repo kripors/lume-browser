@@ -278,6 +278,7 @@ input[type="number"] { width: 96px; }
 
 /* Dialog */
 #confirm-dialog {
+  margin: auto;
   border: 1px solid var(--separator); border-radius: 12px; padding: 18px;
   background: var(--dominant); color: var(--text); max-width: min(420px, 90vw);
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25);
