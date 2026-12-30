@@ -1,5 +1,5 @@
 //! API key storage in the macOS Keychain (service `lume-api`, account =
-//! connection id). Callers must run every access off the main thread, because
+//! `ApiConnection::key_account`). Callers must run every access off the main thread, because
 //! macOS may show an authorization prompt.
 
 use std::collections::HashMap;

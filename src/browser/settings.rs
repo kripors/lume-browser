@@ -105,6 +105,16 @@ fn clean_conn_text(input: &str, allow_empty: bool) -> Option<String> {
 }
 
 impl ApiConnection {
+    /// Keychain account of this connection's key. The origin is part of it,
+    /// so a key saved for one server can never be read for another.
+    pub fn key_account(&self) -> String {
+        format!(
+            "{} {}",
+            self.id,
+            api_origin(&self.base_url).unwrap_or_default()
+        )
+    }
+
     pub fn validate(id: &str, name: &str, base_url: &str, model: &str) -> Option<Self> {
         if !is_valid_api_connection_id(id) {
             return None;

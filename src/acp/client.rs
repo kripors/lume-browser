@@ -1412,7 +1412,7 @@ async fn run_client_inner(
             .key_store
             .clone()
             .unwrap_or_else(super::keychain::default_key_store);
-        let account = def.id.clone();
+        let account = api.key_account();
         // Run off the async executor (and off the main thread) because macOS
         // Keychain may display an authorization prompt.
         let secret = match tokio::task::spawn_blocking(move || store.get(&account)).await {

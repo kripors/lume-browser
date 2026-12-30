@@ -2338,7 +2338,7 @@ fn api_agent_meta_for_new_and_resumed_sessions_and_keychain_failure() {
     let store = Arc::new(MemoryKeyStore::new());
     let secret_val = "sk-lume-meta-secret-42";
     store
-        .set(&conn.id, &SecretKey::new(secret_val.into()))
+        .set(&conn.key_account(), &SecretKey::new(secret_val.into()))
         .unwrap();
 
     // 1) New session sends _meta.lumeApi with key, baseUrl (no trailing slash),
@@ -2528,7 +2528,7 @@ fn logging_blocks_agent_client_protocol_at_any_rust_log_level() {
     let secret_val = "sk-never-reach-lume-logs-987654321";
     let store = Arc::new(MemoryKeyStore::new());
     store
-        .set(&conn.id, &SecretKey::new(secret_val.into()))
+        .set(&conn.key_account(), &SecretKey::new(secret_val.into()))
         .unwrap();
 
     let buf = SharedBuf::default();

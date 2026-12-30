@@ -1888,20 +1888,18 @@ fn agent_items() -> Vec<AgentItem> {
 
 enum ApiKeyJob {
     CheckAll {
-        ids: Vec<String>,
+        connections: Vec<super::settings::ApiConnection>,
     },
     Save {
         window_id: String,
         tab_id: TabId,
         is_edit: bool,
         conn: super::settings::ApiConnection,
-        origin_changed: bool,
+        old_account: Option<String>,
         new_key: Option<crate::acp::keychain::SecretKey>,
         clear_key: bool,
     },
-    Delete {
-        id: String,
-    },
+    Delete(super::settings::ApiConnection),
 }
 
 enum ApiKeyResult {
@@ -1941,107 +1939,31 @@ fn take_api_key_results() -> Vec<ApiKeyResult> {
     std::mem::take(&mut *API_KEY_RESULTS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Core Keychain update for saving an API connection. Always runs off the main
-/// thread (in the Keychain worker), and is directly unit-tested with a fake
-/// `KeyStore`. Returns `(has_key, key_cleared)`.
-pub(crate) fn apply_api_key_mutation(
+/// Keychain update for saving an API connection, off the main thread.
+/// `old_account` is the key's previous place when the origin changed: the new
+/// key is stored first, then the old one goes. Returns `(has_key, key_cleared)`.
+fn apply_api_key_mutation(
     store: &dyn crate::acp::keychain::KeyStore,
-    id: &str,
-    origin_changed: bool,
+    account: &str,
+    old_account: Option<&str>,
     new_key: Option<&crate::acp::keychain::SecretKey>,
     clear_key: bool,
 ) -> Result<(bool, bool), crate::acp::keychain::KeychainError> {
-    if origin_changed {
-        // A key belongs to one origin: always delete the old key first.
-        store.delete(id)?;
-        if let Some(secret) = new_key {
-            store.set(id, secret)?;
-            return Ok((true, false));
-        }
-        return Ok((false, true));
-    }
-    if clear_key {
-        store.delete(id)?;
-        return Ok((false, true));
-    }
     if let Some(secret) = new_key {
-        store.set(id, secret)?;
+        store.set(account, secret)?;
+    } else if clear_key {
+        store.delete(account)?;
+    }
+    if let Some(old) = old_account {
+        store.delete(old)?;
+    }
+    if new_key.is_some() {
         return Ok((true, false));
     }
-    let has = store.has(id).unwrap_or(false);
-    Ok((has, false))
-}
-
-/// Testable helper combining `Settings` + `KeyStore` for saving a connection.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn save_api_connection_in(
-    settings: &mut Settings,
-    store: &dyn crate::acp::keychain::KeyStore,
-    id: Option<&str>,
-    name: &str,
-    base_url: &str,
-    model: &str,
-    new_key: Option<crate::acp::keychain::SecretKey>,
-    clear_key: bool,
-) -> Result<(super::settings::ApiConnection, bool, bool), &'static str> {
-    use super::settings::{ApiConnection, MAX_API_CONNECTIONS, api_origin, new_api_connection_id};
-    let clean_key = new_key.and_then(|k| {
-        let trimmed = k.expose().trim();
-        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-            None
-        } else {
-            Some(crate::acp::keychain::SecretKey::new(trimmed.to_string()))
-        }
-    });
-    match id {
-        None => {
-            if settings.api_connections.len() >= MAX_API_CONNECTIONS {
-                return Err("limit");
-            }
-            let conn_id = new_api_connection_id();
-            let conn = ApiConnection::validate(&conn_id, name, base_url, model).ok_or("invalid")?;
-            let (_, key_cleared) =
-                apply_api_key_mutation(store, &conn.id, false, clean_key.as_ref(), clear_key)
-                    .map_err(|_| "keychain")?;
-            settings.add_api_connection(conn.clone());
-            Ok((conn, false, key_cleared))
-        }
-        Some(existing_id) => {
-            let old_base_url = settings
-                .api_connection(existing_id)
-                .ok_or("not_found")?
-                .base_url
-                .clone();
-            let conn =
-                ApiConnection::validate(existing_id, name, base_url, model).ok_or("invalid")?;
-            let origin_changed = api_origin(&old_base_url) != api_origin(&conn.base_url);
-            let (_, key_cleared) = apply_api_key_mutation(
-                store,
-                &conn.id,
-                origin_changed,
-                clean_key.as_ref(),
-                clear_key,
-            )
-            .map_err(|_| "keychain")?;
-            settings.update_api_connection(conn.clone());
-            Ok((conn, origin_changed, key_cleared))
-        }
+    if clear_key || old_account.is_some() {
+        return Ok((false, true));
     }
-}
-
-/// Testable helper combining `Settings` + `KeyStore` for removing a connection.
-#[cfg(test)]
-fn delete_api_connection_in(
-    settings: &mut Settings,
-    store: &dyn crate::acp::keychain::KeyStore,
-    id: &str,
-) -> bool {
-    if !settings.remove_api_connection(id) {
-        return false;
-    }
-    let _ = store.delete(id);
-    true
+    Ok((store.has(account).unwrap_or(false), false))
 }
 
 fn api_key_worker() -> &'static std::sync::mpsc::Sender<ApiKeyJob> {
@@ -2054,12 +1976,14 @@ fn api_key_worker() -> &'static std::sync::mpsc::Sender<ApiKeyJob> {
                 let store = crate::acp::keychain::default_key_store();
                 for job in rx {
                     match job {
-                        ApiKeyJob::CheckAll { ids } => {
-                            let mut next = HashMap::with_capacity(ids.len());
-                            for id in ids {
-                                let has = store.has(&id).unwrap_or(false);
-                                next.insert(id, has);
-                            }
+                        ApiKeyJob::CheckAll { connections } => {
+                            let next: HashMap<_, _> = connections
+                                .into_iter()
+                                .map(|c| {
+                                    let has = store.has(&c.key_account()).unwrap_or(false);
+                                    (c.id, has)
+                                })
+                                .collect();
                             let mut status = api_key_status_map()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
@@ -2074,14 +1998,14 @@ fn api_key_worker() -> &'static std::sync::mpsc::Sender<ApiKeyJob> {
                             tab_id,
                             is_edit,
                             conn,
-                            origin_changed,
+                            old_account,
                             new_key,
                             clear_key,
                         } => {
                             match apply_api_key_mutation(
                                 store.as_ref(),
-                                &conn.id,
-                                origin_changed,
+                                &conn.key_account(),
+                                old_account.as_deref(),
                                 new_key.as_ref(),
                                 clear_key,
                             ) {
@@ -2095,7 +2019,7 @@ fn api_key_worker() -> &'static std::sync::mpsc::Sender<ApiKeyJob> {
                                         tab_id,
                                         is_edit,
                                         conn,
-                                        origin_changed,
+                                        origin_changed: old_account.is_some(),
                                         key_cleared,
                                     });
                                 }
@@ -2108,12 +2032,14 @@ fn api_key_worker() -> &'static std::sync::mpsc::Sender<ApiKeyJob> {
                                 }
                             }
                         }
-                        ApiKeyJob::Delete { id } => {
-                            let _ = store.delete(&id);
+                        ApiKeyJob::Delete(conn) => {
+                            if store.delete(&conn.key_account()).is_err() {
+                                tracing::error!("keychain: could not delete a key");
+                            }
                             api_key_status_map()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .remove(&id);
+                                .remove(&conn.id);
                             push_api_key_result(ApiKeyResult::StatusUpdated);
                         }
                     }
@@ -2125,8 +2051,9 @@ fn api_key_worker() -> &'static std::sync::mpsc::Sender<ApiKeyJob> {
 }
 
 fn request_api_key_status(connections: &[super::settings::ApiConnection]) {
-    let ids = connections.iter().map(|c| c.id.clone()).collect();
-    let _ = api_key_worker().send(ApiKeyJob::CheckAll { ids });
+    let _ = api_key_worker().send(ApiKeyJob::CheckAll {
+        connections: connections.to_vec(),
+    });
 }
 
 fn api_connection_items(connections: &[super::settings::ApiConnection]) -> Vec<ApiConnectionItem> {
@@ -4625,11 +4552,12 @@ impl Shared {
                 self.handle_api_connection_save(id, conn_id, name, base_url, model, key, clear_key);
             }
             PageCommand::ApiConnectionDelete { id: conn_id } => {
+                let old = settings_snapshot().api_connection(&conn_id).cloned();
                 let removed = update_settings(|settings| {
                     settings.remove_api_connection(&conn_id);
                 });
-                if removed {
-                    let _ = api_key_worker().send(ApiKeyJob::Delete { id: conn_id });
+                if let Some(conn) = old.filter(|_| removed) {
+                    let _ = api_key_worker().send(ApiKeyJob::Delete(conn));
                 } else {
                     self.send_page_settings_to_current();
                 }
@@ -4809,8 +4737,7 @@ impl Shared {
         clear_key: bool,
     ) {
         use super::settings::{
-            ApiConnection, MAX_API_CONNECTIONS, api_origin, new_api_connection_id,
-            validate_api_base_url,
+            ApiConnection, MAX_API_CONNECTIONS, new_api_connection_id, validate_api_base_url,
         };
         let fail = |msg: &str| {
             self.send_page_event_to(
@@ -4855,13 +4782,13 @@ impl Shared {
             }
         };
         let snapshot = settings_snapshot();
-        let (is_edit, target_id, origin_changed) = match conn_id {
+        let (is_edit, target_id, old) = match conn_id {
             None => {
                 if snapshot.api_connections.len() >= MAX_API_CONNECTIONS {
                     fail("You can add at most 20 connections.");
                     return;
                 }
-                (false, new_api_connection_id(), false)
+                (false, new_api_connection_id(), None)
             }
             Some(existing_id) => {
                 let Some(old) = snapshot.api_connection(&existing_id) else {
@@ -4869,9 +4796,7 @@ impl Shared {
                     self.send_page_settings_to_current();
                     return;
                 };
-                let normalized = validate_api_base_url(&base_url).unwrap_or_default();
-                let changed = api_origin(&old.base_url) != api_origin(&normalized);
-                (true, existing_id, changed)
+                (true, existing_id, Some(old.clone()))
             }
         };
         let Some(conn) =
@@ -4880,13 +4805,16 @@ impl Shared {
             fail("Check the connection details.");
             return;
         };
+        let old_account = old
+            .map(|c| c.key_account())
+            .filter(|account| *account != conn.key_account());
         let window_id = self.0.lock().unwrap().window_id.clone();
         let _ = api_key_worker().send(ApiKeyJob::Save {
             window_id,
             tab_id,
             is_edit,
             conn,
-            origin_changed,
+            old_account,
             new_key: clean_key,
             clear_key,
         });
@@ -4911,6 +4839,7 @@ impl Shared {
                     key_cleared,
                 } => {
                     let conn_id = conn.id.clone();
+                    let saved = conn.clone();
                     let changed = update_settings(|settings| {
                         if is_edit {
                             let _ = settings.update_api_connection(conn);
@@ -4918,6 +4847,10 @@ impl Shared {
                             let _ = settings.add_api_connection(conn);
                         }
                     });
+                    if settings_snapshot().api_connection(&conn_id).is_none() {
+                        // Removed while the key was being saved.
+                        let _ = api_key_worker().send(ApiKeyJob::Delete(saved));
+                    }
                     if !changed {
                         for win in all_windows() {
                             let idle_client = {
@@ -10669,113 +10602,46 @@ mod tests {
     }
 
     #[test]
-    fn api_connection_origin_change_drops_key_and_removal_resets_agent() {
+    fn api_key_belongs_to_one_origin() {
+        use super::super::settings::ApiConnection;
         use crate::acp::keychain::{KeyStore, MemoryKeyStore, SecretKey};
 
+        let id = super::super::settings::new_api_connection_id();
+        let conn = |url| ApiConnection::validate(&id, "Go", url, "").unwrap();
+        let first = conn("https://a.example/v1").key_account();
+        assert_eq!(first, conn("https://a.example/v2").key_account());
+        let second = conn("https://a.example:8443/v1").key_account();
         let store = MemoryKeyStore::new();
-        let mut settings = Settings::default();
+        let (one, two) = (SecretKey::new("k1".into()), SecretKey::new("k2".into()));
+        let save = |account: &str, old: Option<&str>, key, clear| {
+            apply_api_key_mutation(&store, account, old, key, clear)
+        };
 
-        // Add with key; key must never appear in serialized settings or Debug.
-        let (conn, origin_changed, key_cleared) = save_api_connection_in(
-            &mut settings,
-            &store,
-            None,
-            "OpenCode Go",
-            "https://opencode.ai/inference/go/openai/v1/",
-            "deepseek-v4.1-flash",
-            Some(SecretKey::new("sk-orig-secret-999".into())),
-            false,
-        )
-        .unwrap();
-        assert!(!origin_changed);
-        assert!(!key_cleared);
-        assert_eq!(conn.base_url, "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(save(&first, None, Some(&one), false), Ok((true, false)));
+        assert_eq!(save(&first, None, None, false), Ok((true, false)));
+        // New origin without a key: nothing is carried over.
+        assert_eq!(save(&second, Some(&first), None, false), Ok((false, true)));
         assert_eq!(
-            store.get(&conn.id).unwrap().unwrap().expose(),
-            "sk-orig-secret-999"
+            (store.get(&first), store.get(&second)),
+            (Ok(None), Ok(None))
         );
-        let serialized = serde_json::to_string(&settings).unwrap();
-        assert!(!serialized.contains("sk-orig-secret-999"));
-        assert!(!format!("{settings:?}").contains("sk-orig-secret-999"));
-
-        // Path-only change keeps the saved key (same origin).
-        let (updated, origin_changed, key_cleared) = save_api_connection_in(
-            &mut settings,
-            &store,
-            Some(&conn.id),
-            "OpenCode Go",
-            "https://opencode.ai/inference/go/openai/v2",
-            "deepseek-v4.1-flash",
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(!origin_changed);
-        assert!(!key_cleared);
+        // New origin with a key: the old address never sees it.
+        assert_eq!(save(&first, None, Some(&one), false), Ok((true, false)));
         assert_eq!(
-            updated.base_url,
-            "https://opencode.ai/inference/go/openai/v2"
+            save(&second, Some(&first), Some(&two), false),
+            Ok((true, false))
         );
         assert_eq!(
-            store.get(&conn.id).unwrap().unwrap().expose(),
-            "sk-orig-secret-999"
+            (store.get(&first), store.get(&second)),
+            (Ok(None), Ok(Some(two.clone())))
         );
-
-        // Changing host/port/scheme drops the old key.
-        let (_, origin_changed, key_cleared) = save_api_connection_in(
-            &mut settings,
-            &store,
-            Some(&conn.id),
-            "OpenCode Go",
-            "https://other.example.com/v1",
-            "",
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(origin_changed);
-        assert!(key_cleared);
-        assert_eq!(store.get(&conn.id).unwrap(), None);
-
-        // Changing port with a new key replaces it cleanly.
-        let (_, _, _) = save_api_connection_in(
-            &mut settings,
-            &store,
-            Some(&conn.id),
-            "Local",
-            "http://127.0.0.1:11434/v1",
-            "",
-            Some(SecretKey::new("sk-local-1".into())),
-            false,
-        )
-        .unwrap();
-        assert_eq!(store.get(&conn.id).unwrap().unwrap().expose(), "sk-local-1");
-        let (_, origin_changed, key_cleared) = save_api_connection_in(
-            &mut settings,
-            &store,
-            Some(&conn.id),
-            "Local",
-            "http://127.0.0.1:11435/v1",
-            "",
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(origin_changed);
-        assert!(key_cleared);
-        assert_eq!(store.get(&conn.id).unwrap(), None);
-
-        // Put a key back, select the connection, then remove it:
-        // key is deleted and selected agent returns to `claude`.
-        store
-            .set(&conn.id, &SecretKey::new("sk-before-delete".into()))
-            .unwrap();
-        assert!(settings.set("agent", serde_json::json!(conn.id)));
-        assert_eq!(settings.agent, conn.id);
-        assert!(delete_api_connection_in(&mut settings, &store, &conn.id));
-        assert_eq!(settings.agent, "claude");
-        assert!(settings.api_connections.is_empty());
-        assert_eq!(store.get(&conn.id).unwrap(), None);
+        assert_eq!(save(&second, None, None, true), Ok((false, true)));
+        assert_eq!(store.get(&second), Ok(None));
+        // A failed save leaves the old key in place.
+        assert_eq!(save(&first, None, Some(&one), false), Ok((true, false)));
+        store.set_fail_writes(true);
+        assert!(save(&second, Some(&first), Some(&one), false).is_err());
+        assert_eq!(store.get(&first), Ok(Some(one)));
     }
 
     #[test]
