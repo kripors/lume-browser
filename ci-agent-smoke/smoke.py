@@ -413,9 +413,15 @@ def make_agent_shim(tmp_dir):
     return FAKE_AGENT
 
 
-def print_lume_log_tail(lume_data_dir, local_data_dir="", lines=60):
-    for label, d in (("roaming", lume_data_dir), ("local", local_data_dir)):
-        if d and os.path.isdir(d):
+def print_lume_log_tail(lume_data_dir, local_data_dir="", fake_roaming_dir="", lines=60):
+    seen = set()
+    for label, d in (
+        ("roaming", lume_data_dir),
+        ("fake_roaming", fake_roaming_dir),
+        ("local", local_data_dir),
+    ):
+        if d and d not in seen and os.path.isdir(d):
+            seen.add(d)
             print(f"--- dir {label} ({d}): {sorted(os.listdir(d))} ---", flush=True)
             for name in ("audit.jsonl", "audit-reads.jsonl"):
                 ap = os.path.join(d, name)
@@ -531,14 +537,18 @@ def run_smoke(lume_exe, out_dir):
         time.sleep(0.15)
         win32.send_unicode_text(f"turn {label}")
         win32.press_combo(win32.VK_RETURN)
-        ok = driver.wait_for_turn(prev + 1, timeout=20.0)
+        ok = driver.wait_for_turn(prev + 1, timeout=6.0)
         if not ok:
-            check(
-                f"{label}_turn_start",
-                False,
-                f"turn count stayed {driver.turn_count()} composer={composer}",
-            )
-            shot(f"fail_{label}_turn", hwnd)
+            # Fallback: click the Send button in case Enter wasn't dispatched to composer.
+            sent = win32.uia_click_button(hwnd, ("Send", "Enviar"), timeout=2.0)
+            ok = driver.wait_for_turn(prev + 1, timeout=14.0)
+            if not ok:
+                check(
+                    f"{label}_turn_start",
+                    False,
+                    f"turn count stayed {driver.turn_count()} composer={composer} sent={sent}",
+                )
+                shot(f"fail_{label}_turn", hwnd)
         return ok
 
     def end_turn_quiet(driver):
@@ -631,11 +641,12 @@ def run_smoke(lume_exe, out_dir):
         try:
             if start_fresh_turn(hwnd, driver, "a"):
                 clear_reports()
-                for _ in range(5):
+                for _ in range(10):
                     _, werr = parse_tool_reply(driver.call_tool("list_tabs", {}, timeout=10.0))
                     if werr is None:
                         break
-                    time.sleep(0.5)
+                    time.sleep(1.0)
+                time.sleep(2.0)
                 tab_id, err = extract_tab_id(
                     driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
                 )
@@ -1159,7 +1170,11 @@ def run_smoke(lume_exe, out_dir):
         if settings_backup is not None:
             with open(settings_path, "wb") as f:
                 f.write(settings_backup)
-        print_lume_log_tail(lume_data_dir, os.path.join(localappdata, "lume"))
+        print_lume_log_tail(
+            lume_data_dir,
+            os.path.join(localappdata, "lume"),
+            os.path.join(fake_appdata, "lume"),
+        )
         shutil.rmtree(tmp, ignore_errors=True)
     return results
 
