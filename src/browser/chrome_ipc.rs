@@ -68,6 +68,34 @@ pub enum ChromeCommand {
     ToggleTabLayout,
     /// Star button click or ⌘D: add or remove the active page's bookmark.
     ToggleBookmark,
+    /// Show or hide the bookmarks bar (⌘⇧B).
+    ToggleBookmarksBar,
+    /// Expand or collapse the Bookmarks list in the side layout.
+    SetBookmarksSideOpen {
+        open: bool,
+    },
+    /// Open the Bookmarks manager section (⌘⌥B).
+    OpenBookmarks,
+    /// Open a bookmark by library id (host looks up and validates URL).
+    BookmarkOpen {
+        id: i64,
+        new_tab: bool,
+    },
+    /// Open a native menu showing a bookmark folder's contents.
+    BookmarkFolderMenu {
+        id: i64,
+        rect: [f64; 4],
+    },
+    /// Open a native menu showing overflowed root bookmarks.
+    BookmarkOverflowMenu {
+        ids: Vec<i64>,
+        rect: [f64; 4],
+    },
+    /// Open a native right-click menu for a bookmark or folder.
+    BookmarkContextMenu {
+        id: i64,
+        rect: [f64; 4],
+    },
     OpenHistory,
     OpenDownloads,
     OpenSettings,
@@ -98,6 +126,14 @@ pub struct TabInfo {
 pub struct ShortcutRow {
     pub glyph: String,
     pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkBarItem {
+    pub id: i64,
+    pub title: String,
+    pub is_folder: bool,
+    pub icon: Option<String>,
 }
 
 /// Host -> chrome events, pushed via `evaluate_script`.
@@ -191,6 +227,15 @@ pub enum ChromeEvent {
         visible: bool,
         bookmarked: bool,
     },
+    /// Bookmarks bar visibility and root items (no URLs sent to the UI).
+    Bookmarks {
+        visible: bool,
+        items: Vec<BookmarkBarItem>,
+    },
+    /// Whether the collapsible Bookmarks list in the side layout is open.
+    BookmarksSideOpen {
+        open: bool,
+    },
     /// Interface color theme and new-tab wallpaper (panel/chrome/page).
     Appearance {
         color_theme: String,
@@ -270,6 +315,46 @@ mod tests {
                 text: "rust".into()
             })
         );
+        assert_eq!(
+            parse_command(r#"{"type":"bookmark_open","id":7,"new_tab":true}"#),
+            Some(ChromeCommand::BookmarkOpen {
+                id: 7,
+                new_tab: true
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"bookmark_folder_menu","id":3,"rect":[1,2,3,4]}"#),
+            Some(ChromeCommand::BookmarkFolderMenu {
+                id: 3,
+                rect: [1.0, 2.0, 3.0, 4.0]
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"bookmark_overflow_menu","ids":[4,5],"rect":[1,2,3,4]}"#),
+            Some(ChromeCommand::BookmarkOverflowMenu {
+                ids: vec![4, 5],
+                rect: [1.0, 2.0, 3.0, 4.0]
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"bookmark_context_menu","id":9,"rect":[1,2,0,0]}"#),
+            Some(ChromeCommand::BookmarkContextMenu {
+                id: 9,
+                rect: [1.0, 2.0, 0.0, 0.0]
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"toggle_bookmarks_bar"}"#),
+            Some(ChromeCommand::ToggleBookmarksBar)
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"set_bookmarks_side_open","open":true}"#),
+            Some(ChromeCommand::SetBookmarksSideOpen { open: true })
+        );
+        assert_eq!(
+            parse_command(r#"{"type":"open_bookmarks"}"#),
+            Some(ChromeCommand::OpenBookmarks)
+        );
     }
 
     #[test]
@@ -310,6 +395,22 @@ mod tests {
             json,
             r#"{"type":"bookmark_state","visible":true,"bookmarked":false}"#
         );
+        let json = serde_json::to_string(&ChromeEvent::Bookmarks {
+            visible: true,
+            items: vec![BookmarkBarItem {
+                id: 1,
+                title: "Rust".into(),
+                is_folder: false,
+                icon: Some("https://rust-lang.org/favicon.ico".into()),
+            }],
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"bookmarks","visible":true,"items":[{"id":1,"title":"Rust","is_folder":false,"icon":"https://rust-lang.org/favicon.ico"}]}"#
+        );
+        let json = serde_json::to_string(&ChromeEvent::BookmarksSideOpen { open: true }).unwrap();
+        assert_eq!(json, r#"{"type":"bookmarks_side_open","open":true}"#);
         let json = serde_json::to_string(&ChromeEvent::Suggestions {
             id: 4,
             items: vec![super::super::suggest::SuggestionItem {

@@ -74,6 +74,14 @@
       </button>
     </div>
   </div>
+  <div id="bookmarks-bar" role="toolbar" aria-label="Bookmarks bar" hidden>
+    <button type="button" id="bookmarks-side-toggle" aria-expanded="false" aria-controls="bookmarks-list">
+      <svg class="bm-chevron" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="bm-side-label">Bookmarks</span>
+    </button>
+    <div id="bookmarks-list"></div>
+    <button class="icon-btn bm-overflow" id="bookmarks-overflow-btn" hidden aria-label="More bookmarks" aria-haspopup="menu" title="More bookmarks">»</button>
+  </div>
   <div id="progress" hidden><div id="progress-fill"></div></div>
   <div id="suggestions" role="listbox" aria-label="Suggestions" hidden></div>
   <div id="cheat-sheet" hidden>
