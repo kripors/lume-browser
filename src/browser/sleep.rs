@@ -8,29 +8,6 @@ use std::time::{Duration, Instant};
 
 use super::tabs::{TabId, TabState};
 
-/// Default 10-minute inactivity timeout (Settings::sleep_minutes default).
-#[allow(dead_code)]
-pub const SLEEP_AFTER: Duration = Duration::from_secs(600);
-
-/// Default threshold helper kept for older callers/tests.
-#[allow(dead_code)]
-pub fn sleep_threshold() -> Duration {
-    threshold_from_env(
-        std::env::var("LUME_SLEEP_AFTER_SECS").ok().as_deref(),
-        cfg!(debug_assertions),
-    )
-}
-
-#[allow(dead_code)]
-fn threshold_from_env(raw: Option<&str>, debug: bool) -> Duration {
-    if !debug {
-        return SLEEP_AFTER;
-    }
-    raw.and_then(|s| s.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(SLEEP_AFTER)
-}
-
 /// Threshold from the `sleep_minutes` setting. 0 means never (`None`). The
 /// debug-only env variable still wins when it holds a valid number.
 pub fn sleep_threshold_for(minutes: i64, raw_env: Option<&str>, debug: bool) -> Option<Duration> {
@@ -71,18 +48,18 @@ pub struct SleepProbe {
     pub scroll_y: f64,
 }
 
-/// Pure predicate with injected clock: inactive >= threshold, not the active
-/// tab, and a clean probe. Probe absent/failed (None) => ineligible.
-#[allow(dead_code)]
-pub fn is_sleep_eligible(
+#[cfg(test)]
+fn is_sleep_eligible(
     tab: &TabState,
     active: Option<TabId>,
     probe: Option<&SleepProbe>,
     now: Instant,
 ) -> bool {
-    is_sleep_eligible_with(tab, active, probe, now, sleep_threshold())
+    is_sleep_eligible_with(tab, active, probe, now, Duration::from_secs(600))
 }
 
+/// Pure predicate with injected clock: inactive >= threshold, not the active
+/// tab, and a clean probe. Probe absent/failed (None) => ineligible.
 pub fn is_sleep_eligible_with(
     tab: &TabState,
     active: Option<TabId>,
@@ -198,15 +175,6 @@ mod tests {
         // already sleeping
         tab.mark_sleeping();
         assert!(!is_sleep_eligible(&tab, Some(TabId(1)), Some(&clean), now));
-    }
-
-    #[test]
-    fn threshold_env_debug_only() {
-        assert_eq!(threshold_from_env(Some("5"), true), Duration::from_secs(5));
-        assert_eq!(threshold_from_env(Some("5"), false), SLEEP_AFTER);
-        assert_eq!(threshold_from_env(Some("junk"), true), SLEEP_AFTER);
-        assert_eq!(threshold_from_env(None, true), SLEEP_AFTER);
-        assert_eq!(SLEEP_AFTER, Duration::from_secs(600));
     }
 
     #[test]

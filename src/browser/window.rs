@@ -136,9 +136,8 @@ pub fn frame_color_for(
     }
 }
 
-/// Default `lume` color theme frame color (kept for tests and defaults).
-#[allow(dead_code)]
-pub fn frame_color(kind: WindowKind, theme: tao::window::Theme) -> (u8, u8, u8, u8) {
+#[cfg(test)]
+fn frame_color(kind: WindowKind, theme: tao::window::Theme) -> (u8, u8, u8, u8) {
     frame_color_for(kind, "lume", theme)
 }
 
@@ -1043,6 +1042,10 @@ impl State {
         effective_layout(self.tab_layout, self.size)
     }
 
+    fn chrome_expanded(&self) -> bool {
+        self.cheat_open || self.suggest.is_open()
+    }
+
     /// The user's own blank tab in front, if any. A page's popup starts
     /// blank too, but belongs to that page.
     fn home_tab(&self) -> Option<TabId> {
@@ -1207,6 +1210,7 @@ struct State {
     model: TabModel,
     pages: HashMap<TabId, PageRuntime>,
     cheat_open: bool,
+    suggest: super::suggest::SuggestState,
     external_access: bool,
     address_focused: bool,
     close_requested: bool,
@@ -1425,6 +1429,7 @@ struct SettingsChanges {
     sleep: bool,
     downloads: bool,
     reopen: bool,
+    autoplay: bool,
 }
 
 impl SettingsChanges {
@@ -1439,6 +1444,7 @@ impl SettingsChanges {
             || self.sleep
             || self.downloads
             || self.reopen
+            || self.autoplay
     }
 }
 
@@ -1456,6 +1462,7 @@ fn diff_settings(old: &Settings, new: &Settings) -> SettingsChanges {
         downloads: old.download_dir != new.download_dir
             || old.ask_where_to_save != new.ask_where_to_save,
         reopen: old.reopen_tabs != new.reopen_tabs,
+        autoplay: old.block_autoplay != new.block_autoplay,
     }
 }
 
@@ -2151,6 +2158,7 @@ impl Shared {
             model: TabModel::new(),
             pages: HashMap::new(),
             cheat_open: false,
+            suggest: super::suggest::SuggestState::new(),
             external_access: false,
             address_focused: false,
             close_requested: false,
@@ -2988,6 +2996,7 @@ impl Shared {
     /// `url` is only noted, not loaded: the webview of an extension page
     /// must know from the start.
     fn spawn_user_tab(&self, focus_address: bool, url: &str) -> Option<TabId> {
+        self.close_suggestions();
         let (window, size, id) = {
             let mut state = self.0.lock().unwrap();
             let id = state.model.open();
@@ -3256,15 +3265,13 @@ impl Shared {
                     config
                 }
             };
-            {
+            let block_autoplay = settings_snapshot().block_autoplay;
+            if block_autoplay {
                 use objc2_web_kit::WKAudiovisualMediaTypes;
-                let media = if settings_snapshot().block_autoplay {
-                    WKAudiovisualMediaTypes::Audio
-                } else {
-                    WKAudiovisualMediaTypes::None
-                };
                 unsafe {
-                    config.setMediaTypesRequiringUserActionForPlayback(media);
+                    config.setMediaTypesRequiringUserActionForPlayback(
+                        WKAudiovisualMediaTypes::Audio,
+                    );
                 }
             }
             // A tab that wakes up has no entry yet.
@@ -3275,7 +3282,10 @@ impl Shared {
                 .entry(id)
                 .or_default()
                 .extensions = unsafe { config.webExtensionController() }.is_some();
-            builder.with_webview_configuration(config)
+            // wry's own autoplay switch would reset the line above.
+            builder
+                .with_webview_configuration(config)
+                .with_autoplay(!block_autoplay)
         };
         let builder = if blank {
             builder.with_html(translate_page(
@@ -4375,7 +4385,7 @@ impl Shared {
             };
             let layout = state.effective_layout();
             if let Some(chrome) = &state.chrome {
-                let bounds = if state.cheat_open {
+                let bounds = if state.chrome_expanded() {
                     full_bounds(state.size)
                 } else {
                     chrome_bounds(state.size, layout)
@@ -4430,9 +4440,9 @@ impl Shared {
                     lume_wv,
                 )
             };
+            // The toolbar stays clear: the window behind it has the color.
             if let Some(wv) = &chrome_wv {
                 apply_interface_appearance(wv, &settings.theme);
-                set_webview_background(wv, frame);
             }
             if let Some(wv) = &panel_wv {
                 apply_interface_appearance(wv, &settings.theme);
@@ -4456,7 +4466,7 @@ impl Shared {
             let frame = frame_color_for(kind, &settings.color_theme, effective);
             let state = self.0.lock().unwrap();
             if let Some(chrome) = &state.chrome {
-                let _ = chrome.set_background_color(frame);
+                let _ = chrome.set_background_color((0, 0, 0, 0));
             }
             if let Some(panel) = &state.panel {
                 let _ = panel.set_background_color(frame);
@@ -4703,6 +4713,7 @@ impl Shared {
     }
 
     fn activate_tab(&self, id: TabId) {
+        self.close_suggestions();
         // Focus loss: capture the outgoing tab's scroll position (D-14).
         if let Some(prev) = self.active_id().filter(|p| *p != id) {
             self.with_page(prev, |view| {
@@ -4977,6 +4988,7 @@ impl Shared {
     }
 
     fn navigate(&self, input: &str) {
+        self.close_suggestions();
         let Some(id) = self.active_id() else { return };
         self.take_over(id);
         let engine = settings_snapshot().search_engine;
@@ -5620,6 +5632,8 @@ impl Shared {
                 return;
             }
             state.cheat_open = true;
+            state.suggest.close();
+            state.suggest.set_open(false);
             state.size
         };
         {
@@ -5672,6 +5686,63 @@ impl Shared {
 
     fn focus_address_js(&self) {
         self.focus_chrome_js("window.__lume_focus_address && window.__lume_focus_address()");
+    }
+
+    // ---- address-bar suggestions ----
+
+    fn handle_suggest(&self, id: u64, text: String) {
+        let dispatched = {
+            let mut state = self.0.lock().unwrap();
+            if state.cheat_open {
+                state.suggest.close();
+                false
+            } else {
+                let private = state.kind == WindowKind::Private;
+                let active = state.model.active_tab().map(|t| t.id);
+                let tabs = super::suggest::tab_candidates(state.model.tabs(), active);
+                state
+                    .suggest
+                    .request(id, text, private, tabs, Arc::new(wake_loop))
+            }
+        };
+        if !dispatched {
+            self.set_suggest_open(false);
+        }
+    }
+
+    fn set_suggest_open(&self, open: bool) {
+        let mut state = self.0.lock().unwrap();
+        let next = open && !state.cheat_open;
+        if !state.suggest.set_open(next) {
+            return;
+        }
+        if !state.cheat_open
+            && let Some(chrome) = &state.chrome
+        {
+            let bounds = if next {
+                full_bounds(state.size)
+            } else {
+                chrome_bounds(state.size, state.effective_layout())
+            };
+            let _ = chrome.set_bounds(bounds);
+        }
+    }
+
+    fn close_suggestions(&self) {
+        self.0.lock().unwrap().suggest.close();
+        self.set_suggest_open(false);
+    }
+
+    fn poll_suggestions(&self) {
+        let ready = {
+            let mut state = self.0.lock().unwrap();
+            let allow = state.address_focused && !state.cheat_open;
+            state.suggest.take_ready(allow)
+        };
+        if let Some((id, items)) = ready {
+            self.set_suggest_open(!items.is_empty());
+            self.emit(&ChromeEvent::Suggestions { id, items });
+        }
     }
 
     // ---- agent panel ----
@@ -7570,6 +7641,9 @@ impl Shared {
             ChromeCommand::CloseShortcuts => self.close_cheat_sheet(),
             ChromeCommand::AddressFocusChanged { focused } => {
                 self.0.lock().unwrap().address_focused = focused;
+                if !focused {
+                    self.close_suggestions();
+                }
             }
             ChromeCommand::DragWindow => self.drag_window(),
             ChromeCommand::TitlebarDoubleClick => self.titlebar_double_click(),
@@ -7578,6 +7652,7 @@ impl Shared {
             ChromeCommand::OpenHistory => self.open_page_section(Section::History),
             ChromeCommand::OpenDownloads => self.open_page_section(Section::Downloads),
             ChromeCommand::OpenSettings => self.open_page_section(Section::Settings),
+            ChromeCommand::Suggest { id, text } => self.handle_suggest(id, text),
         }
     }
 
@@ -8172,6 +8247,7 @@ impl Shared {
             self.run_downloads();
         }
         self.poll_lume_page();
+        self.poll_suggestions();
         self.run_driver_commands();
         #[cfg(debug_assertions)]
         if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {
@@ -8811,7 +8887,7 @@ impl BrowserWindow {
             WebViewBuilder::new()
                 .with_custom_protocol("lume".into(), chrome_protocol)
                 .with_url(chrome_url(kind, initial_layout))
-                .with_background_color(bg)
+                .with_transparent(true)
                 .with_ipc_handler(move |request: Request<String>| {
                     if let Some(cmd) = parse_command(request.body()) {
                         ipc.handle_command(cmd);
@@ -8820,11 +8896,11 @@ impl BrowserWindow {
             &window,
             chrome_bounds(size, initial_layout),
         )?;
+        let _ = chrome.set_background_color((0, 0, 0, 0));
         #[cfg(target_os = "macos")]
         {
             use wry::WebViewExtMacOS;
             apply_interface_appearance(&chrome.webview(), &settings.theme);
-            set_webview_background(&chrome.webview(), bg);
         }
         shared.0.lock().unwrap().chrome = Some(chrome);
         shared.emit(&ChromeEvent::WindowKindChanged {
@@ -8928,7 +9004,7 @@ impl BrowserWindow {
             state.size = size;
             let layout = state.effective_layout();
             if let Some(chrome) = &state.chrome {
-                let bounds = if state.cheat_open {
+                let bounds = if state.chrome_expanded() {
                     full_bounds(size)
                 } else {
                     chrome_bounds(size, layout)
@@ -9937,6 +10013,7 @@ mod tests {
             ("downloads", |s| s.ask_where_to_save = true),
             ("downloads", |s| s.download_dir = "/tmp".into()),
             ("reopen", |s| s.reopen_tabs = false),
+            ("autoplay", |s| s.block_autoplay = true),
         ];
         for (field, change) in cases {
             let mut next = base.clone();
@@ -9953,6 +10030,7 @@ mod tests {
                 ("sleep", diff.sleep),
                 ("downloads", diff.downloads),
                 ("reopen", diff.reopen),
+                ("autoplay", diff.autoplay),
             ];
             for (name, set) in flags {
                 assert_eq!(set, name == field, "field {field} changed; {name} flag");

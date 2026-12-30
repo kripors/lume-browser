@@ -15,8 +15,8 @@ use objc2::runtime::{AnyClass, AnyObject, Imp, NSObject, NSObjectProtocol, Proto
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{NSModalResponseOK, NSSavePanel, NSWindow, NSWorkspace};
 use objc2_foundation::{
-    NSArray, NSData, NSError, NSProgressReporting, NSRunLoop, NSString, NSTimer, NSURL,
-    NSURLResponse,
+    NSArray, NSData, NSError, NSFileManager, NSProgressReporting, NSRunLoop, NSString, NSTimer,
+    NSURL, NSURLResponse,
 };
 use objc2_web_kit::{WKDownload, WKDownloadDelegate, WKWebView};
 
@@ -354,6 +354,7 @@ fn show_save_panel(
             && let Some(url) = panel_keep.URL()
             && let Some(path) = url.path().map(|p| PathBuf::from(p.to_string()))
             && let Some(path) = sanitize_panel_path(&path)
+            && make_room(&path)
         {
             finish_accept(&download, path, &answer, origin);
             return;
@@ -362,6 +363,19 @@ fn show_save_panel(
         answer.call((null_mut(),));
     });
     panel.beginSheetModalForWindow_completionHandler(window, &handler);
+}
+
+/// WebKit refuses to write over a file. The user already agreed to replace
+/// this one; the Trash keeps it in case the download fails.
+fn make_room(path: &Path) -> bool {
+    if path.symlink_metadata().is_err() {
+        return true;
+    }
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .inspect_err(|e| tracing::warn!("file not replaced: {e}"))
+        .is_ok()
 }
 
 fn sanitize_panel_path(path: &Path) -> Option<PathBuf> {

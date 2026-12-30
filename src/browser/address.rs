@@ -58,9 +58,8 @@ pub fn resolve_input_with(input: &str, engine: &str) -> String {
     search_url(input, engine)
 }
 
-/// Default search engine (Google), kept for callers without settings.
-#[allow(dead_code)]
-pub fn resolve_input(input: &str) -> String {
+#[cfg(test)]
+fn resolve_input(input: &str) -> String {
     resolve_input_with(input, "google")
 }
 

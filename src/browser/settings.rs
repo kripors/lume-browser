@@ -1,7 +1,7 @@
 //! User settings, stored as one JSON object. Each key is validated on its
 //! own, so a broken value never takes the other settings down with it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use url::{Host, Url};
@@ -280,10 +280,6 @@ pub fn load_or_migrate(
     settings
 }
 
-fn legacy_paths(dir: &Path) -> (PathBuf, PathBuf) {
-    (dir.join("layout.txt"), dir.join("adblock").join("off.txt"))
-}
-
 /// Write a temporary file next to the target, then rename it over the target.
 pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -488,6 +484,10 @@ mod tests {
             assert_eq!(site(bad), None, "input={bad}");
         }
     }
+    fn legacy_paths(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        (dir.join("layout.txt"), dir.join("adblock").join("off.txt"))
+    }
+
     #[test]
     fn old_layout_and_adblock_files_move_into_settings_once() {
         let dir = std::env::temp_dir().join(format!("lume-settings-mig-{}", uuid::Uuid::new_v4()));
