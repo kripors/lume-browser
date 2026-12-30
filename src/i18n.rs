@@ -481,6 +481,14 @@ const PT: &[(&str, &str)] = &[
     ("Let {agent} delete?", "Deixar {agent} excluir?"),
     ("Let {agent} send this?", "Deixar {agent} enviar isto?"),
     (
+        "Let {agent} download this file?",
+        "Deixar {agent} baixar este arquivo?",
+    ),
+    (
+        "{agent} wants to download “{file}” from “{title}” ({host}).",
+        "{agent} quer baixar “{file}” de “{title}” ({host}).",
+    ),
+    (
         "{agent} wants to open a sleeping tab: “{title}”{host}.",
         "{agent} quer abrir uma aba suspensa: “{title}”{host}.",
     ),

@@ -8,6 +8,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
@@ -20,6 +22,12 @@ use objc2_foundation::{
 };
 use objc2_web_kit::{WKDownload, WKDownloadDelegate, WKWebView};
 
+use super::audit::{AuditRecord, AuditStream, Phase};
+use super::bridge::{
+    AuditDecision, BridgeError, ConversationHub, ConversationId, DownloadAsk, next_audit_call_id,
+    now_epoch_ms,
+};
+use super::tabs::TabId;
 use crate::i18n::tr;
 
 pub const MENU_PREFIX: &str = "lume-dl-";
@@ -37,6 +45,49 @@ pub struct Origin {
     pub private: bool,
     pub agent: bool,
 }
+
+/// The conversation that caused an agent download, snapshotted at claim.
+#[derive(Clone)]
+pub struct AgentDownload {
+    pub hub: ConversationHub,
+    /// None: no live conversation (external agent, ended, no panel, wrong window).
+    pub conversation: Option<ConversationId>,
+    pub turn: u64,
+    pub tab: TabId,
+    pub title: String,
+    pub agent: String,
+}
+
+/// WebKit's pending decision for one file, fixed when its response arrived.
+struct Offer {
+    name: String,
+    host: String,
+    answer: Answer,
+}
+
+/// Audit metadata kept on the main thread while the gate waits elsewhere.
+#[derive(Clone)]
+struct AuditInfo {
+    hub: ConversationHub,
+    tab: TabId,
+    title: String,
+    host: String,
+    file_name: String,
+    agent: String,
+    call_id: u64,
+}
+
+struct Pending {
+    ask_id: u64,
+    conversation: ConversationId,
+    turn: u64,
+    pause_epoch: u64,
+    info: AuditInfo,
+}
+
+type AskResult = Result<AuditDecision, (BridgeError, AuditDecision)>;
+static NEXT_ASK: AtomicU64 = AtomicU64::new(1);
+static RESULTS: Mutex<Vec<(u64, AskResult)>> = Mutex::new(Vec::new());
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
@@ -65,7 +116,10 @@ struct Entry {
     download: Retained<WKDownload>,
     webview: Retained<WKWebView>,
     origin: Option<Origin>,
-    offer: Option<(String, Answer)>,
+    /// Approval context for an agent download, taken when the ask starts.
+    agent: Option<AgentDownload>,
+    pending: Option<Pending>,
+    offer: Option<Offer>,
     path: PathBuf,
     state: State,
 }
@@ -73,8 +127,8 @@ struct Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         // WebKit throws if a question is dropped without an answer.
-        if let Some((_, answer)) = self.offer.take() {
-            answer.call((null_mut(),));
+        if let Some(offer) = self.offer.take() {
+            offer.answer.call((null_mut(),));
         }
     }
 }
@@ -98,14 +152,31 @@ define_class!(
         fn decide(
             &self,
             download: &WKDownload,
-            _response: &NSURLResponse,
+            response: &NSURLResponse,
             name: &NSString,
             answer: &DynBlock<dyn Fn(*mut NSURL)>,
         ) {
-            let mut offer = Some((name.to_string(), answer.copy()));
-            with_entry(download, |e| e.offer = offer.take());
-            if let Some((_, answer)) = offer {
-                answer.call((null_mut(),));
+            let host = response
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| super::bridge::card_host(&s.to_string()))
+                .unwrap_or_default();
+            let mut offer = Some(Offer {
+                name: safe_name(&name.to_string()),
+                host,
+                answer: answer.copy(),
+            });
+            let accepted = with_entry(download, |e| {
+                if e.state == State::Waiting && e.offer.is_none() {
+                    e.offer = offer.take();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if !accepted && let Some(offer) = offer {
+                offer.answer.call((null_mut(),));
             }
         }
 
@@ -196,6 +267,8 @@ fn begin(webview: &WKWebView, download: &WKDownload) {
             download: download.retain(),
             webview: webview.retain(),
             origin: None,
+            agent: None,
+            pending: None,
             offer: None,
             path: PathBuf::new(),
             state: State::Waiting,
@@ -217,74 +290,369 @@ pub fn unclaimed() -> Vec<Retained<WKWebView>> {
 }
 
 pub fn claim(webview: &WKWebView, origin: Origin) {
+    claim_with_agent(webview, origin, None);
+}
+
+pub fn claim_with_agent(webview: &WKWebView, origin: Origin, agent: Option<AgentDownload>) {
     LIST.with_borrow_mut(|list| {
         for e in list.iter_mut() {
             if e.origin.is_none() && std::ptr::eq(&*e.webview, webview) {
                 e.origin = Some(origin);
+                e.agent = agent.clone();
             }
         }
     });
 }
 
-/// Answer every download that is ready. Called from the window's poll.
+fn discard(entries: Vec<Entry>) {
+    for e in entries {
+        if e.offer.is_none() && e.state == State::Waiting {
+            unsafe { e.download.cancel(None) };
+        }
+        drop(e);
+    }
+}
+
+fn audit_record(
+    info: &AuditInfo,
+    phase: Phase,
+    decision: AuditDecision,
+    outcome: &str,
+    error_code: &str,
+) -> AuditRecord {
+    AuditRecord {
+        time_ms: now_epoch_ms(),
+        call_id: info.call_id,
+        phase,
+        agent: info.agent.clone(),
+        session_kind: "launched".into(),
+        tab_id: info.tab.0,
+        tab_title: info.title.clone(),
+        host: info.host.clone(),
+        action: "download".into(),
+        target: info.file_name.clone(),
+        decision: decision.as_str().into(),
+        outcome: outcome.into(),
+        error_code: error_code.into(),
+    }
+}
+
+fn audit_start(info: &AuditInfo, decision: AuditDecision) -> bool {
+    let record = audit_record(info, Phase::Start, decision, "", "");
+    info.hub.audit_append_to(AuditStream::Changing, &record)
+}
+
+fn audit_allowed_end(info: &AuditInfo, decision: AuditDecision, ok: bool) {
+    let (outcome, error) = if ok {
+        ("ok", "")
+    } else {
+        ("failed", "download_failed")
+    };
+    let record = audit_record(info, Phase::End, decision, outcome, error);
+    info.hub.audit_append_to(AuditStream::Changing, &record);
+}
+
+fn audit_refusal(info: &AuditInfo, decision: AuditDecision, error: Option<&BridgeError>) {
+    let stream = if decision == AuditDecision::Denied {
+        AuditStream::Changing
+    } else {
+        AuditStream::Other
+    };
+    let code = error.map_or("", |e| e.code.as_str());
+    let record = audit_record(info, Phase::End, decision, "failed", code);
+    info.hub.audit_append_to(stream, &record);
+}
+
+fn running_count() -> usize {
+    LIST.with_borrow(|list| list.iter().filter(|e| e.state == State::Running).count())
+}
+
+/// Answer every download that is ready and apply finished approval answers.
+/// Called from the window's poll; never blocks on the main thread.
 pub fn decide_ready() {
-    let mut refused = Vec::new();
-    let mut ready = Vec::new();
+    let results = {
+        let mut guard = RESULTS.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+    let mut allowed_ready = Vec::new();
+    let mut drop_refused = Vec::new();
+    let mut audit_refused = Vec::new();
+    if !results.is_empty() {
+        LIST.with_borrow_mut(|list| {
+            for (ask_id, result) in results {
+                let Some(i) = list
+                    .iter()
+                    .position(|e| e.pending.as_ref().is_some_and(|p| p.ask_id == ask_id))
+                else {
+                    continue;
+                };
+                let pending = list[i].pending.take().expect("pending checked");
+                match result {
+                    Ok(decision) => {
+                        let origin = list[i].origin.expect("claimed download");
+                        let download = list[i].download.clone();
+                        allowed_ready.push((download, pending, decision, origin));
+                    }
+                    Err((err, audit)) => {
+                        let entry = list.remove(i);
+                        drop_refused.push(entry);
+                        audit_refused.push((pending.info, audit, Some(err)));
+                    }
+                }
+            }
+        });
+    }
+    discard(drop_refused);
+    for (info, audit, err) in audit_refused {
+        audit_refusal(&info, audit, err.as_ref());
+    }
+
+    let mut spawned = Vec::new();
+    let mut ready_user = Vec::new();
+    let mut immediate_audit = Vec::new();
+    let mut drop_entries = Vec::new();
+
+    for (download, pending, decision, origin) in allowed_ready {
+        let info = pending.info;
+        let hub = &info.hub;
+        let refusal = if !hub.conversation_alive(pending.conversation)
+            || hub.active_turn(pending.conversation).map(|t| t.n) != Some(pending.turn)
+        {
+            Some((BridgeError::user_cancelled(), AuditDecision::Cancelled))
+        } else if hub.is_summary_turn(pending.conversation) {
+            Some((BridgeError::summary_read_only(), AuditDecision::Refused))
+        } else if hub.is_read_only(pending.conversation) {
+            Some((BridgeError::read_only(), AuditDecision::Refused))
+        } else if hub.is_paused(pending.conversation)
+            || hub.pause_epoch(pending.conversation) != pending.pause_epoch
+        {
+            Some((BridgeError::user_took_over(), AuditDecision::Cancelled))
+        } else {
+            None
+        };
+        if let Some((err, audit)) = refusal {
+            let mut removed = Vec::new();
+            LIST.with_borrow_mut(|list| {
+                if let Some(i) = list
+                    .iter()
+                    .position(|e| std::ptr::eq(&*e.download, &*download))
+                {
+                    removed.push(list.remove(i));
+                }
+            });
+            discard(removed);
+            audit_refusal(&info, audit, Some(&err));
+            continue;
+        }
+        if running_count() >= MAX_RUNNING {
+            let mut removed = Vec::new();
+            LIST.with_borrow_mut(|list| {
+                if let Some(i) = list
+                    .iter()
+                    .position(|e| std::ptr::eq(&*e.download, &*download))
+                {
+                    removed.push(list.remove(i));
+                }
+            });
+            discard(removed);
+            let err = BridgeError::new("download_limit", "too many downloads are running");
+            audit_refusal(&info, AuditDecision::Refused, Some(&err));
+            continue;
+        }
+        // The tab or window closed while the card was showing: save nothing.
+        let closed = LIST.with_borrow_mut(|list| {
+            let found = list.iter().position(|e| {
+                std::ptr::eq(&*e.download, &*download)
+                    && e.state == State::Waiting
+                    && e.webview.window().is_some()
+            });
+            if found.is_some() {
+                None
+            } else {
+                list.iter()
+                    .position(|e| std::ptr::eq(&*e.download, &*download))
+                    .map(|i| list.remove(i))
+            }
+        });
+        if let Some(entry) = closed {
+            discard(vec![entry]);
+            audit_refusal(
+                &info,
+                AuditDecision::Cancelled,
+                Some(&BridgeError::user_cancelled()),
+            );
+            continue;
+        }
+        if !audit_start(&info, decision) {
+            let mut removed = Vec::new();
+            LIST.with_borrow_mut(|list| {
+                if let Some(i) = list
+                    .iter()
+                    .position(|e| std::ptr::eq(&*e.download, &*download))
+                {
+                    removed.push(list.remove(i));
+                }
+            });
+            discard(removed);
+            continue;
+        }
+        let taken = LIST.with_borrow_mut(|list| {
+            let i = list
+                .iter()
+                .position(|e| std::ptr::eq(&*e.download, &*download))?;
+            if list[i].state != State::Waiting {
+                return None;
+            }
+            let offer = list[i].offer.take()?;
+            list[i].state = State::Running;
+            Some(offer)
+        });
+        let Some(offer) = taken else {
+            audit_allowed_end(&info, decision, false);
+            continue;
+        };
+        let ok = accept(&download, &offer.name, &offer.answer, origin);
+        audit_allowed_end(&info, decision, ok);
+    }
+
     LIST.with_borrow_mut(|list| {
         let mut running = list.iter().filter(|e| e.state == State::Running).count();
         let mut i = 0;
         while i < list.len() {
-            let e = &mut list[i];
-            // The tab closed before any window claimed the download.
-            let orphan = e.origin.is_none() && e.webview.window().is_none();
-            // Fail closed: an agent's download needs an approval that does
-            // not exist yet (plan 06-07).
-            let agent = e.origin.is_some_and(|o| o.agent);
-            if e.state == State::Waiting && (orphan || agent) {
-                refused.push(list.remove(i));
+            let orphan = list[i].origin.is_none() && list[i].webview.window().is_none();
+            if list[i].state == State::Waiting && orphan {
+                let entry = list.remove(i);
+                drop_entries.push(entry);
                 continue;
             }
-            if e.state == State::Waiting
-                && let Some(origin) = e.origin
-                && e.offer.is_some()
-            {
+            let Some(origin) = list[i].origin else {
+                i += 1;
+                continue;
+            };
+            if list[i].state != State::Waiting {
+                i += 1;
+                continue;
+            }
+            if origin.agent {
+                let closed = list[i].webview.window().is_none();
+                if closed && list[i].pending.is_none() {
+                    if let (Some(ctx), Some(offer)) = (list[i].agent.take(), list[i].offer.as_ref())
+                    {
+                        let info = AuditInfo {
+                            hub: ctx.hub.clone(),
+                            tab: ctx.tab,
+                            title: ctx.title.clone(),
+                            host: offer.host.clone(),
+                            file_name: offer.name.clone(),
+                            agent: ctx.agent.clone(),
+                            call_id: next_audit_call_id(),
+                        };
+                        immediate_audit.push((
+                            info,
+                            AuditDecision::Cancelled,
+                            Some(BridgeError::user_cancelled()),
+                        ));
+                    }
+                    let entry = list.remove(i);
+                    drop_entries.push(entry);
+                    continue;
+                }
+                if list[i].pending.is_none() && list[i].offer.is_some() {
+                    let ctx = list[i].agent.take();
+                    let Some(ctx) = ctx else {
+                        let entry = list.remove(i);
+                        drop_entries.push(entry);
+                        continue;
+                    };
+                    let (host, file_name) = {
+                        let offer = list[i].offer.as_ref().expect("offer checked");
+                        (offer.host.clone(), offer.name.clone())
+                    };
+                    let info = AuditInfo {
+                        hub: ctx.hub.clone(),
+                        tab: ctx.tab,
+                        title: ctx.title.clone(),
+                        host: host.clone(),
+                        file_name: file_name.clone(),
+                        agent: ctx.agent.clone(),
+                        call_id: next_audit_call_id(),
+                    };
+                    if let Some(conversation) = ctx.conversation {
+                        let ask_id = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
+                        let pause_epoch = ctx.hub.pause_epoch(conversation);
+                        let ask = DownloadAsk {
+                            conversation,
+                            turn: ctx.turn,
+                            tab: ctx.tab,
+                            title: ctx.title.clone(),
+                            host,
+                            file_name,
+                        };
+                        list[i].pending = Some(Pending {
+                            ask_id,
+                            conversation,
+                            turn: ctx.turn,
+                            pause_epoch,
+                            info,
+                        });
+                        spawned.push((ask_id, ctx.hub.clone(), ask));
+                    } else {
+                        immediate_audit.push((
+                            info,
+                            AuditDecision::Refused,
+                            Some(BridgeError::approval_unavailable()),
+                        ));
+                        let entry = list.remove(i);
+                        drop_entries.push(entry);
+                        continue;
+                    }
+                }
+            } else if list[i].offer.is_some() {
                 if running >= MAX_RUNNING {
-                    refused.push(list.remove(i));
+                    let entry = list.remove(i);
+                    drop_entries.push(entry);
                     continue;
                 }
                 running += 1;
-                e.state = State::Running;
-                ready.extend(e.offer.take().map(|o| (e.download.clone(), o, origin)));
+                list[i].state = State::Running;
+                let offer = list[i].offer.take().expect("offer checked");
+                ready_user.push((list[i].download.clone(), offer, origin));
             }
             i += 1;
         }
     });
-    // Outside the borrow: WebKit may call the delegate back at once.
-    for e in &refused {
-        tracing::info!("download refused");
-        // Not asked for a place yet: nothing to answer, so stop it.
-        if e.offer.is_none() {
-            unsafe { e.download.cancel(None) };
-        }
+
+    for (ask_id, hub, ask) in spawned {
+        std::thread::spawn(move || {
+            let result = hub.gate_wait_download(&ask);
+            RESULTS.lock().unwrap().push((ask_id, result));
+            super::window::wake_loop();
+        });
     }
-    drop(refused);
-    for (download, (suggested, answer), origin) in ready {
-        accept(&download, &suggested, &answer, origin);
+    for (download, offer, origin) in ready_user {
+        let _ = accept(&download, &offer.name, &offer.answer, origin);
     }
+    for (info, decision, err) in immediate_audit {
+        audit_refusal(&info, decision, err.as_ref());
+    }
+    discard(drop_entries);
 }
 
-fn accept(download: &WKDownload, suggested: &str, answer: &Answer, origin: Origin) {
+fn accept(download: &WKDownload, suggested: &str, answer: &Answer, origin: Origin) -> bool {
     if super::window::settings_snapshot().ask_where_to_save
         && let Some(window) = with_entry(download, |e| e.webview.clone()).and_then(|wv| wv.window())
     {
-        show_save_panel(download, &window, suggested, answer, origin);
-        return;
+        return show_save_panel(download, &window, suggested, answer, origin);
     }
     match place_in_folder(suggested) {
-        Some(path) => finish_accept(download, path, answer, origin),
+        Some(path) => {
+            finish_accept(download, path, answer, origin);
+            true
+        }
         None => {
             end(download, State::Failed);
             answer.call((null_mut(),));
+            false
         }
     }
 }
@@ -332,11 +700,11 @@ fn show_save_panel(
     suggested: &str,
     answer: &Answer,
     origin: Origin,
-) {
+) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         end(download, State::Cancelled);
         answer.call((null_mut(),));
-        return;
+        return false;
     };
     let panel = NSSavePanel::savePanel(mtm);
     panel.setNameFieldStringValue(&NSString::from_str(&safe_name(suggested)));
@@ -363,6 +731,7 @@ fn show_save_panel(
         answer.call((null_mut(),));
     });
     panel.beginSheetModalForWindow_completionHandler(window, &handler);
+    true
 }
 
 /// WebKit refuses to write over a file. The user already agreed to replace
@@ -452,12 +821,13 @@ fn end(download: &WKDownload, state: State) {
     });
     let Some(Some((id, path))) = ended else {
         // Failed before it was accepted.
-        LIST.with_borrow_mut(|list| {
+        let removed = LIST.with_borrow_mut(|list| {
             let at = list
                 .iter()
                 .position(|e| std::ptr::eq(&*e.download, download) && e.state == State::Waiting);
             at.map(|i| list.remove(i))
         });
+        drop(removed);
         return;
     };
     let (received, total) = progress(download);
@@ -738,14 +1108,17 @@ fn quarantine(path: &Path) {
 
 /// The site picks the name, so it may not pick a folder, a hidden file or
 /// text that reads in another direction ("exe.pdf" for "fdp.exe").
-fn safe_name(suggested: &str) -> String {
+pub(crate) fn safe_name(suggested: &str) -> String {
     let clean: String = suggested
         .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c })
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':') {
+                '_'
+            } else {
+                c
+            }
         })
+        .filter(|c| !c.is_control() && !super::driver::safety::is_invisible_format_char(*c))
         .collect();
     let clean = clean.trim().trim_start_matches('.').trim();
     if clean.is_empty() {
@@ -886,6 +1259,84 @@ mod tests {
         assert_eq!(sanitize_panel_path(&bad), Some(dir.join("hidden")));
         std::fs::write(dir.join("hidden"), b"x").unwrap();
         assert_eq!(sanitize_panel_path(&bad), Some(dir.join("hidden (1)")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn download_audit_records_name_host_decision_and_no_address() {
+        let dir = std::env::temp_dir().join(format!("lume-dl-audit-{}", uuid::Uuid::new_v4()));
+        let log = std::sync::Arc::new(
+            crate::browser::audit::AuditLog::open(dir.join("audit.jsonl")).unwrap(),
+        );
+        let hub = ConversationHub::default();
+        hub.set_audit_log(Some(log.clone()));
+        let name = safe_name("../../a.pdf");
+        let info = AuditInfo {
+            hub: hub.clone(),
+            tab: TabId(9),
+            title: "Shop".into(),
+            host: "https://files.example/private/path?token=SECRET".into(),
+            file_name: name.clone(),
+            agent: "Claude".into(),
+            call_id: next_audit_call_id(),
+        };
+        assert!(audit_start(&info, AuditDecision::AllowedOnce));
+        audit_allowed_end(&info, AuditDecision::AllowedOnce, true);
+        let denied = AuditInfo {
+            call_id: next_audit_call_id(),
+            ..info.clone()
+        };
+        audit_refusal(
+            &denied,
+            AuditDecision::Denied,
+            Some(&BridgeError::new("user_did_not_allow", "no")),
+        );
+        let refused = AuditInfo {
+            call_id: next_audit_call_id(),
+            ..info.clone()
+        };
+        audit_refusal(
+            &refused,
+            AuditDecision::Refused,
+            Some(&BridgeError::new("read_only", "read-only")),
+        );
+
+        let parse = |path: &std::path::Path| -> Vec<AuditRecord> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<AuditRecord>(l).unwrap())
+                .collect()
+        };
+        for path in [log.path(), log.reads_path()] {
+            let raw = std::fs::read_to_string(path).unwrap();
+            assert!(!raw.contains("SECRET"), "full address leaked: {raw}");
+            assert!(!raw.contains("token"), "query leaked: {raw}");
+            assert!(!raw.contains("https://"), "address leaked: {raw}");
+            assert!(!raw.contains("/private"), "path leaked: {raw}");
+        }
+        let changing = parse(log.path());
+        assert_eq!(changing.len(), 3);
+        assert_eq!(changing[0].phase, Phase::Start);
+        assert_eq!(changing[1].phase, Phase::End);
+        for record in &changing {
+            assert_eq!(record.action, "download");
+            assert_eq!(record.target, name);
+            assert_eq!(record.host, "files.example");
+            assert_eq!(record.agent, "Claude");
+        }
+        assert_eq!(changing[0].decision, "allowed_once");
+        assert_eq!(changing[1].decision, "allowed_once");
+        assert_eq!(changing[1].outcome, "ok");
+        assert_eq!(changing[2].phase, Phase::End);
+        assert_eq!(changing[2].decision, "denied");
+        assert_eq!(changing[2].outcome, "failed");
+        assert_eq!(changing[2].error_code, "user_did_not_allow");
+        let reads = parse(log.reads_path());
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].action, "download");
+        assert_eq!(reads[0].decision, "refused");
+        assert_eq!(reads[0].error_code, "read_only");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

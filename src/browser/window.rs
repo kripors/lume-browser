@@ -1110,6 +1110,8 @@ struct PageRuntime {
     restore_scroll: Option<f64>,
     /// Last bridge call touching this tab (agent stacking/park clock).
     bridge_last: Option<Instant>,
+    /// Conversation whose bridge call last touched this tab (for user tabs).
+    bridge_conversation: Option<super::bridge::ConversationId>,
     /// Last real click or key press in the page.
     user_last: Option<Instant>,
     /// The tab whose page opened this one.
@@ -1372,7 +1374,7 @@ pub static LOOP_PROXY: std::sync::OnceLock<tao::event_loop::EventLoopProxy<()>> 
 /// Wake the loop, which polls every window. Agent tasks must use this:
 /// `Window::request_redraw`, and dropping the last `Window`, wait for the
 /// main thread, and at quit the main thread waits for those tasks.
-fn wake_loop() {
+pub(crate) fn wake_loop() {
     if let Some(proxy) = LOOP_PROXY.get() {
         let _ = proxy.send_event(());
     }
@@ -3120,6 +3122,7 @@ impl Shared {
                     && p.bridge_last
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
             });
+            let opener_conversation = state.pages.get(&opener).and_then(|p| p.bridge_conversation);
             let in_front = state.model.active_id() == Some(opener) && !agent_acted_last;
             let Some(id) = state.model.open_linked(opener) else {
                 return Deny;
@@ -3129,6 +3132,7 @@ impl Shared {
                 PageRuntime {
                     opener: Some(opener),
                     bridge_last: for_agent.then(Instant::now),
+                    bridge_conversation: for_agent.then_some(opener_conversation).flatten(),
                     ..PageRuntime::default()
                 },
             );
@@ -6729,7 +6733,7 @@ impl Shared {
                 // Another window's tab, or one already closed.
                 continue;
             };
-            let origin = {
+            let (origin, raw) = {
                 let state = self.0.lock().unwrap();
                 let agent_tab = state.model.get(id).is_none_or(|t| !t.owner.is_user());
                 // The agent acted here after the user last did: treat what
@@ -6738,12 +6742,74 @@ impl Shared {
                     .pages
                     .get(&id)
                     .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
-                downloads::Origin {
+                let agent = agent_tab || agent_last;
+                let origin = downloads::Origin {
                     private: state.kind == WindowKind::Private,
-                    agent: agent_tab || agent_last,
-                }
+                    agent,
+                };
+                let raw = if agent {
+                    let owner_session = state.model.get(id).and_then(|t| match t.owner {
+                        super::tabs::TabOwner::Agent(session) => Some(session),
+                        _ => None,
+                    });
+                    let page_conv = state.pages.get(&id).and_then(|p| p.bridge_conversation);
+                    let title = state
+                        .model
+                        .get(id)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default();
+                    let current_conv = state
+                        .acp_client
+                        .as_ref()
+                        .filter(|c| !c.is_ended())
+                        .and_then(|c| c.conversation());
+                    Some((
+                        state.bridge_hub.clone(),
+                        current_conv,
+                        owner_session,
+                        page_conv,
+                        title,
+                    ))
+                } else {
+                    None
+                };
+                (origin, raw)
             };
-            downloads::claim(&wv, origin);
+            let agent = if origin.agent {
+                match raw {
+                    Some((Some(hub), current_conv, owner_session, page_conv, title)) => {
+                        let resolved = match owner_session {
+                            Some(session) => hub.conversation_for(session),
+                            None => page_conv,
+                        };
+                        // Only the live conversation of this window may ask.
+                        let conversation = resolved.filter(|c| Some(*c) == current_conv);
+                        let agent = conversation
+                            .map(|c| hub.agent_name(c))
+                            .unwrap_or_else(|| self.current_agent().1.to_string());
+                        let turn = conversation
+                            .and_then(|c| hub.active_turn(c))
+                            .map(|t| t.n)
+                            .unwrap_or(0);
+                        Some(downloads::AgentDownload {
+                            hub,
+                            conversation,
+                            turn,
+                            tab: id,
+                            title,
+                            agent,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if origin.agent {
+                downloads::claim_with_agent(&wv, origin, agent);
+            } else {
+                downloads::claim(&wv, origin);
+            }
             self.settle_after_download(id);
         }
         downloads::decide_ready();
@@ -8036,35 +8102,34 @@ impl Shared {
         // so a woken agent tab restacks in this same pass, after
         // wake_tab's sync_visibility (never before it).
         {
-            let mut bridge_tabs: Vec<TabId> = Vec::new();
+            let mut bridge_tabs: Vec<(TabId, u64)> = Vec::new();
             bridge_tabs.extend(
                 keep.iter()
-                    .filter(|p| p.cmd.bridge_ctx.is_some())
-                    .map(|p| p.cmd.tab),
+                    .filter_map(|p| p.cmd.bridge_ctx.map(|c| (p.cmd.tab, c.session))),
             );
             bridge_tabs.extend(
                 ready
                     .iter()
-                    .filter(|c| c.bridge_ctx.is_some())
-                    .map(|c| c.tab),
+                    .filter_map(|c| c.bridge_ctx.map(|ctx| (c.tab, ctx.session))),
             );
             bridge_tabs.extend(
                 trusted_ready
                     .iter()
-                    .filter(|c| c.bridge_ctx.is_some())
-                    .map(|c| c.tab),
+                    .filter_map(|c| c.bridge_ctx.map(|ctx| (c.tab, ctx.session))),
             );
             bridge_tabs.extend(
                 tab_ready
                     .iter()
-                    .filter(|c| c.bridge_ctx.is_some())
-                    .map(|c| c.tab),
+                    .filter_map(|c| c.bridge_ctx.map(|ctx| (c.tab, ctx.session))),
             );
             if !bridge_tabs.is_empty() {
                 let mut state = self.0.lock().unwrap();
-                for tab in bridge_tabs {
+                let hub = state.bridge_hub.clone();
+                for (tab, session) in bridge_tabs {
+                    let conversation = hub.as_ref().and_then(|hub| hub.conversation_for(session));
                     if let Some(page) = state.pages.get_mut(&tab) {
                         page.bridge_last = Some(Instant::now());
+                        page.bridge_conversation = conversation;
                     }
                 }
             }

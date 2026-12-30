@@ -15,6 +15,7 @@ pub enum ActionClass {
     Pay,
     Delete,
     Send,
+    Download,
 }
 
 impl ActionClass {
@@ -24,12 +25,14 @@ impl ActionClass {
             Self::Pay => "pay",
             Self::Delete => "delete",
             Self::Send => "send",
+            Self::Download => "download",
         }
     }
 
-    /// S-03: `pay` can only be allowed once (never remembered for the task).
+    /// S-03: `pay` and `download` can only be allowed once (never remembered
+    /// for the task).
     pub fn can_remember(self) -> bool {
-        !matches!(self, Self::Pay)
+        !matches!(self, Self::Pay | Self::Download)
     }
 }
 

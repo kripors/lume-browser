@@ -1052,6 +1052,12 @@ const CARD_KINDS = {
     allow: "Allow once",
     deny: "Don't allow",
   },
+  download: {
+    heading: "Let {agent} download this file?",
+    body: "{agent} wants to download “{file}” from “{title}” ({host}).",
+    allow: "Allow once",
+    deny: "Don't allow",
+  },
 };
 
 function showCard(event) {
@@ -1077,12 +1083,24 @@ function showCard(event) {
     denyLabel = tr("Don't allow");
   } else {
     const words = CARD_KINDS[kind];
-    heading = tr(words.heading, { agent });
-    body = tr(words.body, { agent, title, host });
-    // The element's label comes from the page, so keep it quoted on its
-    // own line: it must never read like Lume's own sentence.
     const target = cleanCardText(event.target, 60);
-    if (target) body += `\n“${target}”`;
+    heading = tr(words.heading, { agent });
+    if (kind === "download") {
+      body = tr(words.body, { agent, file: target, title, host: hostName });
+      // The file name comes from the page: keep it quoted on its own line.
+      const quoted = `“${target}”`;
+      const at = target ? body.indexOf(quoted) : -1;
+      if (at >= 0) {
+        const head = body.slice(0, at).trimEnd();
+        const tail = body.slice(at + quoted.length).trimStart();
+        body = [head, quoted, tail].filter(Boolean).join("\n");
+      }
+    } else {
+      body = tr(words.body, { agent, title, host });
+      // The element's label comes from the page, so keep it quoted on its
+      // own line: it must never read like Lume's own sentence.
+      if (target) body += `\n“${target}”`;
+    }
     allowLabel = tr(words.allow);
     denyLabel = tr(words.deny);
   }

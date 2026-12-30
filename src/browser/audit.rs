@@ -34,7 +34,14 @@ pub enum AuditStream {
 pub fn is_mutating_action(action: &str) -> bool {
     matches!(
         action,
-        "click" | "type" | "navigate" | "back" | "forward" | "create_tab" | "close_tab"
+        "click"
+            | "type"
+            | "navigate"
+            | "back"
+            | "forward"
+            | "create_tab"
+            | "close_tab"
+            | "download"
     )
 }
 
@@ -97,7 +104,7 @@ impl AuditRecord {
 
 /// Never a full URL: a URL is reduced to its host by `card_host`, a bare
 /// host loses any path, query, fragment or userinfo.
-fn clean_host(raw: &str) -> String {
+pub(crate) fn clean_host(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
         return String::new();
