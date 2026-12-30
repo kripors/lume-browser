@@ -11,6 +11,8 @@ use tao::dpi::{PhysicalPosition, PhysicalSize};
 use wry::Rect;
 
 #[cfg(any(windows, test))]
+use super::driver::DriverError;
+#[cfg(any(windows, test))]
 use super::window::{
     CARD_GAP, CARD_INSET, PANEL_MAX_WIDTH, SIDE_MIN_WINDOW_WIDTH, SIDE_WIDTH, TabLayout,
     chrome_height,
@@ -106,12 +108,186 @@ pub(crate) fn physical_window_bounds(
     (chrome_rect, page_rect, panel_rect, layout)
 }
 
+// ---- Pure CDP protocol helpers (tested on macOS and Windows) ----
+
+/// Build JSON parameters for `Page.createIsolatedWorld`.
+#[cfg(any(windows, test))]
+pub(crate) fn cdp_create_isolated_world_params(frame_id: &str, world_name: &str) -> String {
+    serde_json::json!({
+        "frameId": frame_id,
+        "worldName": world_name,
+    })
+    .to_string()
+}
+
+/// Build JSON parameters for `Runtime.evaluate` in an isolated execution context.
+/// Never passes `userGesture: true` and always JSON-encodes the script.
+#[cfg(any(windows, test))]
+pub(crate) fn cdp_runtime_evaluate_params(script: &str, context_id: i64) -> String {
+    serde_json::json!({
+        "expression": script,
+        "contextId": context_id,
+        "returnByValue": true,
+    })
+    .to_string()
+}
+
+/// Parse the main frame ID from a `Page.getFrameTree` response.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_cdp_main_frame_id(raw_json: &str) -> Result<String, DriverError> {
+    let v: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| DriverError::Js(format!("isolated eval: bad frame tree: {e}")))?;
+    let id = v
+        .get("frameTree")
+        .and_then(|ft| ft.get("frame"))
+        .and_then(|f| f.get("id"))
+        .and_then(|id| id.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DriverError::Js("isolated eval: missing main frame id".into()))?;
+    Ok(id.to_owned())
+}
+
+/// Parse `executionContextId` from a `Page.createIsolatedWorld` response.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_cdp_execution_context_id(raw_json: &str) -> Result<i64, DriverError> {
+    let v: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| DriverError::Js(format!("isolated eval: bad world reply: {e}")))?;
+    let id = v
+        .get("executionContextId")
+        .and_then(|x| x.as_i64())
+        .filter(|&id| id > 0)
+        .ok_or_else(|| DriverError::Js("isolated eval: missing executionContextId".into()))?;
+    Ok(id)
+}
+
+/// Outcome of one CDP `Runtime.evaluate` call.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CdpEvalOutcome {
+    /// JSON text of the value, or empty string for null, undefined, or thrown script.
+    Value(String),
+    /// The execution context ID did not exist before the script started running
+    /// (`Cannot find context with specified id`). Safe for a single fresh retry.
+    StaleContextNotRun,
+    /// Protocol error, mid-run context destruction, or value serialization failure.
+    /// Must never be retried because the script may have run.
+    Error(String),
+}
+
+/// True ONLY when the CDP error explicitly proves V8 could not locate the
+/// execution context before compiling or running the script.
+///
+/// Explicitly false for `"Execution context was destroyed"` (which can occur
+/// while the script is already running), empty errors, or generic failures.
+#[cfg(any(windows, test))]
+pub(crate) fn is_stale_context_not_run(msg: &str) -> bool {
+    msg.to_ascii_lowercase()
+        .contains("cannot find context with specified id")
+}
+
+/// Extract a CDP error message from a top-level `{"code":..,"message":..}` or
+/// nested `{"error":{"code":..,"message":..}}` payload, if present.
+#[cfg(any(windows, test))]
+fn extract_cdp_error_message(v: &serde_json::Value) -> Option<&str> {
+    if let Some(err) = v.get("error") {
+        return err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| err.as_str());
+    }
+    if v.get("code").is_some() {
+        return v.get("message").and_then(|m| m.as_str());
+    }
+    None
+}
+
+/// Decode a `Runtime.evaluate` reply into the exact macOS `eval_in_world` shape:
+/// JSON text of the value, empty string for `null` / `undefined` / throwing
+/// scripts, `StaleContextNotRun` only when the context was missing before run,
+/// and a typed `DriverError::Js` when serialization or CDP fails.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_cdp_eval_reply(hr_ok: bool, raw_json: &str) -> CdpEvalOutcome {
+    let parsed = serde_json::from_str::<serde_json::Value>(raw_json);
+    if let Ok(ref v) = parsed
+        && let Some(msg) = extract_cdp_error_message(v)
+    {
+        if is_stale_context_not_run(msg) {
+            return CdpEvalOutcome::StaleContextNotRun;
+        }
+        return CdpEvalOutcome::Error(format!("isolated eval: {msg}"));
+    }
+    if !hr_ok {
+        if is_stale_context_not_run(raw_json) {
+            return CdpEvalOutcome::StaleContextNotRun;
+        }
+        let detail = if raw_json.trim().is_empty() {
+            "cdp call failed"
+        } else {
+            raw_json.trim()
+        };
+        return CdpEvalOutcome::Error(format!("isolated eval: {detail}"));
+    }
+    let v = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            return CdpEvalOutcome::Error(format!("isolated eval: invalid reply json: {e}"));
+        }
+    };
+    // Thrown JS exception: matches macOS eval_in_world (empty body).
+    if v.get("exceptionDetails").is_some_and(|e| !e.is_null()) {
+        return CdpEvalOutcome::Value(String::new());
+    }
+    let Some(result) = v.get("result").and_then(|r| r.as_object()) else {
+        return CdpEvalOutcome::Error("isolated eval: missing result".into());
+    };
+    let ty = result.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let subtype = result.get("subtype").and_then(|s| s.as_str()).unwrap_or("");
+    if ty == "undefined" || subtype == "null" {
+        return CdpEvalOutcome::Value(String::new());
+    }
+    if result.contains_key("unserializableValue") {
+        return CdpEvalOutcome::Error("isolated eval: result serialization failed".into());
+    }
+    match result.get("value") {
+        Some(serde_json::Value::Null) => CdpEvalOutcome::Value(String::new()),
+        Some(val) => match serde_json::to_string(val) {
+            Ok(s) => CdpEvalOutcome::Value(s),
+            Err(_) => CdpEvalOutcome::Error("isolated eval: result serialization failed".into()),
+        },
+        None => CdpEvalOutcome::Error("isolated eval: result serialization failed".into()),
+    }
+}
+
+/// Stale-context retry rule: allow at most ONE fresh attempt, and ONLY when the
+/// error proves the script certainly did not run.
+#[cfg(any(windows, test))]
+pub(crate) fn should_retry_stale_context(outcome: &CdpEvalOutcome, already_retried: bool) -> bool {
+    matches!(outcome, CdpEvalOutcome::StaleContextNotRun) && !already_retried
+}
+
+/// Whether a failed evaluation should drop the cached execution context ID so
+/// the next call creates a fresh world (without retrying the current call).
+#[cfg(any(windows, test))]
+pub(crate) fn should_invalidate_cached_context(outcome: &CdpEvalOutcome, hr_ok: bool) -> bool {
+    if !hr_ok {
+        return true;
+    }
+    match outcome {
+        CdpEvalOutcome::StaleContextNotRun => true,
+        CdpEvalOutcome::Error(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("context") || lower.contains("destroyed") || lower.contains("detached")
+        }
+        _ => false,
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::{Arc, mpsc};
 
     use anyhow::Result;
@@ -146,6 +322,8 @@ mod platform {
     use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
     use wry::Rect;
 
+    use crate::browser::driver::DriverError;
+    use crate::browser::driver::js::CONTENT_WORLD_NAME;
     use crate::browser::shortcuts::{
         ShortcutAction, WindowsKeyDecision, WindowsModifiers, classify_windows_key,
     };
@@ -945,6 +1123,9 @@ mod platform {
     pub struct PageNavFlags {
         loading: AtomicBool,
         failed: AtomicBool,
+        /// Cached CDP isolated-world `executionContextId` for `CONTENT_WORLD_NAME`
+        /// (0 when none has been created yet or after a main-frame document load).
+        isolated_context_id: AtomicI64,
     }
 
     impl PageNavFlags {
@@ -956,10 +1137,177 @@ mod platform {
             self.failed.swap(false, Ordering::AcqRel)
         }
 
+        pub fn isolated_context_id(&self) -> i64 {
+            self.isolated_context_id.load(Ordering::Acquire)
+        }
+
+        pub fn set_isolated_context_id(&self, id: i64) {
+            self.isolated_context_id.store(id, Ordering::Release);
+        }
+
+        pub fn clear_isolated_world(&self) {
+            self.isolated_context_id.store(0, Ordering::Release);
+        }
+
+        pub fn clear_isolated_world_if(&self, expected: i64) {
+            let _ = self.isolated_context_id.compare_exchange(
+                expected,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+
         pub fn reset(&self) {
             self.loading.store(true, Ordering::Release);
             self.failed.store(false, Ordering::Release);
+            self.isolated_context_id.store(0, Ordering::Release);
         }
+    }
+
+    /// Invoke one DevTools protocol method asynchronously on `wv`, off any
+    /// `State` lock. Always invokes `cb` exactly once even when the synchronous
+    /// COM call fails immediately.
+    pub(super) fn call_cdp(
+        wv: &ICoreWebView2,
+        method: &str,
+        params_json: &str,
+        cb: impl FnOnce(bool, String) + 'static,
+    ) {
+        let slot = Rc::new(RefCell::new(Some(cb)));
+        let cb_slot = Rc::clone(&slot);
+        let method_w = HSTRING::from(method);
+        let params_w = HSTRING::from(params_json);
+        let res = unsafe {
+            wv.CallDevToolsProtocolMethod(
+                &method_w,
+                &params_w,
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err, json| {
+                    if let Some(f) = cb_slot.borrow_mut().take() {
+                        f(err.is_ok(), json);
+                    }
+                    Ok(())
+                })),
+            )
+        };
+        if let Err(e) = res
+            && let Some(f) = slot.borrow_mut().take()
+        {
+            f(false, e.to_string());
+        }
+    }
+
+    /// Evaluate `script` inside this page's isolated CDP world (`CONTENT_WORLD_NAME`)
+    /// without calling `Runtime.enable` or `Debugger.enable`.
+    ///
+    /// Reuses the cached `executionContextId` across calls on the same document
+    /// so `prelude.js`'s closure state (`refs`, `secretEls`, `trustedGuard`,
+    /// `evidenceSt`) persists. On a stale context where the script certainly
+    /// did not run, invalidates the cache and retries once in a fresh world.
+    pub fn eval_in_isolated_world(
+        wv: &ICoreWebView2,
+        nav: Arc<PageNavFlags>,
+        script: String,
+        reply: mpsc::Sender<Result<String, DriverError>>,
+    ) {
+        let cached = nav.isolated_context_id();
+        if cached > 0 {
+            eval_in_context(wv.clone(), nav, cached, script, reply, false);
+        } else {
+            create_world_and_eval(wv.clone(), nav, script, reply, false);
+        }
+    }
+
+    fn create_world_and_eval(
+        wv: ICoreWebView2,
+        nav: Arc<PageNavFlags>,
+        script: String,
+        reply: mpsc::Sender<Result<String, DriverError>>,
+        already_retried: bool,
+    ) {
+        let wv_next = wv.clone();
+        call_cdp(&wv, "Page.getFrameTree", "{}", move |ok, json| {
+            if !ok {
+                let detail = if json.trim().is_empty() {
+                    "Page.getFrameTree failed"
+                } else {
+                    json.trim()
+                };
+                let _ = reply.send(Err(DriverError::Js(format!("isolated eval: {detail}"))));
+                return;
+            }
+            let frame_id = match super::parse_cdp_main_frame_id(&json) {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
+            let params = super::cdp_create_isolated_world_params(&frame_id, CONTENT_WORLD_NAME);
+            let wv_eval = wv_next.clone();
+            call_cdp(
+                &wv_next,
+                "Page.createIsolatedWorld",
+                &params,
+                move |ok, json| {
+                    if !ok {
+                        let detail = if json.trim().is_empty() {
+                            "Page.createIsolatedWorld failed"
+                        } else {
+                            json.trim()
+                        };
+                        let _ =
+                            reply.send(Err(DriverError::Js(format!("isolated eval: {detail}"))));
+                        return;
+                    }
+                    let ctx_id = match super::parse_cdp_execution_context_id(&json) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            return;
+                        }
+                    };
+                    nav.set_isolated_context_id(ctx_id);
+                    eval_in_context(wv_eval, nav, ctx_id, script, reply, already_retried);
+                },
+            );
+        });
+    }
+
+    fn eval_in_context(
+        wv: ICoreWebView2,
+        nav: Arc<PageNavFlags>,
+        context_id: i64,
+        script: String,
+        reply: mpsc::Sender<Result<String, DriverError>>,
+        already_retried: bool,
+    ) {
+        let params = super::cdp_runtime_evaluate_params(&script, context_id);
+        let wv_retry = wv.clone();
+        call_cdp(&wv, "Runtime.evaluate", &params, move |ok, json| {
+            let outcome = super::parse_cdp_eval_reply(ok, &json);
+            if super::should_retry_stale_context(&outcome, already_retried) {
+                nav.clear_isolated_world_if(context_id);
+                create_world_and_eval(wv_retry, nav, script, reply, true);
+                return;
+            }
+            if super::should_invalidate_cached_context(&outcome, ok) {
+                nav.clear_isolated_world_if(context_id);
+            }
+            match outcome {
+                super::CdpEvalOutcome::Value(val) => {
+                    let _ = reply.send(Ok(val));
+                }
+                super::CdpEvalOutcome::StaleContextNotRun => {
+                    let _ = reply.send(Err(DriverError::Js(
+                        "isolated eval: stale execution context".into(),
+                    )));
+                }
+                super::CdpEvalOutcome::Error(msg) => {
+                    let _ = reply.send(Err(DriverError::Js(msg)));
+                }
+            }
+        });
     }
 
     pub fn attach_page_events(
@@ -971,6 +1319,8 @@ mod platform {
         finished: Box<dyn Fn() + 'static>,
     ) {
         let mut token = 0i64;
+        // A freshly created WebView2 never inherits an old isolated context.
+        nav.clear_isolated_world();
 
         // Track real load start and end (including failures wry ignores).
         let nav_start = nav.clone();
@@ -979,6 +1329,19 @@ mod platform {
                 &NavigationStartingEventHandler::create(Box::new(move |_, _| {
                     nav_start.loading.store(true, Ordering::Release);
                     nav_start.failed.store(false, Ordering::Release);
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+
+        // Main-frame document commit: old isolated world dies here.
+        // ContentLoading does NOT fire for same-document moves or downloads.
+        let nav_content = nav.clone();
+        let _ = unsafe {
+            wv.add_ContentLoading(
+                &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                    nav_content.clear_isolated_world();
                     Ok(())
                 })),
                 &mut token,
@@ -1832,5 +2195,153 @@ mod tests {
             false,
         );
         assert_eq!(layout, TabLayout::Side);
+    }
+
+    #[test]
+    fn cdp_messages_json_encode_scripts_and_world_names() {
+        let world = cdp_create_isolated_world_params("FRAME\"1\\x", "lume-page-driver");
+        let v: serde_json::Value = serde_json::from_str(&world).unwrap();
+        assert_eq!(v["frameId"], "FRAME\"1\\x");
+        assert_eq!(v["worldName"], "lume-page-driver");
+
+        let tricky = "const s = \"a\\nb\\u0000</script>\";\nreturn 'ok';";
+        let eval = cdp_runtime_evaluate_params(tricky, 42);
+        let ev: serde_json::Value = serde_json::from_str(&eval).unwrap();
+        assert_eq!(ev["expression"], tricky);
+        assert_eq!(ev["contextId"], 42);
+        assert_eq!(ev["returnByValue"], true);
+        assert!(ev.get("userGesture").is_none());
+    }
+
+    #[test]
+    fn cdp_frame_and_world_parsers_validate_shape() {
+        assert_eq!(
+            parse_cdp_main_frame_id(r#"{"frameTree":{"frame":{"id":"ABC123"}}}"#).unwrap(),
+            "ABC123"
+        );
+        assert!(parse_cdp_main_frame_id(r#"{"frameTree":{"frame":{"id":""}}}"#).is_err());
+        assert!(parse_cdp_main_frame_id("{}").is_err());
+
+        assert_eq!(
+            parse_cdp_execution_context_id(r#"{"executionContextId":7}"#).unwrap(),
+            7
+        );
+        assert!(parse_cdp_execution_context_id(r#"{"executionContextId":0}"#).is_err());
+        assert!(parse_cdp_execution_context_id("{}").is_err());
+    }
+
+    #[test]
+    fn cdp_eval_reply_matches_macos_value_exception_and_serialization_shape() {
+        // Object value -> compact JSON text.
+        assert_eq!(
+            parse_cdp_eval_reply(
+                true,
+                r#"{"result":{"type":"object","value":{"ok":true,"value":{"n":1}}}}"#
+            ),
+            CdpEvalOutcome::Value(r#"{"ok":true,"value":{"n":1}}"#.into())
+        );
+        // String value -> JSON-quoted string (matches NSJSONSerialization FragmentsAllowed).
+        assert_eq!(
+            parse_cdp_eval_reply(true, r#"{"result":{"type":"string","value":"https://a.test"}}"#),
+            CdpEvalOutcome::Value(r#""https://a.test""#.into())
+        );
+        // Boolean and number primitives.
+        assert_eq!(
+            parse_cdp_eval_reply(true, r#"{"result":{"type":"boolean","value":true}}"#),
+            CdpEvalOutcome::Value("true".into())
+        );
+        assert_eq!(
+            parse_cdp_eval_reply(true, r#"{"result":{"type":"number","value":42}}"#),
+            CdpEvalOutcome::Value("42".into())
+        );
+        // null, undefined, and thrown exceptions -> empty string (macOS Q1 semantics).
+        assert_eq!(
+            parse_cdp_eval_reply(
+                true,
+                r#"{"result":{"type":"object","subtype":"null","value":null}}"#
+            ),
+            CdpEvalOutcome::Value(String::new())
+        );
+        assert_eq!(
+            parse_cdp_eval_reply(true, r#"{"result":{"type":"undefined"}}"#),
+            CdpEvalOutcome::Value(String::new())
+        );
+        assert_eq!(
+            parse_cdp_eval_reply(
+                true,
+                r#"{"result":{"type":"object","subtype":"error"},"exceptionDetails":{"exceptionId":1,"text":"Uncaught"}}"#
+            ),
+            CdpEvalOutcome::Value(String::new())
+        );
+        // Unserializable values (NaN / BigInt / DOM node without value / circular error) -> typed error.
+        assert!(matches!(
+            parse_cdp_eval_reply(
+                true,
+                r#"{"result":{"type":"number","unserializableValue":"NaN"}}"#
+            ),
+            CdpEvalOutcome::Error(_)
+        ));
+        assert!(matches!(
+            parse_cdp_eval_reply(
+                true,
+                r#"{"result":{"type":"bigint","unserializableValue":"1n"}}"#
+            ),
+            CdpEvalOutcome::Error(_)
+        ));
+        assert!(matches!(
+            parse_cdp_eval_reply(true, r#"{"result":{"type":"function","objectId":"1"}}"#),
+            CdpEvalOutcome::Error(_)
+        ));
+        assert!(matches!(
+            parse_cdp_eval_reply(
+                false,
+                r#"{"code":-32000,"message":"Object reference chain is too long"}"#
+            ),
+            CdpEvalOutcome::Error(_)
+        ));
+    }
+
+    #[test]
+    fn cdp_stale_context_retries_once_only_when_script_certainly_did_not_run() {
+        // Explicit "Cannot find context with specified id": script never started.
+        let missing = parse_cdp_eval_reply(
+            false,
+            r#"{"code":-32000,"message":"Cannot find context with specified id"}"#,
+        );
+        assert_eq!(missing, CdpEvalOutcome::StaleContextNotRun);
+        assert!(should_retry_stale_context(&missing, false));
+        // Retry budget is strictly one fresh attempt.
+        assert!(!should_retry_stale_context(&missing, true));
+        assert!(should_invalidate_cached_context(&missing, false));
+
+        // Nested {"error": ...} shape also recognized.
+        let nested = parse_cdp_eval_reply(
+            true,
+            r#"{"error":{"code":-32000,"message":"Cannot find context with specified id"}}"#,
+        );
+        assert_eq!(nested, CdpEvalOutcome::StaleContextNotRun);
+
+        // "Execution context was destroyed" can happen mid-run: NEVER retry!
+        let destroyed = parse_cdp_eval_reply(
+            false,
+            r#"{"code":-32000,"message":"Execution context was destroyed."}"#,
+        );
+        assert!(matches!(destroyed, CdpEvalOutcome::Error(_)));
+        assert!(!should_retry_stale_context(&destroyed, false));
+        assert!(should_invalidate_cached_context(&destroyed, false));
+
+        // Generic COM failure without clear pre-run proof: NEVER retry!
+        let generic = parse_cdp_eval_reply(false, "");
+        assert!(matches!(generic, CdpEvalOutcome::Error(_)));
+        assert!(!should_retry_stale_context(&generic, false));
+        assert!(should_invalidate_cached_context(&generic, false));
+
+        // Thrown script exception: never retry and keep the world cached.
+        let thrown = parse_cdp_eval_reply(
+            true,
+            r#"{"result":{"type":"object"},"exceptionDetails":{"exceptionId":1,"text":"Uncaught"}}"#,
+        );
+        assert!(!should_retry_stale_context(&thrown, false));
+        assert!(!should_invalidate_cached_context(&thrown, true));
     }
 }

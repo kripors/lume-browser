@@ -33,8 +33,12 @@ use super::chrome_ipc::{
     TabInfo, parse_command,
 };
 #[cfg(target_os = "macos")]
-use super::driver::js::{CONTENT_WORLD_NAME, RECORDER_JS};
-use super::driver::js::{DriverCommand, PRELUDE_JS};
+use super::driver::js::CONTENT_WORLD_NAME;
+use super::driver::js::DriverCommand;
+#[cfg(not(windows))]
+use super::driver::js::PRELUDE_JS;
+#[cfg(any(target_os = "macos", windows))]
+use super::driver::js::RECORDER_JS;
 use super::pages_ipc::{
     self, AgentItem, ApiConnectionItem, BookmarkItem, DownloadAction, ExtensionItem, PageCommand,
     PageEvent, Section,
@@ -4383,13 +4387,13 @@ impl Shared {
         } else {
             builder
         };
-        // macOS: page world gets ONLY the minimal closed-shadow
-        // recorder; the driver prelude runs in the isolated content
-        // world installed below. Elsewhere the frozen prelude is the
-        // init script (page world; closure state still applies).
-        #[cfg(target_os = "macos")]
+        // macOS & Windows: page world gets ONLY the minimal closed-shadow
+        // recorder; the driver prelude runs in the isolated content world
+        // (WKContentWorld on macOS, CDP isolated world on Windows). Elsewhere
+        // the frozen prelude is the init script (page world; closure state).
+        #[cfg(any(target_os = "macos", windows))]
         let init_js = RECORDER_JS;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let init_js = PRELUDE_JS;
         #[cfg(windows)]
         let bounds = self.0.lock().unwrap().windows_rects().1;
@@ -11426,16 +11430,17 @@ impl Shared {
                         #[cfg(windows)]
                         {
                             use wry::WebViewExtWindows;
-                            let wv = self
-                                .0
-                                .lock()
-                                .unwrap()
-                                .pages
-                                .get(&cmd.tab)
-                                .and_then(|p| p.view.as_ref())
-                                .map(|v| v.webview());
-                            if let Some(wv) = wv {
-                                super::windows::eval_script(&wv, &script);
+                            let target = {
+                                let state = self.0.lock().unwrap();
+                                state.pages.get(&cmd.tab).and_then(|p| {
+                                    p.view
+                                        .as_ref()
+                                        .map(|v| (v.webview(), p.nav_flags.clone()))
+                                })
+                            };
+                            if let Some((wv, nav_flags)) = target {
+                                let (tx, _rx) = std::sync::mpsc::channel();
+                                super::windows::eval_in_isolated_world(&wv, nav_flags, script, tx);
                             }
                         }
                         #[cfg(not(any(target_os = "macos", windows)))]
@@ -11508,9 +11513,20 @@ impl Shared {
             #[cfg(windows)]
             {
                 if !cmd.page_world {
-                    let _ = err_tx.send(Err(super::driver::DriverError::Js(
-                        "isolated script world is not available on Windows yet".into(),
-                    )));
+                    use wry::WebViewExtWindows;
+                    let target = {
+                        let state = self.0.lock().unwrap();
+                        state.pages.get(&cmd.tab).and_then(|p| {
+                            p.view
+                                .as_ref()
+                                .map(|v| (v.webview(), p.nav_flags.clone()))
+                        })
+                    };
+                    if let Some((wv, nav_flags)) = target {
+                        super::windows::eval_in_isolated_world(&wv, nav_flags, cmd.script, reply);
+                    } else {
+                        let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
+                    }
                     continue;
                 }
                 if !self.with_cloned_webview2(cmd.tab, |wv| {
