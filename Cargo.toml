@@ -2,6 +2,9 @@
 name = "lume"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+description = "A light macOS browser operated by the AI agent you already use"
+publish = false
 
 [dependencies]
 wry = "0.58"
