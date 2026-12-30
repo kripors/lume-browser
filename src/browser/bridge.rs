@@ -7227,6 +7227,7 @@ mod tests {
         let summary = crate::acp::client::build_summary_prompt(
             TabId(1),
             &crate::acp::client::ActiveTabContext::Normal {
+                id: TabId(1),
                 title: "User".into(),
                 url: "https://example.com/".into(),
             },

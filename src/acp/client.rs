@@ -210,7 +210,11 @@ impl AcpEvent {
 /// D-04: the active tab's kind is decided host-side, never by the panel.
 #[allow(dead_code)] // Private constructed by later plans' context builders
 pub enum ActiveTabContext {
-    Normal { title: String, url: String },
+    Normal {
+        id: crate::browser::tabs::TabId,
+        title: String,
+        url: String,
+    },
     Private,
     NewTab,
 }
@@ -273,8 +277,9 @@ pub fn with_mentions(prompt: String, mentions: &[MentionedTab]) -> String {
 /// new-tab pages attach neither title nor URL; page content is never attached.
 pub fn build_prompt(user_text: &str, tab: &ActiveTabContext) -> String {
     match tab {
-        ActiveTabContext::Normal { title, url } => {
+        ActiveTabContext::Normal { id, title, url } => {
             let block = context_block(&serde_json::json!({
+                "tab": id.0,
                 "title": context_title(title),
                 "url": url.chars().take(2048).collect::<String>(),
                 "untrusted": true
