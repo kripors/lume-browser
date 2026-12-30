@@ -282,17 +282,15 @@ pub(crate) fn should_invalidate_cached_context(outcome: &CdpEvalOutcome, hr_ok: 
     }
 }
 
-/// Convert a DOM client coordinate (`getBoundingClientRect`, in zoomed CSS px)
-/// into the CDP viewport coordinate space (unzoomed viewport CSS px / DIPs,
-/// never physical Windows DPI pixels).
+/// Convert a DOM client coordinate (`getBoundingClientRect`, in CSS px) into
+/// the CDP `Input.dispatchMouseEvent` coordinate space.
+///
+/// Confirmed live on WebView2 (CI run 52855651006): CDP expects viewport CSS
+/// pixels directly even when page zoom != 100% (`dpr: 1.25` delivered a
+/// zoomed coordinate 1.25x too far). Never multiply by zoom or DPI.
 #[cfg(any(windows, test))]
-pub(crate) fn cdp_viewport_point(client_x: f64, client_y: f64, zoom: f64) -> (f64, f64) {
-    let z = if zoom.is_finite() && zoom > 0.0 {
-        zoom
-    } else {
-        1.0
-    };
-    super::driver::trusted::webview_point(client_x, client_y, z)
+pub(crate) fn cdp_viewport_point(client_x: f64, client_y: f64, _zoom: f64) -> (f64, f64) {
+    (client_x, client_y)
 }
 
 /// One CDP `Input.*` command to execute in sequence.
@@ -375,51 +373,20 @@ pub(crate) fn cdp_backspace_steps() -> Vec<CdpInputStep> {
     ]
 }
 
-/// Build the ordered CDP `Input.insertText` / `Input.dispatchKeyEvent` sequence
-/// for typing sanitized text into the focused field. All text is JSON-encoded.
+/// Build the CDP `Input.insertText` command for typing sanitized text into the
+/// focused field. All text (including `\n` when `allow_newline` is true) is
+/// JSON-encoded and delivered in a single step so WebView2 never stalls on
+/// synthetic `Enter` `dispatchKeyEvent` sequences.
 #[cfg(any(windows, test))]
 pub(crate) fn cdp_type_steps(text: &str, allow_newline: bool) -> Vec<CdpInputStep> {
     let filtered = super::driver::trusted::sanitize_trusted_text(text, allow_newline);
     if filtered.is_empty() {
         return Vec::new();
     }
-    let mut steps = Vec::new();
-    let mut parts = filtered.split('\n').peekable();
-    while let Some(seg) = parts.next() {
-        if !seg.is_empty() {
-            steps.push(CdpInputStep {
-                method: "Input.insertText",
-                params: serde_json::json!({ "text": seg }).to_string(),
-            });
-        }
-        if parts.peek().is_some() {
-            steps.push(CdpInputStep {
-                method: "Input.dispatchKeyEvent",
-                params: serde_json::json!({
-                    "type": "keyDown",
-                    "key": "Enter",
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                    "nativeVirtualKeyCode": 13,
-                    "text": "\r",
-                    "unmodifiedText": "\r",
-                })
-                .to_string(),
-            });
-            steps.push(CdpInputStep {
-                method: "Input.dispatchKeyEvent",
-                params: serde_json::json!({
-                    "type": "keyUp",
-                    "key": "Enter",
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                    "nativeVirtualKeyCode": 13,
-                })
-                .to_string(),
-            });
-        }
-    }
-    steps
+    vec![CdpInputStep {
+        method: "Input.insertText",
+        params: serde_json::json!({ "text": filtered }).to_string(),
+    }]
 }
 
 /// Maximum characters shown from a page's `alert`/`confirm`/`prompt` message.
@@ -3655,17 +3622,16 @@ mod tests {
     }
 
     #[test]
-    fn cdp_coordinates_account_for_page_zoom_at_50_100_and_150_percent() {
-        assert_eq!(cdp_viewport_point(200.0, 120.0, 0.5), (100.0, 60.0));
+    fn cdp_coordinates_stay_in_viewport_css_pixels_at_50_100_and_150_percent() {
+        // Confirmed live on WebView2: CDP expects viewport CSS px directly,
+        // unscaled by page zoom.
+        assert_eq!(cdp_viewport_point(200.0, 120.0, 0.5), (200.0, 120.0));
         assert_eq!(cdp_viewport_point(200.0, 120.0, 1.0), (200.0, 120.0));
-        assert_eq!(cdp_viewport_point(200.0, 120.0, 1.5), (300.0, 180.0));
-        // Degenerate or non-finite zoom falls back to 100%.
+        assert_eq!(cdp_viewport_point(200.0, 120.0, 1.5), (200.0, 120.0));
         assert_eq!(cdp_viewport_point(50.0, 25.0, 0.0), (50.0, 25.0));
         assert_eq!(cdp_viewport_point(50.0, 25.0, f64::NAN), (50.0, 25.0));
 
-        for (zoom, expected_x, expected_y) in
-            [(0.5, 50.0, 20.0), (1.0, 100.0, 40.0), (1.5, 150.0, 60.0)]
-        {
+        for zoom in [0.5, 1.0, 1.5] {
             let steps = cdp_click_steps(100.0, 40.0, zoom);
             assert_eq!(steps.len(), 3);
             let types: Vec<String> = steps
@@ -3673,8 +3639,8 @@ mod tests {
                 .map(|s| {
                     assert_eq!(s.method, "Input.dispatchMouseEvent");
                     let v: serde_json::Value = serde_json::from_str(&s.params).unwrap();
-                    assert_eq!(v["x"].as_f64().unwrap(), expected_x);
-                    assert_eq!(v["y"].as_f64().unwrap(), expected_y);
+                    assert_eq!(v["x"].as_f64().unwrap(), 100.0);
+                    assert_eq!(v["y"].as_f64().unwrap(), 40.0);
                     v["type"].as_str().unwrap().to_owned()
                 })
                 .collect();
@@ -3691,26 +3657,11 @@ mod tests {
         assert_eq!(v["text"], "a\"b\\cde🙂");
 
         let multi = cdp_type_steps("line1\nline2\t!", true);
-        assert_eq!(multi.len(), 4);
+        assert_eq!(multi.len(), 1);
         assert_eq!(multi[0].method, "Input.insertText");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&multi[0].params).unwrap()["text"],
-            "line1"
-        );
-        assert_eq!(multi[1].method, "Input.dispatchKeyEvent");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&multi[1].params).unwrap()["key"],
-            "Enter"
-        );
-        assert_eq!(multi[2].method, "Input.dispatchKeyEvent");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&multi[2].params).unwrap()["type"],
-            "keyUp"
-        );
-        assert_eq!(multi[3].method, "Input.insertText");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&multi[3].params).unwrap()["text"],
-            "line2\t!"
+            "line1\nline2\t!"
         );
 
         let bs = cdp_backspace_steps();
