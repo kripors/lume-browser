@@ -63,19 +63,21 @@ jobs:
             $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $bmp.Save("$PWD/shots/$n.png")
             $q = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
-            Write-Host "$n alive=$([bool]$q) responding=$($q.Responding) title=$($q.MainWindowTitle)"
+            Write-Host "$n alive=$([bool]$q) responding=$($q.Responding) title=$($q.MainWindowTitle) front=$([W.U]::GetForegroundWindow() -eq $h)"
           }
           $sh = New-Object -ComObject WScript.Shell
           function Keys($k, $s = 2) { [void]$sh.AppActivate($p.Id); Start-Sleep -Milliseconds 400; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep $s }
           function Go($u, $s = 6) { Keys '^l' 1; Keys $u 1; Keys '{ENTER}' $s }
-          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e); [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h,int x,int y,int w,int t,bool r);'
+          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e); [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h,int x,int y,int w,int t,bool r);'
           function Click($x, $yy, $right = $false) { [void][W.U]::SetCursorPos($x, $yy); Start-Sleep -Milliseconds 200; if ($right) { [W.U]::mouse_event(8,0,0,0,0); [W.U]::mouse_event(16,0,0,0,0) } else { [W.U]::mouse_event(2,0,0,0,0); [W.U]::mouse_event(4,0,0,0,0) }; Start-Sleep 2 }
           function Send($k, $s = 2) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep $s }
           function Nav($u, $s = 6) { Send '^l' 1; Send $u 1; Send '{ENTER}' $s }
-          function Run() { $script:p = Start-Process out/Lume/lume.exe -PassThru; Start-Sleep 12; $script:h = (Get-Process -Id $p.Id).MainWindowHandle; [void][W.U]::MoveWindow($h, 0, 0, 1000, 700, $true); [void][W.U]::SetForegroundWindow($h); Start-Sleep 1 }
+          function Clear-Desk() { Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $p.Id } | ForEach-Object { [void][W.U]::ShowWindow($_.MainWindowHandle, 6) }; Start-Sleep 1 }
+          function Front() { Clear-Desk; [void][W.U]::ShowWindow($h, 9); Start-Sleep 1; Click 500 15 }
+          function Run() { $script:p = Start-Process out/Lume/lume.exe -PassThru; Start-Sleep 12; $script:h = (Get-Process -Id $p.Id).MainWindowHandle; [void][W.U]::MoveWindow($h, 0, 0, 1000, 700, $true); [void][W.U]::SetForegroundWindow($h); Start-Sleep 1; Front }
           Run; Shot '01-start'
           Nav 'https://example.com'; Shot '02-example'
-          [void][W.U]::ShowWindow($h, 6); Start-Sleep 1; [void][W.U]::ShowWindow($h, 9); Start-Sleep 1
+          [void][W.U]::ShowWindow($h, 6); Start-Sleep 2; Front
           Nav 'https://en.wikipedia.org/wiki/Lisbon' 8; Shot '03-after-minimize'
           Send '^t' 2; Nav 'https://github.com/kripors/nao-existe-404' 8; Shot '04-http404'
           Send '^t' 2; Nav 'http://nao-existe-lume.invalid' 8; Shot '05-dns-error'
@@ -92,6 +94,7 @@ jobs:
           [void](Get-Process -Id $p.Id).CloseMainWindow(); Start-Sleep 5
           Write-Host "exited=$($p.HasExited) code=$($p.ExitCode) leftover=$((Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count)"
           Run; Start-Sleep 5; Shot '14-reopened'
+          Send '^1' 8; Shot '15-first-tab'; Send '^2' 8; Shot '16-second-tab'
           Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 3 -ErrorAction SilentlyContinue | Format-List Message
       - uses: actions/upload-artifact@v4
         if: always()
