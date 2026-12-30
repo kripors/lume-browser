@@ -750,6 +750,18 @@ const PT: &[(&str, &str)] = &[
         "Comet bookmarks file is not valid.",
         "Arquivo de favoritos do Comet inválido.",
     ),
+    // Appearance and model menu
+    ("Change connection…", "Mudar conexão…"),
+    ("Color theme", "Tema de cor"),
+    ("Wallpaper", "Papel de parede"),
+    ("Graphite", "Grafite"),
+    ("Forest", "Floresta"),
+    ("Sunset", "Pôr do sol"),
+    ("Rose", "Rosa"),
+    ("None", "Nenhum"),
+    ("Dunes", "Dunas"),
+    ("Mist", "Névoa"),
+    ("Night", "Noite"),
 ];
 
 #[cfg(test)]

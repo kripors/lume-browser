@@ -5,6 +5,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Lume</title>
 <link rel="stylesheet" href="lume://chrome/pages.css">
+<link rel="stylesheet" href="lume://chrome/themes.css">
 </head>
 <body>
 <div id="app">
@@ -80,8 +81,68 @@
         <label class="check-row"><input type="checkbox" id="set-reopen-tabs" data-setting="reopen_tabs"> <span>Reopen last tabs when Lume starts</span></label>
       </section>
 
-      <section class="settings-group" id="settings-new-tab" hidden aria-labelledby="sg-new-tab">
+      <section class="settings-group" id="settings-new-tab" aria-labelledby="sg-new-tab">
         <h2 id="sg-new-tab">New tab</h2>
+        <div class="swatch-block">
+          <h3 id="color-theme-label">Color theme</h3>
+          <div class="swatch-grid" role="radiogroup" aria-labelledby="color-theme-label" data-swatch-group="color_theme">
+            <label class="swatch-option">
+              <input type="radio" name="color_theme" value="lume" checked>
+              <span class="swatch-preview swatch-color-lume" aria-hidden="true"></span>
+              <span class="swatch-name">Lume</span>
+            </label>
+            <label class="swatch-option">
+              <input type="radio" name="color_theme" value="graphite">
+              <span class="swatch-preview swatch-color-graphite" aria-hidden="true"></span>
+              <span class="swatch-name">Graphite</span>
+            </label>
+            <label class="swatch-option">
+              <input type="radio" name="color_theme" value="forest">
+              <span class="swatch-preview swatch-color-forest" aria-hidden="true"></span>
+              <span class="swatch-name">Forest</span>
+            </label>
+            <label class="swatch-option">
+              <input type="radio" name="color_theme" value="sunset">
+              <span class="swatch-preview swatch-color-sunset" aria-hidden="true"></span>
+              <span class="swatch-name">Sunset</span>
+            </label>
+            <label class="swatch-option">
+              <input type="radio" name="color_theme" value="rose">
+              <span class="swatch-preview swatch-color-rose" aria-hidden="true"></span>
+              <span class="swatch-name">Rose</span>
+            </label>
+          </div>
+        </div>
+        <div class="swatch-block">
+          <h3 id="wallpaper-label">Wallpaper</h3>
+          <div class="swatch-grid" role="radiogroup" aria-labelledby="wallpaper-label" data-swatch-group="wallpaper">
+            <label class="swatch-option">
+              <input type="radio" name="wallpaper" value="" checked>
+              <span class="swatch-preview swatch-wp-none" aria-hidden="true"></span>
+              <span class="swatch-name">None</span>
+            </label>
+            <label class="swatch-option">
+              <input type="radio" name="wallpaper" value="aurora">
+              <span class="swatch-preview swatch-wp-aurora" aria-hidden="true"></span>
+              <span class="swatch-name">Aurora</span>
+            </label>
+            <label class="swatch-option">
+              <input type="radio" name="wallpaper" value="dunes">
+              <span class="swatch-preview swatch-wp-dunes" aria-hidden="true"></span>
+              <span class="swatch-name">Dunes</span>
+            </label>
+            <label class="swatch-option">
+              <input type="radio" name="wallpaper" value="mist">
+              <span class="swatch-preview swatch-wp-mist" aria-hidden="true"></span>
+              <span class="swatch-name">Mist</span>
+            </label>
+            <label class="swatch-option">
+              <input type="radio" name="wallpaper" value="night">
+              <span class="swatch-preview swatch-wp-night" aria-hidden="true"></span>
+              <span class="swatch-name">Night</span>
+            </label>
+          </div>
+        </div>
       </section>
 
       <section class="settings-group" aria-labelledby="sg-tabs">
@@ -102,7 +163,7 @@
         </div>
       </section>
 
-      <section class="settings-group" aria-labelledby="sg-agent">
+      <section class="settings-group" id="settings-agent" aria-labelledby="sg-agent">
         <h2 id="sg-agent">Agent</h2>
         <p class="hint">The connection Agent chat uses.</p>
         <div id="agent-options" class="radio-list" role="radiogroup" aria-labelledby="sg-agent" tabindex="-1"></div>

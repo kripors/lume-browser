@@ -1,0 +1,143 @@
+/* Color themes for panel.css, chrome.css and pages.css.
+   "lume" uses each stylesheet's built-in defaults, so it needs no rules here.
+   Private windows (body.private in chrome.css) are never affected: rules only
+   target :root and exclude documents carrying body.private.
+   --destructive, --agent and --agent-bg stay unchanged across all themes. */
+
+/* ---- Light mode ---- */
+
+:root[data-color="graphite"]:not(:has(body.private)) {
+  --dominant: #FFFFFF;
+  --secondary: #F0F1F4;
+  --accent: #3F4756;
+  --text: #181A1F;
+  --text-secondary: #575C66;
+  --separator: #D5D8DF;
+  --link: #3F4756;
+  --on-accent: #FFFFFF;
+  --badge-text: #FFFFFF;
+}
+:root[data-color="graphite"]:has(#tab-strip):not(:has(body.private)) {
+  --dominant: #E4E6EB;
+  --secondary: #FFFFFF;
+  --tab-shadow: 0 1px 2px rgba(20, 22, 28, 0.14);
+}
+
+:root[data-color="forest"]:not(:has(body.private)) {
+  --dominant: #FFFFFF;
+  --secondary: #ECF3EE;
+  --accent: #1E6B47;
+  --text: #15221B;
+  --text-secondary: #4E6357;
+  --separator: #CCDCD2;
+  --link: #1E6B47;
+  --on-accent: #FFFFFF;
+  --badge-text: #FFFFFF;
+}
+:root[data-color="forest"]:has(#tab-strip):not(:has(body.private)) {
+  --dominant: #DFECE4;
+  --secondary: #FFFFFF;
+  --tab-shadow: 0 1px 2px rgba(18, 42, 28, 0.14);
+}
+
+:root[data-color="sunset"]:not(:has(body.private)) {
+  --dominant: #FFFFFF;
+  --secondary: #F8F0E8;
+  --accent: #A84106;
+  --text: #271A12;
+  --text-secondary: #6A5344;
+  --separator: #E5D4C3;
+  --link: #A84106;
+  --on-accent: #FFFFFF;
+  --badge-text: #FFFFFF;
+}
+:root[data-color="sunset"]:has(#tab-strip):not(:has(body.private)) {
+  --dominant: #F2E5D7;
+  --secondary: #FFFFFF;
+  --tab-shadow: 0 1px 2px rgba(52, 28, 12, 0.14);
+}
+
+:root[data-color="rose"]:not(:has(body.private)) {
+  --dominant: #FFFFFF;
+  --secondary: #F7EEF2;
+  --accent: #AD2458;
+  --text: #26161D;
+  --text-secondary: #68505B;
+  --separator: #E3CED8;
+  --link: #AD2458;
+  --on-accent: #FFFFFF;
+  --badge-text: #FFFFFF;
+}
+:root[data-color="rose"]:has(#tab-strip):not(:has(body.private)) {
+  --dominant: #F1E1E8;
+  --secondary: #FFFFFF;
+  --tab-shadow: 0 1px 2px rgba(48, 16, 30, 0.14);
+}
+
+/* ---- Dark mode ---- */
+
+@media (prefers-color-scheme: dark) {
+  :root[data-color="graphite"]:not(:has(body.private)) {
+    --dominant: #17191E;
+    --secondary: #21242B;
+    --accent: #B4BCCB;
+    --text: #F0F1F5;
+    --text-secondary: #A5AAB5;
+    --separator: #353944;
+    --link: #B4BCCB;
+    --on-accent: #111317;
+    --badge-text: #111317;
+  }
+  :root[data-color="graphite"]:has(#tab-strip):not(:has(body.private)) {
+    --dominant: #111317;
+    --secondary: #282B33;
+  }
+
+  :root[data-color="forest"]:not(:has(body.private)) {
+    --dominant: #121C17;
+    --secondary: #1A2720;
+    --accent: #6FD4A0;
+    --text: #ECF5EF;
+    --text-secondary: #9DB5A7;
+    --separator: #2B3E34;
+    --link: #6FD4A0;
+    --on-accent: #0D1511;
+    --badge-text: #0D1511;
+  }
+  :root[data-color="forest"]:has(#tab-strip):not(:has(body.private)) {
+    --dominant: #0D1511;
+    --secondary: #22322A;
+  }
+
+  :root[data-color="sunset"]:not(:has(body.private)) {
+    --dominant: #201712;
+    --secondary: #2D211A;
+    --accent: #F5A35C;
+    --text: #FAF2EB;
+    --text-secondary: #C2AB9B;
+    --separator: #453429;
+    --link: #F5A35C;
+    --on-accent: #17100C;
+    --badge-text: #17100C;
+  }
+  :root[data-color="sunset"]:has(#tab-strip):not(:has(body.private)) {
+    --dominant: #17100C;
+    --secondary: #34261E;
+  }
+
+  :root[data-color="rose"]:not(:has(body.private)) {
+    --dominant: #20161C;
+    --secondary: #2D1F27;
+    --accent: #F28EB5;
+    --text: #F9EFF4;
+    --text-secondary: #C2A5B3;
+    --separator: #452F3C;
+    --link: #F28EB5;
+    --on-accent: #170F14;
+    --badge-text: #170F14;
+  }
+  :root[data-color="rose"]:has(#tab-strip):not(:has(body.private)) {
+    --dominant: #170F14;
+    --secondary: #34232D;
+  }
+}
