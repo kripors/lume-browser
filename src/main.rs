@@ -690,11 +690,18 @@ fn main() -> Result<()> {
                 }
             }
             Event::WindowEvent {
-                event: WindowEvent::KeyboardInput { event: key, .. },
+                event:
+                    WindowEvent::KeyboardInput {
+                        event: key,
+                        is_synthetic,
+                        ..
+                    },
                 window_id,
                 ..
             } => {
-                if key.state != ElementState::Pressed {
+                // tao repeats the keys still held when a window gets the
+                // focus: a new private window would open another one.
+                if key.state != ElementState::Pressed || is_synthetic {
                     return;
                 }
                 let Some(i) = by_id(&windows, window_id).or_else(|| windows.len().checked_sub(1))
@@ -735,10 +742,12 @@ fn main() -> Result<()> {
                         // new tao window; every other action is scoped to
                         // the focused window's TabModel (SHELL-01/06).
                         if action == browser::shortcuts::ShortcutAction::NewPrivateWindow {
-                            if let Ok(w) = open_private_window(
-                                event_loop,
-                                acp_runtime.as_ref().map(|r| r.handle().clone()),
-                            ) {
+                            if !key.repeat
+                                && let Ok(w) = open_private_window(
+                                    event_loop,
+                                    acp_runtime.as_ref().map(|r| r.handle().clone()),
+                                )
+                            {
                                 windows.push(w);
                             }
                         } else {

@@ -12682,6 +12682,11 @@ impl BrowserWindow {
     #[cfg(windows)]
     pub fn restore_keyboard(&self) {
         use wry::WebViewExtWindows;
+        // A late event: another window has the user now. Taking the keyboard
+        // back would make the two windows fight for it.
+        if !self.is_focused() {
+            return;
+        }
         if super::windows::restore_keyboard_focus(self.window.id()) {
             return;
         }
