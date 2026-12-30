@@ -744,19 +744,34 @@ impl JsPageDriver {
             let href_before = self.top_href(tab, Duration::from_secs(3));
             let arm = format!("armTrusted({ref_arg})");
             let _ = self.dispatch(tab, self.verb_script(arm));
-            self.dispatch_trusted_post(
+            if let Err(e) = self.dispatch_trusted_post(
                 tab,
                 TrustedPost::Click {
                     client_x: cx,
                     client_y: cy,
                 },
-            )?;
+            ) {
+                let blocked = self.disarm_trusted(tab);
+                return Err(if blocked {
+                    DriverError::ActionChanged
+                } else {
+                    e
+                });
+            }
             let deadline = Instant::now() + Duration::from_millis(600);
             loop {
-                if self.trusted_hit(tab) {
+                let (hit, blocked) = self.trusted_hit_status(tab);
+                if blocked {
+                    let _ = self.disarm_trusted(tab);
+                    return Err(DriverError::ActionChanged);
+                }
+                if hit {
                     break;
                 }
                 if Instant::now() >= deadline {
+                    if self.disarm_trusted(tab) {
+                        return Err(DriverError::ActionChanged);
+                    }
                     if self.href_moved(tab, href_before) {
                         return Ok(ClickOutcome {
                             clicked: true,
@@ -766,6 +781,9 @@ impl JsPageDriver {
                     return Err(DriverError::TrustedInputUnavailable);
                 }
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            if self.disarm_trusted(tab) {
+                return Err(DriverError::ActionChanged);
             }
             return Ok(ClickOutcome {
                 clicked: true,
@@ -822,30 +840,48 @@ impl JsPageDriver {
                 .get("preValue")
                 .and_then(|x| x.as_str())
                 .map(str::to_string);
-            // Single-line fields never see a newline from trusted
-            // typing (no accidental Return/submit); existing content
-            // was selected page-side so typing replaces it.
-            let effective: String = if multiline {
-                value.to_string()
-            } else {
-                value.chars().filter(|c| *c != '\n' && *c != '\r').collect()
-            };
+            // Strip control chars (keeping \n and \t only in multiline fields).
+            let effective = super::trusted::sanitize_trusted_text(value, multiline);
             // Empty request: typing "" is a no-op that would leave the
             // selected text in place; Backspace clears it instead.
-            self.dispatch_trusted_post(tab, trusted_fill_post(&effective, multiline))?;
+            if let Err(e) =
+                self.dispatch_trusted_post(tab, trusted_fill_post(&effective, multiline))
+            {
+                let blocked = self.disarm_trusted(tab);
+                return Err(if blocked {
+                    DriverError::ActionChanged
+                } else {
+                    e
+                });
+            }
             // NSEvent delivery may be asynchronous: poll the read-back on
             // the caller thread (never the main thread) until the
             // typed text lands or the bound elapses.
             let deadline = Instant::now() + Duration::from_millis(1500);
-            let mut readback = self
-                .read_value(tab, r)
-                .ok_or_else(|| DriverError::Js("trusted fill: missing readback".into()))?;
+            let mut readback = match self.read_value(tab, r) {
+                Some(v) => v,
+                None => {
+                    let blocked = self.disarm_trusted(tab);
+                    return Err(if blocked {
+                        DriverError::ActionChanged
+                    } else {
+                        DriverError::Js("trusted fill: missing readback".into())
+                    });
+                }
+            };
             while readback.trim() != effective.trim() && Instant::now() < deadline {
+                if self.trusted_hit_status(tab).1 {
+                    let _ = self.disarm_trusted(tab);
+                    return Err(DriverError::ActionChanged);
+                }
                 std::thread::sleep(Duration::from_millis(10));
                 match self.read_value(tab, r) {
                     Some(v) => readback = v,
                     None => break,
                 }
+            }
+            if self.disarm_trusted(tab) {
+                return Err(DriverError::ActionChanged);
             }
             check_fill_readback(&effective, &readback, true)?;
             let evidence = self.wait_for_evidence(tab, href_before);
@@ -1066,15 +1102,30 @@ impl JsPageDriver {
         v.get("value").and_then(|x| x.as_str()).map(str::to_string)
     }
 
-    /// Whether a trusted mousedown/click was observed at the target
-    /// (prelude `trustedHit`). False when unreadable.
-    fn trusted_hit(&self, tab: TabId) -> bool {
+    /// Whether a trusted mousedown/click was observed at the target and
+    /// whether the capture guard blocked an event (prelude `trustedHit`).
+    fn trusted_hit_status(&self, tab: TabId) -> (bool, bool) {
         let body = match self.dispatch(tab, self.verb_script("trustedHit()".to_string())) {
+            Ok(b) => b,
+            Err(_) => return (false, false),
+        };
+        match decode_envelope(&body) {
+            Ok(v) => (
+                v.get("hit").and_then(|x| x.as_bool()).unwrap_or(false),
+                v.get("blocked").and_then(|x| x.as_bool()).unwrap_or(false),
+            ),
+            Err(_) => (false, false),
+        }
+    }
+
+    /// Disarm the page-side capture guard and report whether it blocked an event.
+    fn disarm_trusted(&self, tab: TabId) -> bool {
+        let body = match self.dispatch(tab, self.verb_script("disarmTrusted()".to_string())) {
             Ok(b) => b,
             Err(_) => return false,
         };
         match decode_envelope(&body) {
-            Ok(v) => v.get("hit").and_then(|x| x.as_bool()).unwrap_or(false),
+            Ok(v) => v.get("blocked").and_then(|x| x.as_bool()).unwrap_or(false),
             Err(_) => false,
         }
     }

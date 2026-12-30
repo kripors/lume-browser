@@ -9,6 +9,15 @@
 
 use super::DriverError;
 
+/// Strip every control character from trusted-typing text, keeping `\n` and
+/// `\t` only when the target field is multiline (blocks NSEnterCharacter U+0003,
+/// `\r`, NUL, ESC, etc.).
+pub fn sanitize_trusted_text(text: &str, multiline: bool) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() || (multiline && matches!(c, '\n' | '\t')))
+        .collect()
+}
+
 /// Client CSS point → webview-local points: one CSS px is `zoom`
 /// points (at pageZoom 1.25 a 1000-pt view reports innerWidth 800).
 /// Pure; the caller converts this with `convertPoint:toView:nil`,
@@ -201,6 +210,20 @@ mod tests {
         assert_eq!(
             macos::grapheme_chunks("e\u{301}\u{302}"),
             vec!["e\u{301}\u{302}"]
+        );
+    }
+
+    #[test]
+    fn sanitize_trusted_text_strips_controls_except_multiline_newline_and_tab() {
+        // Single-line strips every control char, including NSEnterCharacter (U+0003), \n, \r, \t, NUL, ESC.
+        assert_eq!(
+            sanitize_trusted_text("a\u{0003}b\nc\rd\te\u{0000}\u{001b}\u{007f}f", false),
+            "abcdef"
+        );
+        // Multiline keeps \n and \t, still strips U+0003, \r, NUL, ESC, DEL, C1 controls.
+        assert_eq!(
+            sanitize_trusted_text("a\u{0003}b\nc\rd\te\u{0000}\u{001b}\u{0085}f", true),
+            "ab\ncd\tef"
         );
     }
 }
