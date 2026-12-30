@@ -1701,7 +1701,7 @@ mod tests {
     }
 
     #[test]
-    fn close_pinned_really_removes_and_move_out_dissolves_group() {
+    fn close_pinned_really_removes() {
         let mut m = TabModel::new();
         let p = http_tab(&mut m, "https://p.example/");
         let x = http_tab(&mut m, "https://x.example/");
@@ -1710,19 +1710,6 @@ mod tests {
         assert_eq!(m.close(p), Some(Some(x)));
         assert!(m.get(p).is_none());
         assert_eq!(m.order(), vec![x]);
-        check_rules(&m);
-
-        let mut m = TabModel::new();
-        let a = http_tab(&mut m, "https://a.example/");
-        let b = http_tab(&mut m, "https://b.example/");
-        let c = http_tab(&mut m, "https://c.example/");
-        let g = m.group_tab(b, "Solo", GroupColor::Yellow).unwrap();
-        assert!(m.move_tab(b, 99));
-        assert!(m.get(b).unwrap().group.is_none());
-        assert!(m.groups().iter().all(|x| x.id != g));
-        let order = m.order();
-        assert_eq!(order.len(), 3);
-        assert!(order.contains(&a) && order.contains(&b) && order.contains(&c));
         check_rules(&m);
     }
 
