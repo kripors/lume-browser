@@ -5551,7 +5551,7 @@ mod tests {
     #[test]
     fn revoke_after_enqueue_zero_evaluations() {
         let (fake, state, hub, _conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
-        state.slow_ms.store(300, Ordering::Relaxed);
+        state.slow_ms.store(1500, Ordering::Relaxed);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
         let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
@@ -5574,7 +5574,7 @@ mod tests {
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(500));
         fake.revoke_session(1);
         let v = handle.join().unwrap();
         assert_eq!(v["error"]["code"], "revoked", "{v}");
@@ -6146,7 +6146,7 @@ mod tests {
     #[test]
     fn queued_call_before_stop_refused_at_drain_zero_evals() {
         let (fake, state, hub, conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
-        state.slow_ms.store(300, Ordering::Relaxed);
+        state.slow_ms.store(1500, Ordering::Relaxed);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
         let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
@@ -6169,7 +6169,7 @@ mod tests {
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(500));
         hub.clear_turn_on_stop(conv);
         let v = handle.join().unwrap();
         assert_eq!(v["error"]["code"], "no_active_turn", "{v}");
@@ -8082,9 +8082,9 @@ mod tests {
 
         // Also refuses a call already queued in execution (slow_ms).
         hub.set_read_only(conv, false);
-        state.slow_ms.store(1000, Ordering::Relaxed);
+        state.slow_ms.store(1500, Ordering::Relaxed);
         let h_exec = spawn_click(&fake, &hub, 1, 41);
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(500));
         hub.set_read_only(conv, true);
         assert_eq!(h_exec.join().unwrap()["error"]["code"], "read_only");
         assert!(state.evals.lock().unwrap().is_empty());
@@ -8331,9 +8331,9 @@ mod tests {
 
         // Part A: changing call already queued in execution (slow_ms) is refused
         // even when the user resumes BEFORE it drains (epoch check, not flag alone).
-        state.slow_ms.store(120, Ordering::Relaxed);
+        state.slow_ms.store(1500, Ordering::Relaxed);
         let h_inflight = spawn_click(&fake, &hub, 1, 81);
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(500));
         assert!(hub.pause_agent(conv));
         assert!(hub.resume_agent(conv));
         assert_eq!(
@@ -8353,7 +8353,7 @@ mod tests {
             json!({"id": 1, "tool": "snapshot", "args": {"tab": 81}}),
         );
         let h_change = spawn_click(&fake, &hub, 1, 81);
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(500));
         assert!(hub.resume_agent(conv));
         assert!(
             h_read.join().unwrap().get("result").is_some(),
