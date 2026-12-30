@@ -1,0 +1,1782 @@
+//! Windows window-layer support: WebView2 environments/profiles, DPI-aligned
+//! bounds, accelerator keys, deferred popup menus, native Win32 dialogs,
+//! WebView2 off-lock helpers, and downloads.
+//!
+//! Pure DPI layout math lives at the top so its unit tests run on both macOS
+//! and Windows; all Win32/WebView2 calls live under `#[cfg(windows)]`.
+
+#[cfg(any(windows, test))]
+use tao::dpi::{PhysicalPosition, PhysicalSize};
+#[cfg(any(windows, test))]
+use wry::Rect;
+
+#[cfg(any(windows, test))]
+use super::window::{
+    CARD_GAP, CARD_INSET, PANEL_MAX_WIDTH, SIDE_MIN_WINDOW_WIDTH, SIDE_WIDTH, TabLayout,
+    chrome_height,
+};
+
+#[cfg(any(windows, test))]
+const MIN_PAGE_WIDTH_LOGICAL: f64 = 160.0;
+
+/// Compute pixel-aligned physical bounds for chrome, page, and panel on Windows
+/// given the window's physical inner size and DPI scale factor (e.g. 1.0, 1.25,
+/// 1.5, 2.0). Using physical coordinates directly avoids independent rounding
+/// drift between adjacent child HWNDs when `scale_factor` is fractional.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn physical_window_bounds(
+    physical_size: PhysicalSize<u32>,
+    scale_factor: f64,
+    choice: TabLayout,
+    bookmarks_bar: bool,
+    panel_open: bool,
+    panel_width: f64,
+    home: bool,
+    chrome_expanded: bool,
+) -> (Rect, Rect, Rect, TabLayout) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let w = physical_size.width as i32;
+    let h = physical_size.height as i32;
+    let logical_w = (f64::from(physical_size.width) / scale).round() as u32;
+    let layout = match choice {
+        TabLayout::Side if logical_w >= SIDE_MIN_WINDOW_WIDTH => TabLayout::Side,
+        _ => TabLayout::Top,
+    };
+
+    let px = |logical: f64| -> i32 { (logical * scale).round().max(0.0) as i32 };
+    let inset = px(CARD_INSET);
+    let gap = px(CARD_GAP);
+    let min_page = px(MIN_PAGE_WIDTH_LOGICAL);
+
+    let phys_rect = |x: i32, y: i32, rw: i32, rh: i32| -> Rect {
+        Rect {
+            position: PhysicalPosition::new(x.max(0), y.max(0)).into(),
+            size: PhysicalSize::new(rw.max(0) as u32, rh.max(0) as u32).into(),
+        }
+    };
+
+    let chrome_rect = if chrome_expanded {
+        phys_rect(0, 0, w, h)
+    } else {
+        match layout {
+            TabLayout::Top => {
+                phys_rect(0, 0, w, px(f64::from(chrome_height(bookmarks_bar))).min(h))
+            }
+            TabLayout::Side => phys_rect(0, 0, px(f64::from(SIDE_WIDTH)).min(w), h),
+        }
+    };
+
+    let left_overhead = match layout {
+        TabLayout::Top => inset,
+        TabLayout::Side => px(f64::from(SIDE_WIDTH)).min(w),
+    };
+    let max_panel = (w - left_overhead - gap - inset - min_page).max(0);
+    let panel_w = if panel_open {
+        px(panel_width.clamp(0.0, PANEL_MAX_WIDTH)).min(max_panel)
+    } else {
+        0
+    };
+    let active_gap = if panel_w > 0 { gap } else { 0 };
+
+    let (top, content_h) = match layout {
+        TabLayout::Top => {
+            let t = px(f64::from(chrome_height(bookmarks_bar))).min(h);
+            (t, (h - t - inset).max(0))
+        }
+        TabLayout::Side => (inset.min(h), (h - 2 * inset).max(0)),
+    };
+
+    let page_x = left_overhead.min(w);
+    let page_w = (w - page_x - inset - panel_w - active_gap).max(0);
+    let page_rect = phys_rect(page_x, top, page_w, content_h);
+
+    let panel_rect = if home {
+        let home_w = (w - page_x - inset).max(0);
+        phys_rect(page_x, top, home_w, content_h)
+    } else {
+        let panel_x = (w - inset - panel_w).max(0);
+        phys_rect(panel_x, top, panel_w, content_h)
+    };
+
+    (chrome_rect, page_rect, panel_rect, layout)
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use anyhow::Result;
+    use muda::ContextMenu;
+    use tao::window::WindowId;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::*;
+    use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED, HWND, RECT};
+    use windows::Win32::Globalization::{
+        GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES, MAX_LOCALE_NAME,
+    };
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetFocus, GetKeyState, VK_CONTROL, VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN, VK_SHIFT,
+    };
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOS_FORCEFILESYSTEM, FOS_NOREADONLYRETURN, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+        FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
+        ILCreateFromPathW, ILFree, IShellItem, SHCreateItemFromParsingName, SHFILEOPSTRUCTW,
+        SHFileOperationW, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOP, IDOK, IsChild, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MessageBoxW, SW_HIDE,
+        SW_SHOW, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    };
+    use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
+    use wry::Rect;
+
+    use crate::browser::shortcuts::{
+        ShortcutAction, WindowsKeyDecision, WindowsModifiers, classify_windows_key,
+    };
+    use crate::browser::tabs::TabId;
+    use crate::browser::window::{settings_snapshot, wake_loop};
+
+    // ---- WebView2 environments & profiles ----
+
+    struct PrivateEnvState {
+        env: ICoreWebView2Environment,
+        dir: PathBuf,
+    }
+
+    thread_local! {
+        static NORMAL_ENV: RefCell<Option<ICoreWebView2Environment>> = const { RefCell::new(None) };
+        static PRIVATE_ENV: RefCell<Option<PrivateEnvState>> = const { RefCell::new(None) };
+        static SHORTCUT_QUEUE: RefCell<Vec<(WindowId, ShortcutAction)>> = const { RefCell::new(Vec::new()) };
+        static POPUP_QUEUE: RefCell<Vec<PendingPopup>> = const { RefCell::new(Vec::new()) };
+        static FOLDER_PICKER_QUEUE: RefCell<Vec<(isize, Option<PathBuf>)>> = const { RefCell::new(Vec::new()) };
+        static FULLSCREEN_QUEUE: RefCell<Vec<(WindowId, TabId, bool)>> = const { RefCell::new(Vec::new()) };
+        static PAGE_CLOSED_QUEUE: RefCell<Vec<(WindowId, TabId)>> = const { RefCell::new(Vec::new()) };
+        static DOWNLOAD_SETTLE_QUEUE: RefCell<Vec<(WindowId, TabId)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    enum PendingPopup {
+        Menu {
+            hwnd: isize,
+            rect: [f64; 4],
+            side: bool,
+            menu: muda::Menu,
+        },
+        AppMenu {
+            hwnd: isize,
+            rect: [f64; 4],
+            side: bool,
+        },
+    }
+
+    fn lume_local_data_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("lume")
+    }
+
+    /// Always under Lume's local data folder (`%LOCALAPPDATA%\lume\webview2`),
+    /// never beside the executable (which fails in read-only install folders).
+    pub fn normal_user_data_dir() -> PathBuf {
+        lume_local_data_dir().join("webview2")
+    }
+
+    /// Remove any leftover `private-*` directories from an earlier crash.
+    pub fn cleanup_stale_private_dirs() {
+        let base = lume_local_data_dir();
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("private-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    fn create_environment(data_dir: &Path) -> Result<ICoreWebView2Environment> {
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+        let (tx, rx) = mpsc::channel::<windows::core::Result<ICoreWebView2Environment>>();
+        let options = CoreWebView2EnvironmentOptions::default();
+        // Omit `--autoplay-policy=no-user-gesture-required` so per-webview
+        // `COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY` controls media autoplay.
+        unsafe {
+            options.set_additional_browser_arguments(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection".to_string(),
+            );
+            let lcid = GetUserDefaultUILanguage();
+            let mut lang = [0u16; MAX_LOCALE_NAME as usize];
+            let len = LCIDToLocaleName(lcid as u32, Some(&mut lang), LOCALE_ALLOW_NEUTRAL_NAMES);
+            if len > 1 {
+                options.set_language(String::from_utf16_lossy(&lang[..(len as usize - 1)]));
+            }
+            let dir_hstring = HSTRING::from(data_dir);
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &dir_hstring,
+                &ICoreWebView2EnvironmentOptions::from(options),
+                &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                    move |error_code, environment| {
+                        let result: windows::core::Result<ICoreWebView2Environment> = (|| {
+                            error_code?;
+                            environment.ok_or_else(|| windows::core::Error::from(E_POINTER))
+                        })(
+                        );
+                        tx.send(result)
+                            .map_err(|_| windows::core::Error::from(E_UNEXPECTED))
+                    },
+                )),
+            )?;
+        }
+        webview2_com::wait_with_pump(rx)?
+            .map_err(|e| anyhow::anyhow!("WebView2 environment failed: {e}"))
+    }
+
+    pub fn normal_environment() -> Result<ICoreWebView2Environment> {
+        if let Some(env) = NORMAL_ENV.with_borrow(|e| e.clone()) {
+            return Ok(env);
+        }
+        let env = create_environment(&normal_user_data_dir())?;
+        NORMAL_ENV.with_borrow_mut(|slot| *slot = Some(env.clone()));
+        Ok(env)
+    }
+
+    /// Separate environment rooted in a per-run temp directory under
+    /// `%LOCALAPPDATA%\lume\private-<uuid>`, wiped once the last private window
+    /// closes. Combined with `with_incognito(true)` and a unique profile name
+    /// per private window, nothing leaks into or out of the normal profile.
+    pub fn private_environment() -> Result<ICoreWebView2Environment> {
+        if let Some(env) = PRIVATE_ENV.with_borrow(|e| e.as_ref().map(|p| p.env.clone())) {
+            return Ok(env);
+        }
+        let dir = lume_local_data_dir().join(format!("private-{}", uuid::Uuid::new_v4()));
+        let env = create_environment(&dir)?;
+        PRIVATE_ENV.with_borrow_mut(|slot| {
+            *slot = Some(PrivateEnvState {
+                env: env.clone(),
+                dir,
+            });
+        });
+        Ok(env)
+    }
+
+    pub fn new_private_profile_name() -> String {
+        format!("lume-priv-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    pub fn delete_webview_profile(wv: &ICoreWebView2) {
+        if let Ok(wv13) = wv.cast::<ICoreWebView2_13>()
+            && let Ok(profile) = unsafe { wv13.Profile() }
+            && let Ok(profile8) = profile.cast::<ICoreWebView2Profile8>()
+        {
+            let _ = unsafe { profile8.Delete() };
+        }
+    }
+
+    /// Release the private environment and erase its temporary folder from disk.
+    pub fn forget_private_environment() {
+        let taken = PRIVATE_ENV.with_borrow_mut(Option::take);
+        let Some(PrivateEnvState { env, dir }) = taken else {
+            return;
+        };
+        drop(env);
+        // msedgewebview2.exe can hold file locks briefly while shutting down;
+        // remove immediately and retry asynchronously for a few seconds if busy.
+        if std::fs::remove_dir_all(&dir).is_err() && dir.exists() {
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    // ---- Accelerator keys ----
+
+    fn read_modifiers() -> WindowsModifiers {
+        let down = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| -> bool {
+            unsafe { GetKeyState(i32::from(vk.0)) < 0 }
+        };
+        WindowsModifiers {
+            ctrl: down(VK_CONTROL),
+            shift: down(VK_SHIFT),
+            left_alt: down(VK_LMENU),
+            right_alt: down(VK_RMENU),
+            win: down(VK_LWIN) || down(VK_RWIN),
+        }
+    }
+
+    pub fn control_key_held() -> bool {
+        unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 }
+    }
+
+    pub fn attach_accelerator_handler(
+        controller: &ICoreWebView2Controller,
+        window_id: WindowId,
+        is_cheat_open: Box<dyn Fn() -> bool + 'static>,
+    ) {
+        let mut token = 0i64;
+        let _ = unsafe {
+            controller.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    args.KeyEventKind(&mut kind)?;
+                    let is_key_down = matches!(
+                        kind,
+                        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                            | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    );
+                    let mut vk = 0u32;
+                    args.VirtualKey(&mut vk)?;
+                    let mods = read_modifiers();
+                    let decision = classify_windows_key(
+                        vk,
+                        mods,
+                        is_key_down,
+                        is_cheat_open(),
+                        cfg!(debug_assertions),
+                    );
+                    match decision {
+                        WindowsKeyDecision::Action(action) => {
+                            args.SetHandled(true)?;
+                            SHORTCUT_QUEUE.with_borrow_mut(|q| q.push((window_id, action)));
+                            wake_loop();
+                        }
+                        WindowsKeyDecision::Block => {
+                            args.SetHandled(true)?;
+                        }
+                        WindowsKeyDecision::PassToPage => {
+                            args.SetHandled(false)?;
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+    }
+
+    pub fn drain_shortcut_actions() -> Vec<(WindowId, ShortcutAction)> {
+        SHORTCUT_QUEUE.with_borrow_mut(std::mem::take)
+    }
+
+    // ---- Deferred popup menus & folder picker ----
+
+    pub fn queue_popup_menu(hwnd: isize, rect: [f64; 4], side: bool, menu: muda::Menu) {
+        POPUP_QUEUE.with_borrow_mut(|q| {
+            q.push(PendingPopup::Menu {
+                hwnd,
+                rect,
+                side,
+                menu,
+            });
+        });
+        wake_loop();
+    }
+
+    pub fn queue_app_menu(hwnd: isize, rect: [f64; 4], side: bool) {
+        POPUP_QUEUE.with_borrow_mut(|q| {
+            q.push(PendingPopup::AppMenu { hwnd, rect, side });
+        });
+        wake_loop();
+    }
+
+    fn popup_position(rect: [f64; 4], side: bool) -> muda::dpi::Position {
+        let [x, y, w, h] = rect;
+        let (px, py) = if w == 0.0 && h == 0.0 {
+            (x, y)
+        } else if side {
+            (x + w, y)
+        } else {
+            (x, y + h)
+        };
+        muda::dpi::LogicalPosition::new(px, py).into()
+    }
+
+    /// Run deferred popup menus on the main loop outside any State lock or COM callback.
+    pub fn run_pending_popups(app_menu: &muda::Menu) {
+        let pending = POPUP_QUEUE.with_borrow_mut(std::mem::take);
+        for item in pending {
+            match item {
+                PendingPopup::Menu {
+                    hwnd,
+                    rect,
+                    side,
+                    menu,
+                } => {
+                    let pos = popup_position(rect, side);
+                    unsafe {
+                        let _ = menu.show_context_menu_for_hwnd(hwnd, Some(pos));
+                    }
+                }
+                PendingPopup::AppMenu { hwnd, rect, side } => {
+                    let pos = popup_position(rect, side);
+                    unsafe {
+                        let _ = app_menu.show_context_menu_for_hwnd(hwnd, Some(pos));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn queue_folder_picker(hwnd: isize, initial_dir: Option<PathBuf>) {
+        FOLDER_PICKER_QUEUE.with_borrow_mut(|q| q.push((hwnd, initial_dir)));
+        wake_loop();
+    }
+
+    pub fn drain_folder_picker_requests() -> Vec<(isize, Option<PathBuf>)> {
+        FOLDER_PICKER_QUEUE.with_borrow_mut(std::mem::take)
+    }
+
+    /// Real native Win32 yes/cancel question for external agent access.
+    /// Default button (`MB_DEFBUTTON2`), Escape, close button, and errors all
+    /// mean `false` ("don't allow"). Caller must not hold any State/settings lock.
+    pub fn confirm_external_access(hwnd: isize, title: &str, text: &str) -> bool {
+        let owner = (hwnd != 0).then_some(HWND(hwnd as _));
+        let title_w = HSTRING::from(title);
+        let text_w = HSTRING::from(text);
+        let result = unsafe {
+            MessageBoxW(
+                owner,
+                &text_w,
+                &title_w,
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        };
+        result == IDOK
+    }
+
+    /// Native Win32 folder picker (`IFileOpenDialog` with `FOS_PICKFOLDERS`).
+    /// Must be called on the UI thread off any State/settings lock.
+    pub fn pick_folder(hwnd: isize, initial_dir: Option<&Path>) -> Option<PathBuf> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
+            if let Some(dir) = initial_dir
+                && let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dir), None)
+            {
+                let _ = dialog.SetFolder(&item);
+            }
+            let owner = (hwnd != 0).then_some(HWND(hwnd as _));
+            dialog.Show(owner).ok()?;
+            let result = dialog.GetResult().ok()?;
+            let pwstr = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let text = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as _));
+            text.map(PathBuf::from)
+        }
+    }
+
+    /// Native Win32 save dialog (`IFileSaveDialog`).
+    /// Must be called on the UI thread off any State/settings lock.
+    pub fn pick_save_path(
+        hwnd: isize,
+        initial_dir: Option<&Path>,
+        suggested_name: &str,
+    ) -> Option<PathBuf> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(
+                    opts | FOS_FORCEFILESYSTEM
+                        | FOS_OVERWRITEPROMPT
+                        | FOS_PATHMUSTEXIST
+                        | FOS_NOREADONLYRETURN,
+                )
+                .ok()?;
+            if let Some(dir) = initial_dir
+                && let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dir), None)
+            {
+                let _ = dialog.SetFolder(&item);
+            }
+            let _ = dialog.SetFileName(&HSTRING::from(suggested_name));
+            let owner = (hwnd != 0).then_some(HWND(hwnd as _));
+            dialog.Show(owner).ok()?;
+            let result = dialog.GetResult().ok()?;
+            let pwstr = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let text = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as _));
+            text.map(PathBuf::from)
+        }
+    }
+
+    /// Send an existing file to the Windows Recycle Bin instead of deleting it
+    /// permanently. Returns true when the file no longer blocks `path`.
+    pub fn move_to_recycle_bin(path: &Path) -> bool {
+        if path.symlink_metadata().is_err() {
+            return true;
+        }
+        use std::os::windows::ffi::OsStrExt;
+        // SHFileOperationW requires a double-NUL-terminated UTF-16 list.
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return false;
+        }
+        wide.push(0);
+        wide.push(0);
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: HWND::default(),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+            fAnyOperationsAborted: BOOL(0),
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: PCWSTR::null(),
+        };
+        let status = unsafe { SHFileOperationW(&mut op) };
+        status == 0 && !op.fAnyOperationsAborted.as_bool() && path.symlink_metadata().is_err()
+    }
+
+    /// Open a downloaded file or folder via the Windows shell (user-initiated only).
+    pub fn open_path(path: &Path) {
+        let target = HSTRING::from(path);
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                &target,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    /// Reveal a file in Windows File Explorer with the file selected.
+    pub fn reveal_path(path: &Path) {
+        let target = HSTRING::from(path);
+        let ok = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let pidl = ILCreateFromPathW(&target);
+            if pidl.is_null() {
+                false
+            } else {
+                let res = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                ILFree(Some(pidl));
+                res
+            }
+        };
+        if !ok {
+            let mut arg = std::ffi::OsString::from("/select,");
+            arg.push(path.as_os_str());
+            let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+        }
+    }
+
+    // ---- WebView2 off-lock helpers ----
+
+    pub fn webview_url(wv: &ICoreWebView2) -> Option<String> {
+        let mut pwstr = PWSTR::null();
+        unsafe { wv.Source(&mut pwstr) }.ok()?;
+        let s = take_pwstr(pwstr);
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub fn webview_title(wv: &ICoreWebView2) -> Option<String> {
+        let mut pwstr = PWSTR::null();
+        unsafe { wv.DocumentTitle(&mut pwstr) }.ok()?;
+        Some(take_pwstr(pwstr))
+    }
+
+    pub fn webview_can_go_back_forward(wv: &ICoreWebView2) -> (bool, bool) {
+        let mut back = BOOL(0);
+        let mut forward = BOOL(0);
+        let _ = unsafe { wv.CanGoBack(&mut back) };
+        let _ = unsafe { wv.CanGoForward(&mut forward) };
+        (back.as_bool(), forward.as_bool())
+    }
+
+    pub fn webview_stop(wv: &ICoreWebView2) {
+        let _ = unsafe { wv.Stop() };
+    }
+
+    pub fn webview_navigate(wv: &ICoreWebView2, url: &str) {
+        let target = HSTRING::from(url);
+        let _ = unsafe { wv.Navigate(&target) };
+    }
+
+    pub fn webview_navigate_to_string(wv: &ICoreWebView2, html: &str) {
+        let content = HSTRING::from(html);
+        let _ = unsafe { wv.NavigateToString(&content) };
+    }
+
+    pub fn webview_reload(wv: &ICoreWebView2) {
+        let _ = unsafe { wv.Reload() };
+    }
+
+    pub fn webview_go_back(wv: &ICoreWebView2) {
+        let _ = unsafe { wv.GoBack() };
+    }
+
+    pub fn webview_go_forward(wv: &ICoreWebView2) {
+        let _ = unsafe { wv.GoForward() };
+    }
+
+    pub fn set_controller_zoom(controller: &ICoreWebView2Controller, factor: f64) {
+        let _ = unsafe { controller.SetZoomFactor(factor) };
+    }
+
+    pub fn eval_script(wv: &ICoreWebView2, script: &str) {
+        let js = HSTRING::from(script);
+        let _ = unsafe {
+            wv.ExecuteScript(
+                &js,
+                &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            )
+        };
+    }
+
+    pub fn eval_script_with_callback(
+        wv: &ICoreWebView2,
+        script: &str,
+        cb: impl FnOnce(String) + Send + 'static,
+    ) -> windows::core::Result<()> {
+        let js = HSTRING::from(script);
+        if let Ok(wv21) = wv.cast::<ICoreWebView2_21>() {
+            unsafe {
+                wv21.ExecuteScriptWithResult(
+                    &js,
+                    &ExecuteScriptWithResultCompletedHandler::create(Box::new(move |err, res| {
+                        let Some(res) = res else {
+                            return err;
+                        };
+                        let mut ok = BOOL(0);
+                        if res.Succeeded(&mut ok).is_ok() && ok.as_bool() {
+                            let mut pwstr = PWSTR::null();
+                            let _ = res.ResultAsJson(&mut pwstr);
+                            cb(take_pwstr(pwstr));
+                        } else {
+                            cb(String::new());
+                        }
+                        Ok(())
+                    })),
+                )
+            }
+        } else {
+            unsafe {
+                wv.ExecuteScript(
+                    &js,
+                    &ExecuteScriptCompletedHandler::create(Box::new(move |_, res| {
+                        cb(res);
+                        Ok(())
+                    })),
+                )
+            }
+        }
+    }
+
+    pub fn set_controller_bounds(hwnd: HWND, controller: &ICoreWebView2Controller, rect: Rect) {
+        let pos = rect.position.to_physical::<i32>(1.0);
+        let size = rect.size.to_physical::<i32>(1.0);
+        unsafe {
+            let _ = controller.SetBounds(RECT {
+                left: 0,
+                top: 0,
+                right: size.width,
+                bottom: size.height,
+            });
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                pos.x,
+                pos.y,
+                size.width,
+                size.height,
+                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+
+    pub fn set_controller_visible(hwnd: HWND, controller: &ICoreWebView2Controller, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            let _ = controller.SetIsVisible(visible);
+        }
+    }
+
+    pub fn notify_position_changed(controller: &ICoreWebView2Controller) {
+        let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+    }
+
+    pub fn apply_interface_appearance(wv: &ICoreWebView2, theme: &str) {
+        let scheme = match theme {
+            "dark" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+            "light" => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+            _ => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+        };
+        if let Ok(wv13) = wv.cast::<ICoreWebView2_13>()
+            && let Ok(profile) = unsafe { wv13.Profile() }
+        {
+            let _ = unsafe { profile.SetPreferredColorScheme(scheme) };
+        }
+    }
+
+    pub fn set_webview_background(controller: &ICoreWebView2Controller, rgba: (u8, u8, u8, u8)) {
+        let (r, g, b, mut a) = rgba;
+        if a != 0 {
+            a = 255;
+        }
+        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = unsafe {
+                c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                    R: r,
+                    G: g,
+                    B: b,
+                    A: a,
+                })
+            };
+        }
+    }
+
+    pub fn apply_titlebar_dark_mode(hwnd: isize, dark: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        let value: BOOL = dark.into();
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                HWND(hwnd as _),
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
+        }
+    }
+
+    pub fn hwnd_has_focus(container: HWND) -> bool {
+        if container.0.is_null() {
+            return false;
+        }
+        let focused = unsafe { GetFocus() };
+        if focused.0.is_null() {
+            return false;
+        }
+        focused == container || unsafe { IsChild(container, focused) }.as_bool()
+    }
+
+    pub fn focus_controller(controller: &ICoreWebView2Controller) {
+        let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+    }
+
+    /// Enforce child HWND Z-order without stealing focus:
+    /// normal: chrome > panel > active_page > background agent pages.
+    /// html fullscreen: fullscreen_page on top.
+    pub fn order_child_windows(
+        chrome: Option<HWND>,
+        panel: Option<HWND>,
+        active_page: Option<HWND>,
+        bg_pages: &[HWND],
+        fullscreen_page: Option<HWND>,
+    ) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let mut prev: Option<HWND> = None;
+        let mut place = |hwnd: HWND| {
+            let insert_after = prev.unwrap_or(HWND_TOP);
+            unsafe {
+                let _ = SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, flags);
+            }
+            prev = Some(hwnd);
+        };
+        if let Some(fs) = fullscreen_page {
+            place(fs);
+        }
+        if let Some(c) = chrome {
+            place(c);
+        }
+        if let Some(p) = panel {
+            place(p);
+        }
+        if let Some(a) = active_page
+            && Some(a) != fullscreen_page
+        {
+            place(a);
+        }
+        for &bg in bg_pages {
+            if Some(bg) != active_page && Some(bg) != fullscreen_page {
+                place(bg);
+            }
+        }
+    }
+
+    /// Clear cookies/site data and/or cache in the chosen time range via
+    /// `ICoreWebView2Profile2::ClearBrowsingDataInTimeRange`. Reports failure
+    /// honestly (`done(false)`).
+    pub fn clear_site_data(
+        wv: Option<ICoreWebView2>,
+        cookies: bool,
+        cache: bool,
+        since_ms: Option<i64>,
+        now_ms: i64,
+        done: impl FnOnce(bool) + 'static,
+    ) {
+        let mut bits = 0i32;
+        if cookies {
+            bits |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0
+                | COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE.0;
+        }
+        if cache {
+            bits |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
+                | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0;
+        }
+        if bits == 0 {
+            done(true);
+            return;
+        }
+        let Some(wv) = wv else {
+            done(false);
+            return;
+        };
+        let profile2 = wv
+            .cast::<ICoreWebView2_13>()
+            .and_then(|w| unsafe { w.Profile() })
+            .and_then(|p| p.cast::<ICoreWebView2Profile2>());
+        let Ok(profile2) = profile2 else {
+            done(false);
+            return;
+        };
+        let start_secs = since_ms.map_or(0.0, |ms| (ms as f64 / 1000.0).max(0.0));
+        let end_secs = (now_ms as f64 / 1000.0).max(start_secs) + 3600.0;
+        let done = Rc::new(RefCell::new(Some(done)));
+        let done_cb = Rc::clone(&done);
+        let res = unsafe {
+            profile2.ClearBrowsingDataInTimeRange(
+                COREWEBVIEW2_BROWSING_DATA_KINDS(bits),
+                start_secs,
+                end_secs,
+                &ClearBrowsingDataCompletedHandler::create(Box::new(move |err| {
+                    if let Some(f) = done_cb.borrow_mut().take() {
+                        f(err.is_ok());
+                    }
+                    Ok(())
+                })),
+            )
+        };
+        if res.is_err()
+            && let Some(f) = done.borrow_mut().take()
+        {
+            f(false);
+        }
+    }
+
+    // ---- Page navigation, cert errors, fullscreen, autoplay, window.close ----
+
+    /// Shared per-page WebView2 navigation flags updated by WebView2 events
+    /// without acquiring `State`.
+    #[derive(Default)]
+    pub struct PageNavFlags {
+        loading: AtomicBool,
+        failed: AtomicBool,
+    }
+
+    impl PageNavFlags {
+        pub fn is_loading(&self) -> bool {
+            self.loading.load(Ordering::Acquire)
+        }
+
+        pub fn take_failed(&self) -> bool {
+            self.failed.swap(false, Ordering::AcqRel)
+        }
+
+        pub fn reset(&self) {
+            self.loading.store(true, Ordering::Release);
+            self.failed.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn attach_page_events(
+        wv: &ICoreWebView2,
+        window_id: WindowId,
+        tab_id: TabId,
+        nav: Arc<PageNavFlags>,
+        block_autoplay: bool,
+    ) {
+        let mut token = 0i64;
+
+        // Track real load start and end (including failures wry ignores).
+        let nav_start = nav.clone();
+        let _ = unsafe {
+            wv.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
+                    nav_start.loading.store(true, Ordering::Release);
+                    nav_start.failed.store(false, Ordering::Release);
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+
+        let nav_done = nav;
+        let _ = unsafe {
+            wv.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                    nav_done.loading.store(false, Ordering::Release);
+                    if let Some(args) = args {
+                        let mut ok = BOOL(0);
+                        let _ = args.IsSuccess(&mut ok);
+                        if !ok.as_bool() {
+                            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                            let _ = args.WebErrorStatus(&mut status);
+                            if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                                nav_done.failed.store(true, Ordering::Release);
+                                wake_loop();
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+
+        // Strict certificate errors: never silently allow or bypass.
+        if let Ok(wv14) = wv.cast::<ICoreWebView2_14>() {
+            let _ = unsafe {
+                wv14.add_ServerCertificateErrorDetected(
+                    &ServerCertificateErrorDetectedEventHandler::create(Box::new(
+                        move |_, args| {
+                            if let Some(args) = args {
+                                args.SetAction(
+                                    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )),
+                    &mut token,
+                )
+            };
+        }
+
+        // HTML / video fullscreen.
+        let _ = unsafe {
+            wv.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _| {
+                    let Some(wv) = wv else {
+                        return Ok(());
+                    };
+                    let mut fs = BOOL(0);
+                    wv.ContainsFullScreenElement(&mut fs)?;
+                    FULLSCREEN_QUEUE.with_borrow_mut(|q| q.push((window_id, tab_id, fs.as_bool())));
+                    wake_loop();
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+
+        // Popup `window.close()`.
+        let _ = unsafe {
+            wv.add_WindowCloseRequested(
+                &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                    PAGE_CLOSED_QUEUE.with_borrow_mut(|q| q.push((window_id, tab_id)));
+                    wake_loop();
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+
+        // Media autoplay setting.
+        let _ = unsafe {
+            wv.add_PermissionRequested(
+                &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                    args.PermissionKind(&mut kind)?;
+                    if kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY {
+                        let state = if block_autoplay {
+                            COREWEBVIEW2_PERMISSION_STATE_DENY
+                        } else {
+                            COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                        };
+                        args.SetState(state)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+    }
+
+    pub fn take_fullscreen_events(window_id: WindowId) -> Vec<(TabId, bool)> {
+        FULLSCREEN_QUEUE.with_borrow_mut(|q| {
+            let mut mine = Vec::new();
+            let mut rest = Vec::new();
+            for item in q.drain(..) {
+                if item.0 == window_id {
+                    mine.push((item.1, item.2));
+                } else {
+                    rest.push(item);
+                }
+            }
+            *q = rest;
+            mine
+        })
+    }
+
+    pub fn take_page_closed_tabs(window_id: WindowId) -> Vec<TabId> {
+        PAGE_CLOSED_QUEUE.with_borrow_mut(|q| {
+            let mut mine = Vec::new();
+            let mut rest = Vec::new();
+            for item in q.drain(..) {
+                if item.0 == window_id {
+                    mine.push(item.1);
+                } else {
+                    rest.push(item);
+                }
+            }
+            *q = rest;
+            mine
+        })
+    }
+
+    pub fn take_download_settles(window_id: WindowId) -> Vec<TabId> {
+        DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| {
+            let mut mine = Vec::new();
+            let mut rest = Vec::new();
+            for item in q.drain(..) {
+                if item.0 == window_id {
+                    mine.push(item.1);
+                } else {
+                    rest.push(item);
+                }
+            }
+            *q = rest;
+            mine
+        })
+    }
+
+    // ---- Windows Downloads Engine ----
+
+    pub mod downloads {
+        use super::*;
+        use crate::browser::downloads::{
+            MAX_RUNNING, MENU_PREFIX, MENU_ROWS, Origin, Summary, effective_download_folder,
+            free_path, overall, safe_windows_name, sanitize_panel_path, shorten,
+        };
+        use crate::i18n::tr;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum DlState {
+            Running,
+            Paused,
+            Done,
+            Failed,
+            Cancelled,
+        }
+
+        impl DlState {
+            fn name(self) -> &'static str {
+                match self {
+                    DlState::Running => "running",
+                    DlState::Paused => "paused",
+                    DlState::Done => "done",
+                    DlState::Failed => "failed",
+                    DlState::Cancelled => "cancelled",
+                }
+            }
+        }
+
+        struct Entry {
+            id: i64,
+            op: ICoreWebView2DownloadOperation,
+            private: bool,
+            path: PathBuf,
+            state: DlState,
+        }
+
+        impl Entry {
+            fn listed(&self, private: bool) -> bool {
+                self.private == private && !self.path.as_os_str().is_empty()
+            }
+        }
+
+        struct PendingAsk {
+            args: ICoreWebView2DownloadStartingEventArgs,
+            deferral: ICoreWebView2Deferral,
+            op: ICoreWebView2DownloadOperation,
+            hwnd: isize,
+            suggested: String,
+            uri: String,
+            private: bool,
+        }
+
+        thread_local! {
+            static LIST: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+            static PENDING_SAVE: RefCell<Vec<PendingAsk>> = const { RefCell::new(Vec::new()) };
+            static NEXT_PRIVATE: Cell<i64> = const { Cell::new(-1) };
+        }
+
+        fn op_bytes(op: &ICoreWebView2DownloadOperation) -> (i64, Option<i64>) {
+            let mut got = 0i64;
+            let mut total = 0i64;
+            let _ = unsafe { op.BytesReceived(&mut got) };
+            let _ = unsafe { op.TotalBytesToReceive(&mut total) };
+            (got.max(0), (total > 0).then_some(total))
+        }
+
+        fn running_count() -> usize {
+            LIST.with_borrow(|list| {
+                list.iter()
+                    .filter(|e| matches!(e.state, DlState::Running | DlState::Paused))
+                    .count()
+            })
+        }
+
+        fn forget_old(list: &mut Vec<Entry>) {
+            for private in [false, true] {
+                let ended = |e: &Entry| {
+                    e.listed(private) && !matches!(e.state, DlState::Running | DlState::Paused)
+                };
+                let extra = list.iter().filter(|e| ended(e)).count();
+                let mut extra = extra.saturating_sub(MENU_ROWS);
+                list.retain(|e| {
+                    if extra > 0 && ended(e) {
+                        extra -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+
+        fn place_in_folder(suggested: &str) -> Option<PathBuf> {
+            let taken =
+                LIST.with_borrow(|list| list.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
+            effective_download_folder().and_then(|dir| {
+                std::fs::create_dir_all(&dir).ok()?;
+                Some(free_path(&dir, &safe_windows_name(suggested), |p| {
+                    taken.iter().any(|t| t == p) || p.symlink_metadata().is_ok()
+                }))
+            })
+        }
+
+        fn register_accepted(
+            op: ICoreWebView2DownloadOperation,
+            path: PathBuf,
+            uri: &str,
+            private: bool,
+        ) -> i64 {
+            let name = path
+                .file_name()
+                .map_or_else(|| "download".into(), |n| n.to_string_lossy().into_owned());
+            let mut id = 0;
+            if !private {
+                let url: String = uri.chars().take(2048).collect();
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64);
+                id = crate::browser::library::shared().add_download(
+                    &name,
+                    &url,
+                    &path.to_string_lossy(),
+                    at,
+                );
+            }
+            if id <= 0 {
+                id = NEXT_PRIVATE.replace(NEXT_PRIVATE.get() - 1);
+            }
+            let entry_id = id;
+            let mut token = 0i64;
+            let _ = unsafe {
+                op.add_BytesReceivedChanged(
+                    &BytesReceivedChangedEventHandler::create(Box::new(move |_, _| {
+                        wake_loop();
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            };
+            let _ = unsafe {
+                op.add_StateChanged(
+                    &StateChangedEventHandler::create(Box::new(move |op, _| {
+                        let Some(op) = op else {
+                            return Ok(());
+                        };
+                        on_state_changed(entry_id, &op);
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            };
+            LIST.with_borrow_mut(|list| {
+                list.push(Entry {
+                    id,
+                    op,
+                    private,
+                    path,
+                    state: DlState::Running,
+                });
+            });
+            wake_loop();
+            id
+        }
+
+        fn on_state_changed(id: i64, op: &ICoreWebView2DownloadOperation) {
+            let mut raw_state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+            if unsafe { op.State(&mut raw_state) }.is_err() {
+                return;
+            }
+            let next_state = if raw_state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                DlState::Running
+            } else if raw_state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                DlState::Done
+            } else {
+                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                let _ = unsafe { op.InterruptReason(&mut reason) };
+                let mut can_resume = BOOL(0);
+                let _ = unsafe { op.CanResume(&mut can_resume) };
+                if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
+                    && can_resume.as_bool()
+                {
+                    DlState::Paused
+                } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                    DlState::Cancelled
+                } else {
+                    DlState::Failed
+                }
+            };
+
+            let finished = LIST.with_borrow_mut(|list| {
+                let Some(entry) = list.iter_mut().find(|e| e.id == id) else {
+                    return None;
+                };
+                if matches!(
+                    entry.state,
+                    DlState::Done | DlState::Failed | DlState::Cancelled
+                ) {
+                    return None;
+                }
+                entry.state = next_state;
+                let ended = matches!(
+                    next_state,
+                    DlState::Done | DlState::Failed | DlState::Cancelled
+                );
+                let path = entry.path.clone();
+                if ended {
+                    forget_old(list);
+                    Some(path)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(path) = finished {
+                let (received, total) = op_bytes(op);
+                if next_state != DlState::Done && !path.as_os_str().is_empty() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                if id > 0 {
+                    crate::browser::library::shared().finish_download(
+                        id,
+                        next_state.name(),
+                        received,
+                        total,
+                    );
+                }
+            }
+            wake_loop();
+        }
+
+        /// Attach Lume's WebView2 download handler to a page webview.
+        ///
+        /// `classify` returns `Some((Origin, hwnd))` when the tab's origin is
+        /// clearly known, or `None` when unclear (e.g. tab/window gone).
+        /// Agent downloads, agent-tab downloads, and unclear-origin downloads
+        /// are refused fail-closed until 06.3-03.
+        pub fn install(
+            wv: &ICoreWebView2,
+            window_id: WindowId,
+            tab_id: TabId,
+            classify: Box<dyn Fn() -> Option<(Origin, isize)> + 'static>,
+        ) {
+            let Ok(wv4) = wv.cast::<ICoreWebView2_4>() else {
+                return;
+            };
+            let mut token = 0i64;
+            let _ = unsafe {
+                wv4.add_DownloadStarting(
+                    &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        // Never let WebView2 show Edge's default download UI or auto-open files.
+                        let _ = args.SetHandled(true);
+
+                        let Some((origin, hwnd)) = classify() else {
+                            let _ = args.SetCancel(true);
+                            DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((window_id, tab_id)));
+                            wake_loop();
+                            return Ok(());
+                        };
+
+                        // Refuse agent downloads and agent-tab downloads until 06.3-03.
+                        if origin.agent || running_count() >= MAX_RUNNING {
+                            let _ = args.SetCancel(true);
+                            DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((window_id, tab_id)));
+                            wake_loop();
+                            return Ok(());
+                        }
+
+                        let op = match args.DownloadOperation() {
+                            Ok(op) => op,
+                            Err(_) => {
+                                let _ = args.SetCancel(true);
+                                return Ok(());
+                            }
+                        };
+                        let uri = {
+                            let mut pw = PWSTR::null();
+                            if op.Uri(&mut pw).is_ok() {
+                                take_pwstr(pw)
+                            } else {
+                                String::new()
+                            }
+                        };
+                        let suggested = {
+                            let mut pw = PWSTR::null();
+                            if args.ResultFilePath(&mut pw).is_ok() {
+                                let raw = take_pwstr(pw);
+                                Path::new(&raw)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        };
+
+                        DOWNLOAD_SETTLE_QUEUE.with_borrow_mut(|q| q.push((window_id, tab_id)));
+
+                        if settings_snapshot().ask_where_to_save {
+                            if let Ok(deferral) = args.GetDeferral() {
+                                PENDING_SAVE.with_borrow_mut(|q| {
+                                    q.push(PendingAsk {
+                                        args: args.clone(),
+                                        deferral,
+                                        op,
+                                        hwnd,
+                                        suggested,
+                                        uri,
+                                        private: origin.private,
+                                    });
+                                });
+                                wake_loop();
+                                return Ok(());
+                            }
+                            let _ = args.SetCancel(true);
+                            return Ok(());
+                        }
+
+                        match place_in_folder(&suggested) {
+                            Some(path) => {
+                                let hpath = HSTRING::from(path.as_path());
+                                if args.SetResultFilePath(&hpath).is_ok() {
+                                    register_accepted(op, path, &uri, origin.private);
+                                } else {
+                                    let _ = args.SetCancel(true);
+                                }
+                            }
+                            None => {
+                                let _ = args.SetCancel(true);
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            };
+        }
+
+        /// Process deferred "ask where to save" native dialogs off-lock on the main loop.
+        pub fn decide_ready() {
+            let pending = PENDING_SAVE.with_borrow_mut(std::mem::take);
+            for ask in pending {
+                let suggested = safe_windows_name(&ask.suggested);
+                let initial_dir = effective_download_folder();
+                let chosen = pick_save_path(ask.hwnd, initial_dir.as_deref(), &suggested)
+                    .and_then(|p| sanitize_panel_path(&p));
+                let accepted = if let Some(path) = chosen {
+                    if move_to_recycle_bin(&path) {
+                        let hpath = HSTRING::from(path.as_path());
+                        if unsafe { ask.args.SetResultFilePath(&hpath) }.is_ok() {
+                            register_accepted(ask.op, path, &ask.uri, ask.private);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !accepted {
+                    let _ = unsafe { ask.args.SetCancel(true) };
+                }
+                let _ = unsafe { ask.deferral.Complete() };
+            }
+        }
+
+        pub fn summary(private: bool) -> Summary {
+            let (any, active) = LIST.with_borrow(|list| {
+                let mine = || list.iter().filter(|e| e.listed(private));
+                let active = mine()
+                    .filter(|e| matches!(e.state, DlState::Running | DlState::Paused))
+                    .map(|e| e.op.clone())
+                    .collect::<Vec<_>>();
+                (mine().next().is_some(), active)
+            });
+            let sizes = active.iter().map(op_bytes).collect::<Vec<_>>();
+            Summary {
+                any,
+                running: active.len(),
+                progress: overall(&sizes),
+            }
+        }
+
+        pub fn live(id: i64) -> Option<(&'static str, i64, Option<i64>)> {
+            let found = LIST.with_borrow(|list| {
+                list.iter()
+                    .find(|e| e.id == id)
+                    .map(|e| (e.state, e.op.clone()))
+            });
+            let (state, op) = found?;
+            let (received, total) = op_bytes(&op);
+            Some((state.name(), received, total))
+        }
+
+        pub fn cancel_download(id: i64) {
+            let target = LIST.with_borrow_mut(|list| {
+                let entry = list.iter_mut().find(|e| {
+                    e.id == id && matches!(e.state, DlState::Running | DlState::Paused)
+                })?;
+                entry.state = DlState::Cancelled;
+                let out = (entry.op.clone(), entry.path.clone());
+                forget_old(list);
+                Some(out)
+            });
+            let Some((op, path)) = target else {
+                return;
+            };
+            let (received, total) = op_bytes(&op);
+            let _ = unsafe { op.Cancel() };
+            if !path.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(&path);
+            }
+            if id > 0 {
+                crate::browser::library::shared().finish_download(
+                    id,
+                    DlState::Cancelled.name(),
+                    received,
+                    total,
+                );
+            }
+            wake_loop();
+        }
+
+        pub fn pause_download(id: i64) {
+            let op = LIST.with_borrow(|list| {
+                list.iter()
+                    .find(|e| e.id == id && e.state == DlState::Running)
+                    .map(|e| e.op.clone())
+            });
+            if let Some(op) = op {
+                let _ = unsafe { op.Pause() };
+            }
+        }
+
+        pub fn resume_download(id: i64) {
+            let op = LIST.with_borrow(|list| {
+                list.iter()
+                    .find(|e| e.id == id && e.state == DlState::Paused)
+                    .map(|e| e.op.clone())
+            });
+            if let Some(op) = op {
+                let _ = unsafe { op.Resume() };
+            }
+        }
+
+        pub fn forget_private() {
+            let active_ids = LIST.with_borrow(|list| {
+                list.iter()
+                    .filter(|e| e.private && matches!(e.state, DlState::Running | DlState::Paused))
+                    .map(|e| e.id)
+                    .collect::<Vec<_>>()
+            });
+            for id in active_ids {
+                cancel_download(id);
+            }
+            LIST.with_borrow_mut(|list| list.retain(|e| !e.private));
+        }
+
+        pub fn shutdown() {
+            let pending = PENDING_SAVE.with_borrow_mut(std::mem::take);
+            for ask in pending {
+                let _ = unsafe { ask.args.SetCancel(true) };
+                let _ = unsafe { ask.deferral.Complete() };
+            }
+            let active_ids = LIST.with_borrow(|list| {
+                list.iter()
+                    .filter(|e| matches!(e.state, DlState::Running | DlState::Paused))
+                    .map(|e| e.id)
+                    .collect::<Vec<_>>()
+            });
+            for id in active_ids {
+                cancel_download(id);
+            }
+            LIST.with_borrow_mut(Vec::clear);
+            crate::browser::library::shared().flush();
+        }
+
+        pub fn show_menu(hwnd: isize, rect: [f64; 4], side: bool, private: bool) {
+            let menu = muda::Menu::new();
+            let rows = LIST.with_borrow(|list| {
+                list.iter()
+                    .rev()
+                    .filter(|e| e.listed(private))
+                    .take(MENU_ROWS)
+                    .map(|e| (e.id, e.state, e.path.clone(), e.op.clone()))
+                    .collect::<Vec<_>>()
+            });
+            for (id, state, path, op) in rows {
+                let there = path.exists();
+                let status = match state {
+                    DlState::Done if there => String::new(),
+                    DlState::Done => format!(" ({})", tr("file moved or deleted")),
+                    DlState::Failed => format!(" ({})", tr("failed")),
+                    DlState::Cancelled => format!(" ({})", tr("cancelled")),
+                    DlState::Paused => format!(" ({})", tr("paused")),
+                    DlState::Running => match op_bytes(&op) {
+                        (got, Some(total)) => format!(" ({}%)", got.min(total) * 100 / total),
+                        (got, None) => format!(" ({:.1} MB)", got as f64 / 1e6),
+                    },
+                };
+                let name = path
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let title = format!("{}{status}", shorten(&name)).replace('&', "&&");
+                let item = |action: &str, text: &str| {
+                    muda::MenuItem::with_id(
+                        format!("{MENU_PREFIX}{action}:{id}"),
+                        tr(text),
+                        true,
+                        None,
+                    )
+                };
+                if state == DlState::Running {
+                    let sub = muda::Submenu::new(title, true);
+                    let _ = sub.append(&item("pause", "Pause Download"));
+                    let _ = sub.append(&item("cancel", "Cancel Download"));
+                    let _ = menu.append(&sub);
+                } else if state == DlState::Paused {
+                    let sub = muda::Submenu::new(title, true);
+                    let _ = sub.append(&item("resume", "Resume Download"));
+                    let _ = sub.append(&item("cancel", "Cancel Download"));
+                    let _ = menu.append(&sub);
+                } else if state == DlState::Done && there {
+                    let sub = muda::Submenu::new(title, true);
+                    let _ = sub.append(&item("open", "Open"));
+                    let _ = sub.append(&item("reveal", "Show in File Explorer"));
+                    let _ = menu.append(&sub);
+                } else {
+                    let _ = menu.append(&muda::MenuItem::new(title, false, None));
+                }
+            }
+            let _ = menu.append(&muda::PredefinedMenuItem::separator());
+            let _ = menu.append(&muda::MenuItem::with_id(
+                format!("{MENU_PREFIX}all:0"),
+                tr("Show All Downloads"),
+                true,
+                None,
+            ));
+            let _ = menu.append(&muda::MenuItem::with_id(
+                format!("{MENU_PREFIX}folder:0"),
+                tr("Open Downloads Folder"),
+                true,
+                None,
+            ));
+            queue_popup_menu(hwnd, rect, side, menu);
+        }
+
+        pub fn menu_action(what: &str) {
+            let Some((action, id)) = what.split_once(':') else {
+                return;
+            };
+            let id = id.parse::<i64>().unwrap_or(0);
+            let path = LIST.with_borrow(|list| {
+                list.iter()
+                    .find(|e| e.id == id && e.state == DlState::Done)
+                    .map(|e| e.path.clone())
+            });
+            match action {
+                "pause" => pause_download(id),
+                "resume" => resume_download(id),
+                "cancel" => cancel_download(id),
+                "open" => {
+                    if let Some(path) = path {
+                        open_path(&path);
+                    }
+                }
+                "reveal" => {
+                    if let Some(path) = path {
+                        reveal_path(&path);
+                    }
+                }
+                "folder" => {
+                    if let Some(dir) = effective_download_folder() {
+                        open_path(&dir);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use platform::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn phys(r: Rect) -> (i32, i32, i32, i32) {
+        let p = r.position.to_physical::<i32>(1.0);
+        let s = r.size.to_physical::<i32>(1.0);
+        (p.x, p.y, s.width, s.height)
+    }
+
+    #[test]
+    fn dpi_bounds_keep_toolbar_page_and_panel_aligned_at_fractional_scales() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let size = PhysicalSize::new((1280.0 * scale) as u32 + 1, (800.0 * scale) as u32 + 1);
+            let inset = (CARD_INSET * scale).round() as i32;
+            let gap = (CARD_GAP * scale).round() as i32;
+
+            // Top layout with bookmarks bar and open panel.
+            let (chrome, page, panel, layout) = physical_window_bounds(
+                size,
+                scale,
+                TabLayout::Top,
+                true,
+                true,
+                360.0,
+                false,
+                false,
+            );
+            assert_eq!(layout, TabLayout::Top);
+            let (cx, cy, cw, ch) = phys(chrome);
+            let (px, py, pw, ph) = phys(page);
+            let (ax, ay, aw, ah) = phys(panel);
+            assert_eq!((cx, cy, cw), (0, 0, size.width as i32));
+            assert_eq!(py, ch, "scale={scale}: page top meets chrome bottom");
+            assert_eq!(ay, ch, "scale={scale}: panel top meets chrome bottom");
+            assert_eq!(ph, ah, "scale={scale}: page and panel heights match");
+            assert_eq!(
+                px + pw + gap,
+                ax,
+                "scale={scale}: exact gap between page and panel"
+            );
+            assert_eq!(
+                ax + aw + inset,
+                size.width as i32,
+                "scale={scale}: panel right edge aligns with window"
+            );
+            assert_eq!(
+                py + ph + inset,
+                size.height as i32,
+                "scale={scale}: page bottom aligns with window"
+            );
+
+            // Side layout with open panel.
+            let (chrome, page, panel, layout) = physical_window_bounds(
+                size,
+                scale,
+                TabLayout::Side,
+                false,
+                true,
+                360.0,
+                false,
+                false,
+            );
+            assert_eq!(layout, TabLayout::Side);
+            let (cx, cy, cw, ch) = phys(chrome);
+            let (px, py, pw, ph) = phys(page);
+            let (ax, ay, aw, ah) = phys(panel);
+            assert_eq!((cx, cy, ch), (0, 0, size.height as i32));
+            assert_eq!(px, cw, "scale={scale}: page left meets side chrome right");
+            assert_eq!(py, ay, "scale={scale}: page and panel tops match");
+            assert_eq!(ph, ah, "scale={scale}: page and panel heights match");
+            assert_eq!(px + pw + gap, ax, "scale={scale}: exact gap in side mode");
+            assert_eq!(ax + aw + inset, size.width as i32);
+        }
+    }
+
+    #[test]
+    fn dpi_side_layout_falls_back_by_logical_width_not_physical_pixels() {
+        // 900 physical px at 150% DPI = 600 logical px (< 760) -> must fall back to Top!
+        let (_, _, _, layout) = physical_window_bounds(
+            PhysicalSize::new(900, 700),
+            1.5,
+            TabLayout::Side,
+            false,
+            false,
+            360.0,
+            false,
+            false,
+        );
+        assert_eq!(layout, TabLayout::Top);
+
+        // 1200 physical px at 150% DPI = 800 logical px (>= 760) -> stays Side!
+        let (_, _, _, layout) = physical_window_bounds(
+            PhysicalSize::new(1200, 700),
+            1.5,
+            TabLayout::Side,
+            false,
+            false,
+            360.0,
+            false,
+            false,
+        );
+        assert_eq!(layout, TabLayout::Side);
+    }
+}
