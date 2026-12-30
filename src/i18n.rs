@@ -166,6 +166,7 @@ const PT: &[(&str, &str)] = &[
     ),
     ("Agent chat", "Chat com o agente"),
     ("Agent chat (⌘⇧A)", "Chat com o agente (⌘⇧A)"),
+    ("Settings (⌘,)", "Configurações (⌘,)"),
     (
         "Agent chat: waiting for your answer",
         "Chat com o agente: esperando sua resposta",

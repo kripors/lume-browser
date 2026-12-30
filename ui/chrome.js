@@ -891,6 +891,7 @@ $("chat-btn").addEventListener("click", () => {
   if (chatBtn && chatBtn.getAttribute("aria-disabled") === "true") return;
   send({ type: "toggle_panel" });
 });
+$("settings-btn").addEventListener("click", () => send({ type: "open_settings" }));
 $("new-tab-btn").addEventListener("click", () => send({ type: "new_tab" }));
 zoomBtn.addEventListener("click", () => send({ type: "set_zoom", percent: 100 }));
 $("cheat-scrim").addEventListener("click", () => send({ type: "close_shortcuts" }));
