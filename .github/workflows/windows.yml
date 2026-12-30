@@ -84,8 +84,9 @@ jobs:
           Send '^t' 2; Nav 'https://expired.badssl.com/' 8; Shot '06-bad-cert'
           Send '^1' 2; Send '^d' 2; Shot '07-bookmarked'
           Click 80 55 $true; Shot '08-tab-menu'; Send '{ESC}' 1
-          Click 984 95; Shot '09-app-menu'; Send '{ESC}' 1
+          Click 964 95; Shot '09-app-menu'; Send '{ESC}' 1
           Nav 'https://github.com/kripors/lume-browser/archive/refs/heads/main.zip' 10; Shot '10-download'
+          Send '^t' 2; Nav 'data:text/html,<title>Link</title><a href=https://github.com/kripors/lume-browser/archive/refs/heads/main.zip style=font-size:60px>baixar</a>' 4; Click 100 190; Start-Sleep 8; Shot '10b-link-download'; Send '^w' 2; Send '^1' 2
           Get-ChildItem "$env:USERPROFILE/Downloads" | Select-Object Name, Length
           Send '^+a' 4; Shot '11-chat'; Send '^+a' 2
           Send '^+n' 6; Nav 'https://example.com'; Shot '12-private'
