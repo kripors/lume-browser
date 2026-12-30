@@ -50,3 +50,41 @@ jobs:
           # GitHub zips this itself; the archive holds one Lume folder.
           path: out
           if-no-files-found: error
+      - name: Smoke test the real window
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          New-Item -ItemType Directory -Force shots | Out-Null
+          function Shot($n) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD/shots/$n.png")
+            $q = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+            Write-Host "$n alive=$([bool]$q) responding=$($q.Responding) title=$($q.MainWindowTitle)"
+          }
+          $sh = New-Object -ComObject WScript.Shell
+          function Keys($k, $s = 2) { [void]$sh.AppActivate($p.Id); Start-Sleep -Milliseconds 400; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep $s }
+          function Go($u, $s = 6) { Keys '^l' 1; Keys $u 1; Keys '{ENTER}' $s }
+          $p = Start-Process out/Lume/lume.exe -PassThru -RedirectStandardError shots/err.txt -RedirectStandardOutput shots/out.txt
+          Start-Sleep 15; Shot '01-start'
+          Go 'https://example.com'; Shot '02-example'
+          Keys '^t' 2; Go 'https://github.com/kripors/nao-existe-404' 8; Shot '03-http404'
+          Keys '^t' 2; Go 'http://nao-existe-lume.invalid' 8; Shot '04-dns-error'
+          Keys '^+l' 2; Shot '05-side'
+          Keys '^,' 3; Shot '06-settings'
+          Keys '^/' 2; Shot '07-cheatsheet'; Keys '{ESC}' 1
+          Keys '^1' 1; Keys '^+a' 4; Shot '08-chat'
+          Keys '^+n' 6; Shot '09-private'
+          Get-ChildItem "$env:LOCALAPPDATA/lume" | Select-Object Name
+          Get-CimInstance Win32_Process -Filter "Name='lume.exe'" | Select-Object ProcessId, CommandLine
+          [void](Get-Process -Id $p.Id -ErrorAction SilentlyContinue).CloseMainWindow(); Start-Sleep 4; Shot '10-after-close'
+          Get-ChildItem "$env:LOCALAPPDATA/lume" | Select-Object Name
+          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 3 -ErrorAction SilentlyContinue | Format-List Message
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots
