@@ -70,24 +70,24 @@ jobs:
           function Go($u, $s = 6) { Keys '^l' 1; Keys $u 1; Keys '{ENTER}' $s }
           Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e); [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h,int x,int y,int w,int t,bool r);'
           function Click($x, $yy, $right = $false) { [void][W.U]::SetCursorPos($x, $yy); Start-Sleep -Milliseconds 200; if ($right) { [W.U]::mouse_event(8,0,0,0,0); [W.U]::mouse_event(16,0,0,0,0) } else { [W.U]::mouse_event(2,0,0,0,0); [W.U]::mouse_event(4,0,0,0,0) }; Start-Sleep 2 }
-          function Type($k, $s = 2) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep $s }
-          function Nav($u, $s = 6) { Type '^l' 1; Type $u 1; Type '{ENTER}' $s }
+          function Send($k, $s = 2) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep $s }
+          function Nav($u, $s = 6) { Send '^l' 1; Send $u 1; Send '{ENTER}' $s }
           function Run() { $script:p = Start-Process out/Lume/lume.exe -PassThru; Start-Sleep 12; $script:h = (Get-Process -Id $p.Id).MainWindowHandle; [void][W.U]::MoveWindow($h, 0, 0, 1000, 700, $true); [void][W.U]::SetForegroundWindow($h); Start-Sleep 1 }
           Run; Shot '01-start'
           Nav 'https://example.com'; Shot '02-example'
           [void][W.U]::ShowWindow($h, 6); Start-Sleep 1; [void][W.U]::ShowWindow($h, 9); Start-Sleep 1
           Nav 'https://en.wikipedia.org/wiki/Lisbon' 8; Shot '03-after-minimize'
-          Type '^t' 2; Nav 'https://github.com/kripors/nao-existe-404' 8; Shot '04-http404'
-          Type '^t' 2; Nav 'http://nao-existe-lume.invalid' 8; Shot '05-dns-error'
-          Type '^t' 2; Nav 'https://expired.badssl.com/' 8; Shot '06-bad-cert'
-          Type '^1' 2; Type '^d' 2; Shot '07-bookmarked'
-          Click 80 55 $true; Shot '08-tab-menu'; Type '{ESC}' 1
-          Click 984 95; Shot '09-app-menu'; Type '{ESC}' 1
+          Send '^t' 2; Nav 'https://github.com/kripors/nao-existe-404' 8; Shot '04-http404'
+          Send '^t' 2; Nav 'http://nao-existe-lume.invalid' 8; Shot '05-dns-error'
+          Send '^t' 2; Nav 'https://expired.badssl.com/' 8; Shot '06-bad-cert'
+          Send '^1' 2; Send '^d' 2; Shot '07-bookmarked'
+          Click 80 55 $true; Shot '08-tab-menu'; Send '{ESC}' 1
+          Click 984 95; Shot '09-app-menu'; Send '{ESC}' 1
           Nav 'https://github.com/kripors/lume-browser/archive/refs/heads/main.zip' 10; Shot '10-download'
           Get-ChildItem "$env:USERPROFILE/Downloads" | Select-Object Name, Length
-          Type '^+a' 4; Shot '11-chat'; Type '^+a' 2
-          Type '^+n' 6; Nav 'https://example.com'; Shot '12-private'
-          Type '^w' 4; Shot '13-private-closed'
+          Send '^+a' 4; Shot '11-chat'; Send '^+a' 2
+          Send '^+n' 6; Nav 'https://example.com'; Shot '12-private'
+          Send '^w' 4; Shot '13-private-closed'
           Get-ChildItem "$env:LOCALAPPDATA/lume" | Select-Object Name
           [void](Get-Process -Id $p.Id).CloseMainWindow(); Start-Sleep 5
           Write-Host "exited=$($p.HasExited) code=$($p.ExitCode) leftover=$((Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count)"
