@@ -10,10 +10,12 @@ use super::config::{ApiConfig, ApiError, ApiErrorKind, StreamRedactor};
 
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 pub const MAX_REPLY_CHARS: usize = 1_000_000;
+/// Everything one reply may send, comments and empty events included.
+pub const MAX_STREAM_BYTES: usize = 32 * 1_048_576;
 pub const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
-pub const MAX_TOOL_ARGS_CHARS: usize = 100_000;
-pub const MAX_TOOL_ID_CHARS: usize = 200;
-pub const MAX_TOOL_NAME_CHARS: usize = 200;
+pub const MAX_TOOL_ARGS_BYTES: usize = 100_000;
+pub const MAX_TOOL_ID_BYTES: usize = 200;
+pub const MAX_TOOL_NAME_BYTES: usize = 200;
 pub const MAX_ERROR_BODY_BYTES: usize = 65_536;
 pub const MAX_MODELS_BODY_BYTES: usize = 2_000_000;
 pub const MAX_MODEL_ENTRIES: usize = 1000;
@@ -21,8 +23,16 @@ pub const PRUNE_TRIGGER_CHARS: usize = 300_000;
 pub const PRUNE_TARGET_CHARS: usize = 150_000;
 pub const OLDER_PAGE_CONTENT_REMOVED: &str = "[older page content removed]";
 
-pub fn build_client() -> Result<reqwest::Client, ApiError> {
-    reqwest::Client::builder()
+pub fn build_client(cfg: &ApiConfig) -> Result<reqwest::Client, ApiError> {
+    let builder = reqwest::Client::builder();
+    // Plain http is only allowed to this Mac. Through a proxy it would leave
+    // the Mac with the key readable; https stays encrypted, so it may.
+    let builder = if cfg.base_url.starts_with("http://") {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(120))
@@ -70,7 +80,9 @@ impl ChatMessage {
     fn text_len(&self) -> usize {
         match self {
             Self::System(text) | Self::User(text) => text.chars().count(),
-            Self::Assistant { text, .. } => text.chars().count(),
+            Self::Assistant {
+                text, tool_calls, ..
+            } => text.chars().count() + tool_calls.iter().map(|c| c.arguments.len()).sum::<usize>(),
             Self::Tool { content, .. } => content.chars().count(),
         }
     }
@@ -404,9 +416,13 @@ pub async fn fetch_models(
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(id);
+        // An id must go back to the service as it came: skip odd ones.
+        if id.chars().count() > 200 || cfg.clean_label(id) != id {
+            continue;
+        }
         models.push(ModelEntry {
-            id: id.chars().take(200).collect(),
-            name: name.chars().take(200).collect(),
+            id: id.to_string(),
+            name: cfg.clean_label(name),
         });
         if models.len() >= MAX_MODEL_ENTRIES {
             break;
@@ -431,23 +447,20 @@ impl ToolAccum {
     }
 
     fn push_id(&mut self, fragment: &str) {
-        push_bounded(&mut self.id, fragment, MAX_TOOL_ID_CHARS);
+        push_bounded(&mut self.id, fragment, MAX_TOOL_ID_BYTES);
     }
     fn push_name(&mut self, fragment: &str) {
-        push_bounded(&mut self.name, fragment, MAX_TOOL_NAME_CHARS);
+        push_bounded(&mut self.name, fragment, MAX_TOOL_NAME_BYTES);
     }
     fn push_args(&mut self, fragment: &str) {
-        push_bounded(&mut self.arguments, fragment, MAX_TOOL_ARGS_CHARS);
+        push_bounded(&mut self.arguments, fragment, MAX_TOOL_ARGS_BYTES);
     }
 }
 
-fn push_bounded(dst: &mut String, fragment: &str, max_chars: usize) {
-    let have = dst.chars().count();
-    if have >= max_chars {
-        return;
-    }
-    let remaining = max_chars - have;
-    dst.extend(fragment.chars().take(remaining));
+/// Bounded by bytes, so each fragment costs only its own length.
+fn push_bounded(dst: &mut String, fragment: &str, max_bytes: usize) {
+    let end = fragment.floor_char_boundary(max_bytes.saturating_sub(dst.len()));
+    dst.push_str(&fragment[..end]);
 }
 
 struct StreamState {
@@ -657,11 +670,16 @@ pub async fn stream_chat<F: FnMut(&str) + Send>(
     let mut state = StreamState::new(&cfg.key);
     let mut line: Vec<u8> = Vec::new();
     let mut done = false;
+    let mut received = 0usize;
     while !done {
         let chunk = response.chunk().await.map_err(|e| reqwest_error(cfg, e))?;
         let Some(chunk) = chunk else {
             break;
         };
+        received = received.saturating_add(chunk.len());
+        if received > MAX_STREAM_BYTES {
+            return Err(cfg.error(ApiError::bad_response("The service reply was too long.")));
+        }
         for &byte in chunk.iter() {
             if byte == b'\n' {
                 if state.feed(&line, cfg, &mut on_text)? {

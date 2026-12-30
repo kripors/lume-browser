@@ -46,8 +46,9 @@ pub fn prepare_dir(dir: &Path) -> std::io::Result<()> {
 pub fn load(sessions_dir: &Path, session_id: &str) -> Result<Vec<StoredMessage>, String> {
     let path = session_path(sessions_dir, session_id)
         .ok_or_else(|| "That conversation could not be reopened.".to_string())?;
-    let meta = fs::metadata(&path).map_err(|_| "That conversation could not be reopened.")?;
-    if meta.len() > MAX_HISTORY_BYTES {
+    let meta =
+        fs::symlink_metadata(&path).map_err(|_| "That conversation could not be reopened.")?;
+    if !meta.is_file() || meta.len() > MAX_HISTORY_BYTES {
         return Err("That conversation could not be reopened.".into());
     }
     let raw = fs::read_to_string(&path).map_err(|_| "That conversation could not be reopened.")?;
@@ -71,9 +72,15 @@ pub fn save(
     let path = session_path(sessions_dir, session_id)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad session id"))?;
     prepare_dir(sessions_dir)?;
-    let body = serde_json::to_vec(&HistoryFile {
+    // Drop the oldest messages until the file can be read back.
+    let mut file = HistoryFile {
         messages: messages.to_vec(),
-    })?;
+    };
+    let mut body = serde_json::to_vec(&file)?;
+    while body.len() as u64 > MAX_HISTORY_BYTES && !file.messages.is_empty() {
+        file.messages.drain(..file.messages.len().div_ceil(4));
+        body = serde_json::to_vec(&file)?;
+    }
     let tmp = sessions_dir.join(format!(".tmp-{}-{}", Uuid::new_v4(), std::process::id()));
     let write_result = (|| -> std::io::Result<()> {
         let mut opts = OpenOptions::new();
@@ -112,6 +119,23 @@ mod tests {
             assert!(session_path(Path::new("/tmp/s"), bad).is_none(), "{bad}");
         }
         assert!(canonical_session_id("550e8400-e29b-41d4-a716-446655440000").is_some());
+    }
+
+    #[test]
+    fn a_huge_history_keeps_its_newest_part() {
+        let dir = std::env::temp_dir().join(format!("lume-agent-hist-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4().to_string();
+        let msgs: Vec<_> = (0..12)
+            .map(|i| StoredMessage {
+                role: "assistant".into(),
+                text: format!("{i}{}", "x".repeat(1_000_000)),
+            })
+            .collect();
+        save(&dir, &id, &msgs).unwrap();
+        let back = load(&dir, &id).unwrap();
+        assert!(back.len() < 12);
+        assert_eq!(back.last(), msgs.last());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

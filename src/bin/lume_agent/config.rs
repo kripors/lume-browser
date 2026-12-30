@@ -168,7 +168,16 @@ impl fmt::Debug for ApiConfig {
 }
 
 pub fn validate_base_url(raw: &str) -> Result<(String, bool), ApiError> {
-    if raw.is_empty() || raw.trim() != raw {
+    let authority = raw
+        .split_once("://")
+        .map_or("", |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || authority.is_empty()
+        || authority.contains('@')
+    {
         return Err(ApiError::service("The service address is not allowed."));
     }
     let parsed =
@@ -197,7 +206,7 @@ pub fn validate_base_url(raw: &str) -> Result<(String, bool), ApiError> {
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(ApiError::service("The service address has no host."));
     }
-    let base_url = raw.trim_end_matches('/').to_string();
+    let base_url = parsed.as_str().trim_end_matches('/').to_string();
     let is_opencode = parsed
         .host_str()
         .is_some_and(|h| h.eq_ignore_ascii_case("opencode.ai"));
@@ -245,6 +254,18 @@ impl ApiConfig {
         }
     }
 
+    /// Service text for a one-line label: no key, no control characters and
+    /// none of the marks that reorder text.
+    pub fn clean_label(&self, text: &str) -> String {
+        self.redact(text)
+            .chars()
+            .filter(|c| {
+                !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            })
+            .take(200)
+            .collect()
+    }
+
     pub fn error(&self, error: ApiError) -> ApiError {
         ApiError {
             kind: error.kind,
@@ -288,6 +309,9 @@ mod tests {
             "https://example.com/v1?x=1",
             "https://example.com/v1#frag",
             " https://example.com/v1",
+            "https://@example.com/v1",
+            "https://example.com/v1\t/sub",
+            "http://localhost\\@evil.com/v1",
         ] {
             assert!(validate_base_url(bad).is_err(), "{bad}");
         }

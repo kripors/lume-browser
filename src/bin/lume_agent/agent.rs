@@ -372,7 +372,7 @@ impl AppState {
     ) -> Result<NewSessionResponse, ApiError> {
         let config = ApiConfig::from_meta(request.meta.as_ref())?;
         let session_id = uuid::Uuid::new_v4().to_string();
-        let http = http::build_client().map_err(|e| config.error(e))?;
+        let http = http::build_client(&config).map_err(|e| config.error(e))?;
         let (models, current) = resolve_models(&http, &config, &session_id).await?;
         history::prepare_dir(&config.sessions_dir).map_err(|_| {
             config.error(ApiError::service(
@@ -412,7 +412,7 @@ impl AppState {
             })?;
         let loaded = history::load(&config.sessions_dir, &session_id)
             .map_err(|message| config.error(ApiError::service(message)))?;
-        let http = http::build_client().map_err(|e| config.error(e))?;
+        let http = http::build_client(&config).map_err(|e| config.error(e))?;
         let (models, current) = resolve_models(&http, &config, &session_id).await?;
         history::prepare_dir(&config.sessions_dir).map_err(|_| {
             config.error(ApiError::service(
@@ -573,17 +573,13 @@ async fn run_turn_inner(
                 continue;
             }
             tool_count += 1;
-            let title = session
-                .config
-                .redact(&call.name)
-                .chars()
-                .take(200)
-                .collect::<String>();
+            let title = session.config.clean_label(&call.name);
+            // The service picks `call.id`; Lume sees one made here.
+            let shown_id = AcpToolCallId::new(uuid::Uuid::new_v4().to_string());
             let _ = connection.send_notification(SessionNotification::new(
                 session_id.clone(),
                 SessionUpdate::ToolCall(
-                    AcpToolCall::new(AcpToolCallId::new(call.id.clone()), title)
-                        .status(ToolCallStatus::InProgress),
+                    AcpToolCall::new(shown_id.clone(), title).status(ToolCallStatus::InProgress),
                 ),
             ));
             let result = session.mcp.call(&call.name, &call.arguments).await;
@@ -597,7 +593,7 @@ async fn run_turn_inner(
             let _ = connection.send_notification(SessionNotification::new(
                 session_id.clone(),
                 SessionUpdate::ToolCallUpdate(AcpToolCallUpdate::new(
-                    AcpToolCallId::new(call.id.clone()),
+                    shown_id,
                     ToolCallUpdateFields::new().status(status),
                 )),
             ));
