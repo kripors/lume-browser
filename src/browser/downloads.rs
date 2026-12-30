@@ -52,7 +52,7 @@ pub struct AgentDownload {
     pub hub: ConversationHub,
     /// None: no live conversation (external agent, ended, no panel, wrong window).
     pub conversation: Option<ConversationId>,
-    pub turn: u64,
+    pub stops: u64,
     pub tab: TabId,
     pub title: String,
     pub agent: String,
@@ -80,7 +80,7 @@ struct AuditInfo {
 struct Pending {
     ask_id: u64,
     conversation: ConversationId,
-    turn: u64,
+    stops: u64,
     pause_epoch: u64,
     info: AuditInfo,
 }
@@ -111,17 +111,32 @@ impl State {
 }
 
 struct Entry {
-    /// Library row, or negative for a private window, which leaves no row.
+    /// Library row, or negative when there is none (private window).
     id: i64,
     download: Retained<WKDownload>,
-    webview: Retained<WKWebView>,
+    /// None once the download ended, so a closed tab can go away.
+    webview: Option<Retained<WKWebView>>,
     origin: Option<Origin>,
     /// Approval context for an agent download, taken when the ask starts.
     agent: Option<AgentDownload>,
     pending: Option<Pending>,
     offer: Option<Offer>,
+    /// Empty until the file has a place.
     path: PathBuf,
     state: State,
+}
+
+impl Entry {
+    fn private(&self) -> bool {
+        self.origin.is_some_and(|o| o.private)
+    }
+    /// Shown in the toolbar and menu of that kind of window.
+    fn listed(&self, private: bool) -> bool {
+        self.private() == private && !self.path.as_os_str().is_empty()
+    }
+    fn in_window(&self) -> bool {
+        self.webview.as_ref().is_some_and(|w| w.window().is_some())
+    }
 }
 
 impl Drop for Entry {
@@ -265,7 +280,7 @@ fn begin(webview: &WKWebView, download: &WKDownload) {
         list.push(Entry {
             id: 0,
             download: download.retain(),
-            webview: webview.retain(),
+            webview: Some(webview.retain()),
             origin: None,
             agent: None,
             pending: None,
@@ -284,7 +299,7 @@ pub fn unclaimed() -> Vec<Retained<WKWebView>> {
     LIST.with_borrow(|list| {
         list.iter()
             .filter(|e| e.origin.is_none())
-            .map(|e| e.webview.clone())
+            .filter_map(|e| e.webview.clone())
             .collect()
     })
 }
@@ -296,7 +311,11 @@ pub fn claim(webview: &WKWebView, origin: Origin) {
 pub fn claim_with_agent(webview: &WKWebView, origin: Origin, agent: Option<AgentDownload>) {
     LIST.with_borrow_mut(|list| {
         for e in list.iter_mut() {
-            if e.origin.is_none() && std::ptr::eq(&*e.webview, webview) {
+            if e.origin.is_none()
+                && e.webview
+                    .as_deref()
+                    .is_some_and(|w| std::ptr::eq(w, webview))
+            {
                 e.origin = Some(origin);
                 e.agent = agent.clone();
             }
@@ -415,9 +434,7 @@ pub fn decide_ready() {
     for (download, pending, decision, origin) in allowed_ready {
         let info = pending.info;
         let hub = &info.hub;
-        let refusal = if !hub.conversation_alive(pending.conversation)
-            || hub.active_turn(pending.conversation).map(|t| t.n) != Some(pending.turn)
-        {
+        let refusal = if hub.stops(pending.conversation) != Some(pending.stops) {
             Some((BridgeError::user_cancelled(), AuditDecision::Cancelled))
         } else if hub.is_summary_turn(pending.conversation) {
             Some((BridgeError::summary_read_only(), AuditDecision::Refused))
@@ -462,9 +479,7 @@ pub fn decide_ready() {
         // The tab or window closed while the card was showing: save nothing.
         let closed = LIST.with_borrow_mut(|list| {
             let found = list.iter().position(|e| {
-                std::ptr::eq(&*e.download, &*download)
-                    && e.state == State::Waiting
-                    && e.webview.window().is_some()
+                std::ptr::eq(&*e.download, &*download) && e.state == State::Waiting && e.in_window()
             });
             if found.is_some() {
                 None
@@ -511,7 +526,7 @@ pub fn decide_ready() {
             audit_allowed_end(&info, decision, false);
             continue;
         };
-        let ok = accept(&download, &offer.name, &offer.answer, origin);
+        let ok = accept(&download, offer, origin);
         audit_allowed_end(&info, decision, ok);
     }
 
@@ -519,7 +534,7 @@ pub fn decide_ready() {
         let mut running = list.iter().filter(|e| e.state == State::Running).count();
         let mut i = 0;
         while i < list.len() {
-            let orphan = list[i].origin.is_none() && list[i].webview.window().is_none();
+            let orphan = list[i].origin.is_none() && !list[i].in_window();
             if list[i].state == State::Waiting && orphan {
                 let entry = list.remove(i);
                 drop_entries.push(entry);
@@ -534,7 +549,7 @@ pub fn decide_ready() {
                 continue;
             }
             if origin.agent {
-                let closed = list[i].webview.window().is_none();
+                let closed = !list[i].in_window();
                 if closed && list[i].pending.is_none() {
                     if let (Some(ctx), Some(offer)) = (list[i].agent.take(), list[i].offer.as_ref())
                     {
@@ -582,7 +597,7 @@ pub fn decide_ready() {
                         let pause_epoch = ctx.hub.pause_epoch(conversation);
                         let ask = DownloadAsk {
                             conversation,
-                            turn: ctx.turn,
+                            stops: ctx.stops,
                             tab: ctx.tab,
                             title: ctx.title.clone(),
                             host,
@@ -591,7 +606,7 @@ pub fn decide_ready() {
                         list[i].pending = Some(Pending {
                             ask_id,
                             conversation,
-                            turn: ctx.turn,
+                            stops: ctx.stops,
                             pause_epoch,
                             info,
                         });
@@ -630,7 +645,7 @@ pub fn decide_ready() {
         });
     }
     for (download, offer, origin) in ready_user {
-        let _ = accept(&download, &offer.name, &offer.answer, origin);
+        let _ = accept(&download, offer, origin);
     }
     for (info, decision, err) in immediate_audit {
         audit_refusal(&info, decision, err.as_ref());
@@ -638,20 +653,22 @@ pub fn decide_ready() {
     discard(drop_entries);
 }
 
-fn accept(download: &WKDownload, suggested: &str, answer: &Answer, origin: Origin) -> bool {
+fn accept(download: &WKDownload, offer: Offer, origin: Origin) -> bool {
     if super::window::settings_snapshot().ask_where_to_save
-        && let Some(window) = with_entry(download, |e| e.webview.clone()).and_then(|wv| wv.window())
+        && let Some(window) = with_entry(download, |e| e.webview.clone())
+            .flatten()
+            .and_then(|wv| wv.window())
     {
-        return show_save_panel(download, &window, suggested, answer, origin);
+        return show_save_panel(download, &window, offer, origin);
     }
-    match place_in_folder(suggested) {
+    match place_in_folder(&offer.name) {
         Some(path) => {
-            finish_accept(download, path, answer, origin);
+            finish_accept(download, path, &offer.answer, origin);
             true
         }
         None => {
             end(download, State::Failed);
-            answer.call((null_mut(),));
+            offer.answer.call((null_mut(),));
             false
         }
     }
@@ -671,9 +688,8 @@ fn finish_accept(download: &WKDownload, path: PathBuf, answer: &Answer, origin: 
     let name = path
         .file_name()
         .map_or_else(|| "download".into(), |n| n.to_string_lossy().into_owned());
-    let id = if origin.private {
-        NEXT_PRIVATE.replace(NEXT_PRIVATE.get() - 1)
-    } else {
+    let mut id = 0;
+    if !origin.private {
         let url = unsafe { download.originalRequest() }
             .and_then(|r| r.URL())
             .and_then(|u| u.absoluteString())
@@ -683,8 +699,12 @@ fn finish_accept(download: &WKDownload, path: PathBuf, answer: &Answer, origin: 
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        super::library::shared().add_download(&name, &url, &path.to_string_lossy(), at)
-    };
+        id = super::library::shared().add_download(&name, &url, &path.to_string_lossy(), at);
+    }
+    // Also when the library cannot store it: the menu needs its own id.
+    if id <= 0 {
+        id = NEXT_PRIVATE.replace(NEXT_PRIVATE.get() - 1);
+    }
     with_entry(download, |e| {
         e.id = id;
         e.path = path.clone();
@@ -694,41 +714,34 @@ fn finish_accept(download: &WKDownload, path: PathBuf, answer: &Answer, origin: 
     answer.call((Retained::as_ptr(&url).cast_mut(),));
 }
 
-fn show_save_panel(
-    download: &WKDownload,
-    window: &NSWindow,
-    suggested: &str,
-    answer: &Answer,
-    origin: Origin,
-) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
-        end(download, State::Cancelled);
-        answer.call((null_mut(),));
-        return false;
-    };
-    let panel = NSSavePanel::savePanel(mtm);
-    panel.setNameFieldStringValue(&NSString::from_str(&safe_name(suggested)));
+fn show_save_panel(download: &WKDownload, window: &NSWindow, offer: Offer, origin: Origin) -> bool {
+    let panel = NSSavePanel::savePanel(MainThreadMarker::from(window));
+    panel.setNameFieldStringValue(&NSString::from_str(&safe_name(&offer.name)));
     if let Some(dir) = folder() {
         let dir_url =
             NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
         panel.setDirectoryURL(Some(&dir_url));
     }
+    // The entry keeps the question: if it goes away while the panel is open
+    // (window closed, Lume quits), WebKit still gets its answer.
+    with_entry(download, |e| e.offer = Some(offer));
     let download = download.retain();
-    let answer = answer.copy();
     let panel_keep = panel.clone();
     let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
-        let _ = &panel_keep;
+        let Some(offer) = with_entry(&download, |e| e.offer.take()).flatten() else {
+            return;
+        };
         if response == NSModalResponseOK
             && let Some(url) = panel_keep.URL()
             && let Some(path) = url.path().map(|p| PathBuf::from(p.to_string()))
             && let Some(path) = sanitize_panel_path(&path)
             && make_room(&path)
         {
-            finish_accept(&download, path, &answer, origin);
+            finish_accept(&download, path, &offer.answer, origin);
             return;
         }
         end(&download, State::Cancelled);
-        answer.call((null_mut(),));
+        offer.answer.call((null_mut(),));
     });
     panel.beginSheetModalForWindow_completionHandler(window, &handler);
     true
@@ -816,10 +829,15 @@ fn end(download: &WKDownload, state: State) {
         if e.state != State::Running {
             return None;
         }
+        // Never got a place: nothing to list.
+        if e.path.as_os_str().is_empty() {
+            e.state = State::Waiting;
+            return None;
+        }
         e.state = state;
-        Some((e.id, e.path.clone()))
+        Some((e.id, e.path.clone(), e.webview.take()))
     });
-    let Some(Some((id, path))) = ended else {
+    let Some(Some((id, path, page))) = ended else {
         // Failed before it was accepted.
         let removed = LIST.with_borrow_mut(|list| {
             let at = list
@@ -830,6 +848,9 @@ fn end(download: &WKDownload, state: State) {
         drop(removed);
         return;
     };
+    // Outside the borrow: the last use of a closed page destroys it.
+    drop(page);
+    drop(LIST.with_borrow_mut(forget_old));
     let (received, total) = progress(download);
     if state == State::Done {
         quarantine(&path);
@@ -840,6 +861,22 @@ fn end(download: &WKDownload, state: State) {
     if id > 0 {
         super::library::shared().finish_download(id, state.name(), received, total);
     }
+}
+
+/// Ended downloads the menu no longer has room for.
+fn forget_old(list: &mut Vec<Entry>) -> Vec<Entry> {
+    let mut old = Vec::new();
+    for private in [false, true] {
+        let ended = |e: &Entry| e.listed(private) && e.state != State::Running;
+        let extra = list.iter().filter(|e| ended(e)).count();
+        let mut extra = extra.saturating_sub(MENU_ROWS);
+        old.extend(list.extract_if(.., |e| {
+            let out = extra > 0 && ended(e);
+            extra -= usize::from(out);
+            out
+        }));
+    }
+    old
 }
 
 pub fn cancel_download(id: i64) {
@@ -867,23 +904,26 @@ fn cancel(id: i64) {
 pub fn forget_private() {
     let running = LIST.with_borrow(|list| {
         list.iter()
-            .filter(|e| e.id < 0 && e.state == State::Running)
+            .filter(|e| e.listed(true) && e.state == State::Running)
             .map(|e| e.id)
             .collect::<Vec<_>>()
     });
     for id in running {
         cancel(id);
     }
-    let gone = LIST.with_borrow_mut(|list| {
-        list.extract_if(.., |e| e.id < 0 || e.origin.is_some_and(|o| o.private))
-            .collect::<Vec<_>>()
-    });
+    let gone =
+        LIST.with_borrow_mut(|list| list.extract_if(.., |e| e.private()).collect::<Vec<_>>());
     drop(gone);
 }
 
 /// Lume is quitting: leave no half files.
 pub fn shutdown() {
-    let ids = LIST.with_borrow(|list| list.iter().map(|e| e.id).collect::<Vec<_>>());
+    let ids = LIST.with_borrow(|list| {
+        list.iter()
+            .filter(|e| e.id != 0)
+            .map(|e| e.id)
+            .collect::<Vec<_>>()
+    });
     for id in ids {
         cancel(id);
     }
@@ -902,10 +942,7 @@ pub struct Summary {
 
 pub fn summary(private: bool) -> Summary {
     let (any, running) = LIST.with_borrow(|list| {
-        let mine = || {
-            list.iter()
-                .filter(|e| e.state != State::Waiting && (e.id < 0) == private)
-        };
+        let mine = || list.iter().filter(|e| e.listed(private));
         let running = mine()
             .filter(|e| e.state == State::Running)
             .map(|e| e.download.clone())
@@ -951,7 +988,7 @@ pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool, priva
         let rows = LIST.with_borrow(|list| {
             list.iter()
                 .rev()
-                .filter(|e| e.state != State::Waiting && (e.id < 0) == private)
+                .filter(|e| e.listed(private))
                 .take(MENU_ROWS)
                 .map(|e| (e.id, e.state, e.path.clone(), e.download.clone()))
                 .collect::<Vec<_>>()

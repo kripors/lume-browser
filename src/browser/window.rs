@@ -6787,14 +6787,11 @@ impl Shared {
                         let agent = conversation
                             .map(|c| hub.agent_name(c))
                             .unwrap_or_else(|| self.current_agent().1.to_string());
-                        let turn = conversation
-                            .and_then(|c| hub.active_turn(c))
-                            .map(|t| t.n)
-                            .unwrap_or(0);
+                        let stops = conversation.and_then(|c| hub.stops(c)).unwrap_or(0);
                         Some(downloads::AgentDownload {
                             hub,
                             conversation,
-                            turn,
+                            stops,
                             tab: id,
                             title,
                             agent,

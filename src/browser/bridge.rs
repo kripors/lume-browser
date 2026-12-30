@@ -841,6 +841,9 @@ struct ConversationState {
     /// Monotonic epoch incremented on each pause (S-09): refuses pre-pause
     /// queued mutating commands at drain even if the user resumes first.
     pause_epoch: u64,
+    /// How many times the user stopped the agent here. A waiting download
+    /// outlives the turn that caused it, but not a Stop.
+    stops: u64,
     /// Tab of the agent's last or running call (for Take over).
     last_tab: Option<TabId>,
     /// True once at least one tool call ran in the active turn (status strip).
@@ -1110,7 +1113,8 @@ fn next_gate_id() -> u64 {
 #[derive(Debug, Clone)]
 pub struct DownloadAsk {
     pub conversation: ConversationId,
-    pub turn: u64,
+    /// `ConversationHub::stops` when the download was claimed.
+    pub stops: u64,
     pub tab: TabId,
     pub title: String,
     pub host: String,
@@ -1610,7 +1614,9 @@ impl ConversationHub {
         // The agent gave up on a call that was still asking: its card
         // must not outlive the turn. S-01: task-scoped answers drop here.
         // S-09: pause ends with the turn and releases any pause waiters.
-        self.cancel_gate_and_clear_task(conversation);
+        // A download is no call: the agent often replies right after the
+        // click, so its card stays until answered, expired or stopped.
+        self.cancel_gate_and_clear_task(conversation, true);
     }
 
     pub fn clear_turn_on_stop(&self, conversation: ConversationId) {
@@ -1618,6 +1624,7 @@ impl ConversationHub {
             let mut inner = self.inner.lock().unwrap();
             if let Some(state) = inner.conversations.get_mut(&conversation) {
                 state.active_turn = None;
+                state.stops += 1;
                 state.summary_flag = false;
                 state.paused = false;
                 state.status_has_tool_call = false;
@@ -1629,7 +1636,7 @@ impl ConversationHub {
         // Stop resolves every parked question as cancelled (nothing
         // recorded), drops task-scoped action answers (S-01), and ends
         // any pause (S-09). Read-only survives Stop (S-06).
-        self.cancel_gate_and_clear_task(conversation);
+        self.cancel_gate_and_clear_task(conversation, false);
     }
 
     /// S-09: pause the launched agent in this conversation. Resolves any
@@ -1987,13 +1994,14 @@ impl ConversationHub {
         self.gate.now()
     }
 
-    /// True while the conversation still exists (not revoked/ended).
-    pub fn conversation_alive(&self, conversation: ConversationId) -> bool {
+    /// Stops so far; `None` once the conversation ended.
+    pub fn stops(&self, conversation: ConversationId) -> Option<u64> {
         self.inner
             .lock()
             .unwrap()
             .conversations
-            .contains_key(&conversation)
+            .get(&conversation)
+            .map(|s| s.stops)
     }
 
     /// Ask the user to allow one agent download. Called from the download
@@ -2002,7 +2010,7 @@ impl ConversationHub {
         &self,
         ask: &DownloadAsk,
     ) -> Result<AuditDecision, (BridgeError, AuditDecision)> {
-        if !self.conversation_alive(ask.conversation) {
+        if self.stops(ask.conversation).is_none() {
             return Err((BridgeError::approval_unavailable(), AuditDecision::Refused));
         }
         let host = clean_host(&ask.host);
@@ -2037,7 +2045,7 @@ impl ConversationHub {
             &info,
             file,
             true,
-            ask.turn,
+            ask.stops,
             arrived,
         )
         .map(|(_, audit)| audit)
@@ -2258,6 +2266,7 @@ impl ConversationHub {
     /// Returns `(answer_epoch, AuditDecision)` on Allow, or `(BridgeError, AuditDecision)`
     /// on refusal/denial/expiry/cancellation so the audit log records the exact
     /// decision without guessing from error strings.
+    /// `turn` is the turn that made the call; for a download, the stop count.
     #[allow(clippy::too_many_arguments)]
     pub fn gate_wait_key(
         &self,
@@ -2276,7 +2285,12 @@ impl ConversationHub {
             let mut convs = self.gate.convs.lock().unwrap();
             // Stop / revocation clears the turn before removing gate state:
             // bail before inserting into `convs` so revoked conversations never leak.
-            if self.active_turn(conversation).map(|t| t.n) != Some(turn) {
+            let current = if never_remembered(&key) {
+                self.stops(conversation)
+            } else {
+                self.active_turn(conversation).map(|t| t.n)
+            };
+            if current != Some(turn) {
                 return Err((BridgeError::no_active_turn(), AuditDecision::Cancelled));
             }
             let state = convs.entry(conversation).or_default();
@@ -2458,17 +2472,23 @@ impl ConversationHub {
     }
 
     /// Cancel parked calls and drop task-scoped (`Action`) answers (S-01).
-    fn cancel_gate_and_clear_task(&self, conversation: ConversationId) {
+    fn cancel_gate_and_clear_task(&self, conversation: ConversationId, keep_downloads: bool) {
+        let now = self.gate.now();
+        let keep = |call: &GateCall| keep_downloads && never_remembered(&call.key);
         {
             let mut convs = self.gate.convs.lock().unwrap();
             if let Some(state) = convs.get_mut(&conversation) {
-                if let Some(vis) = state.visible.take() {
+                if let Some(vis) = state.visible.take_if(|vis| !keep(vis)) {
                     state
                         .notifications
                         .push_back(GateNotification::Resolved { pending_id: vis.id });
                     state.finish(vis, GateDecision::RefuseCancelled, AuditDecision::Cancelled);
                 }
                 for call in std::mem::take(&mut state.queue) {
+                    if keep(&call) {
+                        state.queue.push_back(call);
+                        continue;
+                    }
                     state.finish(
                         call,
                         GateDecision::RefuseCancelled,
@@ -2476,6 +2496,7 @@ impl ConversationHub {
                     );
                 }
                 state.clear_task_answers();
+                state.promote(now);
             }
         }
         self.gate.cv.notify_all();
@@ -9238,7 +9259,7 @@ mod tests {
 
     fn download_ask(
         conv: ConversationId,
-        turn: u64,
+        stops: u64,
         tab: u64,
         title: &str,
         host: &str,
@@ -9246,7 +9267,7 @@ mod tests {
     ) -> DownloadAsk {
         DownloadAsk {
             conversation: conv,
-            turn,
+            stops,
             tab: TabId(tab),
             title: title.into(),
             host: host.into(),
@@ -9266,7 +9287,7 @@ mod tests {
     fn download_gate_never_remembers_and_reasks_every_file() {
         let (_fake, _state, hub, conv) = direct_fake(vec![bt(20, TabOwner::Agent(1), false)]);
         let now = gate_clock(&hub);
-        let ask = download_ask(conv, 1, 20, "Downloads", "files.example", "a.pdf");
+        let ask = download_ask(conv, 0, 20, "Downloads", "files.example", "a.pdf");
         let key = GateKey::Action {
             class: ActionClass::Download,
             host: "files.example".into(),
@@ -9320,7 +9341,7 @@ mod tests {
     fn download_gate_read_only_refuses_without_card() {
         let (_fake, _state, hub, conv) = direct_fake(vec![bt(21, TabOwner::Agent(1), false)]);
         hub.set_read_only(conv, true);
-        let ask = download_ask(conv, 1, 21, "Shop", "files.example", "a.pdf");
+        let ask = download_ask(conv, 0, 21, "Shop", "files.example", "a.pdf");
         let (err, audit) = hub.gate_wait_download(&ask).unwrap_err();
         assert_eq!(err.code, "read_only");
         assert_eq!(audit, AuditDecision::Refused);
@@ -9332,7 +9353,7 @@ mod tests {
     #[test]
     fn download_gate_stop_and_conversation_end_refuse() {
         let (_fake, _state, hub, conv) = direct_fake(vec![bt(22, TabOwner::Agent(1), false)]);
-        let ask = download_ask(conv, 1, 22, "Shop", "files.example", "a.pdf");
+        let ask = download_ask(conv, 0, 22, "Shop", "files.example", "a.pdf");
 
         let h = spawn_download_wait(&hub, ask.clone());
         let _ = wait_visible_full(&hub, conv);
@@ -9343,7 +9364,7 @@ mod tests {
         assert!(hub.gate_visible(conv).is_none());
 
         hub.begin_turn(conv, TurnKind::Message).unwrap();
-        let ask2 = download_ask(conv, 2, 22, "Shop", "files.example", "a.pdf");
+        let ask2 = download_ask(conv, 1, 22, "Shop", "files.example", "a.pdf");
         let h2 = spawn_download_wait(&hub, ask2);
         let _ = wait_visible_full(&hub, conv);
         hub.revoke_full(conv);
@@ -9359,6 +9380,31 @@ mod tests {
     }
 
     #[test]
+    fn download_card_outlives_the_reply_but_not_a_stop() {
+        let (_fake, _state, hub, conv) = direct_fake(vec![bt(26, TabOwner::Agent(1), false)]);
+        let now = gate_clock(&hub);
+        let ask = download_ask(conv, 0, 26, "Shop", "files.example", "a.pdf");
+        let h = spawn_download_wait(&hub, ask.clone());
+        let vis = wait_visible_full(&hub, conv);
+        // The agent answers right after the click.
+        hub.end_turn(conv, 1);
+        assert_eq!(hub.gate_visible(conv).unwrap().pending_id, vis.pending_id);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, true, false));
+        assert_eq!(h.join().unwrap().unwrap(), AuditDecision::AllowedOnce);
+
+        // A server that answers after the reply still gets its card.
+        let h = spawn_download_wait(&hub, ask.clone());
+        let _ = wait_visible_full(&hub, conv);
+        hub.begin_turn(conv, TurnKind::Message).unwrap();
+        hub.clear_turn_on_stop(conv);
+        assert_eq!(h.join().unwrap().unwrap_err().0.code, "user_cancelled");
+        // Claimed before the Stop, asked after it.
+        assert!(hub.gate_wait_download(&ask).is_err());
+        assert!(!hub.gate_waiting(conv));
+    }
+
+    #[test]
     fn download_gate_allows_at_most_three_waiting() {
         let (_fake, _state, hub, conv) = direct_fake(vec![bt(23, TabOwner::Agent(1), false)]);
         let _ = gate_clock(&hub);
@@ -9368,7 +9414,7 @@ mod tests {
                 &hub,
                 download_ask(
                     conv,
-                    1,
+                    0,
                     23,
                     "Shop",
                     "files.example",
@@ -9379,7 +9425,7 @@ mod tests {
         wait_parked(&hub, conv, 3);
         let fourth = spawn_download_wait(
             &hub,
-            download_ask(conv, 1, 23, "Shop", "files.example", "file-3.pdf"),
+            download_ask(conv, 0, 23, "Shop", "files.example", "file-3.pdf"),
         );
         let (err, audit) = fourth.join().unwrap().unwrap_err();
         assert_eq!(err.code, "gate_queue_full");
@@ -9406,8 +9452,8 @@ mod tests {
         assert_eq!(audit, AuditDecision::Refused);
         assert!(hub.gate_visible(other_conv).is_none());
 
-        let wrong_turn = download_ask(conv, 999, 24, "Shop", "files.example", "a.pdf");
-        let (err, audit) = hub.gate_wait_download(&wrong_turn).unwrap_err();
+        let before_stop = download_ask(conv, 999, 24, "Shop", "files.example", "a.pdf");
+        let (err, audit) = hub.gate_wait_download(&before_stop).unwrap_err();
         assert_eq!(err.code, "no_active_turn");
         assert_eq!(audit, AuditDecision::Cancelled);
         assert!(hub.gate_visible(conv).is_none());
@@ -9429,7 +9475,7 @@ mod tests {
             (long.as_str(), "Bank\u{202e}\n Login", "files.example"),
         ];
         for (file, title, host) in cases {
-            let ask = download_ask(conv, 1, 25, title, host, file);
+            let ask = download_ask(conv, 0, 25, title, host, file);
             let h = spawn_download_wait(&hub, ask);
             let vis = wait_visible_full(&hub, conv);
             assert_eq!(vis.target, crate::browser::downloads::safe_name(file));
