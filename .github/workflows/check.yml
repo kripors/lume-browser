@@ -9,8 +9,11 @@ permissions:
 
 jobs:
   check:
-    # Lume runs on macOS only for now; the bridge uses Unix sockets.
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       # rustup is preinstalled and reads rust-toolchain.toml.

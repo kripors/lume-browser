@@ -381,9 +381,13 @@ fn mcp_servers(dir: &Path, instructions: &str, log: &Path, release: Option<&Path
     if let Some(release) = release {
         env.push(json!({"name":"FAKE_MCP_RELEASE","value":release.to_string_lossy()}));
     }
+    #[cfg(windows)]
+    let python = "python";
+    #[cfg(not(windows))]
+    let python = "python3";
     json!([{
         "name":"lume",
-        "command":"python3",
+        "command":python,
         "args":[script.to_string_lossy()],
         "env": env,
     }])

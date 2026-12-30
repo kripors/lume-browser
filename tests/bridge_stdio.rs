@@ -4,12 +4,15 @@
 //! speaking raw MCP JSON-RPC over stdio.
 
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
 
 fn short_dir(tag: &str) -> PathBuf {
     let uniq = format!(
@@ -21,7 +24,11 @@ fn short_dir(tag: &str) -> PathBuf {
             .as_nanos()
             % 1_000_000
     );
-    let dir = PathBuf::from("/tmp").join(format!("lbt-{tag}-{uniq}"));
+    #[cfg(unix)]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    let dir = base.join(format!("lbt-{tag}-{uniq}"));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -431,6 +438,7 @@ fn no_env_no_external_json_exits_nonzero_with_clear_message() {
     let dir = short_dir("empty");
     let child = Command::new(env!("CARGO_BIN_EXE_lume-mcp"))
         .env("TMPDIR", &dir)
+        .env("LOCALAPPDATA", &dir)
         .env_remove("LUME_BRIDGE_SOCK")
         .env_remove("LUME_BRIDGE_TOKEN")
         .stdin(Stdio::null())
@@ -452,6 +460,78 @@ fn no_env_no_external_json_exits_nonzero_with_clear_message() {
         "nothing on stdout beyond protocol: {:?}",
         out.stdout
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discovers_external_json_from_shared_runtime_dir() {
+    let base = short_dir("disc");
+    #[cfg(unix)]
+    let runtime_dir = {
+        let uid = unsafe { libc::getuid() };
+        base.join(format!("lume-bridge-{uid}"))
+    };
+    #[cfg(windows)]
+    let runtime_dir = base.join("lume");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let sock = runtime_dir.join("bridge.sock");
+    let _recorded = spawn_fake_host(sock.clone(), "disc-token");
+    std::fs::write(
+        runtime_dir.join("external.json"),
+        json!({
+            "socket": sock.to_string_lossy(),
+            "token": "disc-token",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lume-mcp"))
+        .env("TMPDIR", &base)
+        .env("LOCALAPPDATA", &base)
+        .env_remove("LUME_BRIDGE_SOCK")
+        .env_remove("LUME_BRIDGE_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let _ = tx.send(line.trim().to_string());
+                }
+            }
+        }
+    });
+    let mut client = McpClient {
+        child,
+        stdin: Some(stdin),
+        lines: rx,
+    };
+    let init = client.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "shared-dir-test", "version": "0"}
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let listed = client.call_tool(2, "list_tabs", json!({}));
+    assert!(McpClient::tool_text(&listed).contains("example.com"));
+    client.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[derive(Clone, Copy, Debug)]

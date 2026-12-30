@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -6,7 +7,8 @@ use serde_json::Value;
 
 use super::agent::{
     AcpError, AgentDef, PermissionRule, SessionParams, claude_session_options, codex,
-    codex_config_json, nvm_bin_dirs, opencode, prepare_codex_home,
+    codex_config_json, find_in_dirs_windows, nvm_bin_dirs, opencode, prepare_codex_home,
+    windows_install_dirs,
 };
 use super::client::{
     AcpClient, AcpConfig, AcpEvent, ActiveTabContext, build_prompt, build_summary_prompt,
@@ -15,7 +17,11 @@ use super::client::{
 
 fn short_dir(tag: &str) -> PathBuf {
     let uniq = uuid::Uuid::new_v4().simple().to_string();
-    let dir = PathBuf::from("/tmp").join(format!("la-{tag}-{}", &uniq[..8]));
+    #[cfg(unix)]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    let dir = base.join(format!("la-{tag}-{}", &uniq[..8]));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -34,7 +40,7 @@ fn lume_mcp_exe() -> PathBuf {
         .parent()
         .and_then(|deps| deps.parent())
         .unwrap()
-        .join("lume-mcp");
+        .join(format!("lume-mcp{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.is_file(),
         "lume-mcp not found at {}: run cargo build --bins first",
@@ -47,20 +53,28 @@ fn no_env(_: &SessionParams) -> Vec<(String, String)> {
     Vec::new()
 }
 
-fn fake_def(mode: &str, log_path: &Path, delay_ms: u64) -> AgentDef {
+fn fake_command(mode: &str, log_path: &Path, delay_ms: u64) -> Vec<String> {
     let fixture = fake_agent_path();
+    let mut cmd = Vec::new();
+    #[cfg(windows)]
+    cmd.push("python".to_string());
+    cmd.extend([
+        fixture.to_string_lossy().into_owned(),
+        "--mode".to_string(),
+        mode.to_string(),
+        "--log".to_string(),
+        log_path.to_string_lossy().into_owned(),
+        "--delay-ms".to_string(),
+        delay_ms.to_string(),
+    ]);
+    cmd
+}
+
+fn fake_def(mode: &str, log_path: &Path, delay_ms: u64) -> AgentDef {
     AgentDef {
         id: "fake".to_string(),
         display_name: "Fake ACP".to_string(),
-        command: vec![
-            fixture.to_string_lossy().into_owned(),
-            "--mode".to_string(),
-            mode.to_string(),
-            "--log".to_string(),
-            log_path.to_string_lossy().into_owned(),
-            "--delay-ms".to_string(),
-            delay_ms.to_string(),
-        ],
+        command: fake_command(mode, log_path, delay_ms),
         needed_binaries: Vec::new(),
         env: no_env,
         session_options: claude_session_options,
@@ -713,19 +727,7 @@ fn acp_drop_during_pending_initialize_kills_group() {
     }
     let pid = client.pid().expect("child spawned");
     drop(client);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let escaped = unsafe { libc::kill(pid as i32, 0) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if escaped {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "child {pid} survived client drop"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_pid_dead(pid, "child after client drop");
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -785,20 +787,8 @@ fn acp_crash_grandchild_killed_with_group() {
             Err(e) => panic!("crash-grandchild: {e:?}"),
         }
     }
-    let grandchild = log_events(&log, "grandchild")[0]["pid"].as_u64().unwrap() as i32;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let gone = unsafe { libc::kill(grandchild, 0) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if gone {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "grandchild {grandchild} survived leader crash"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let grandchild = log_events(&log, "grandchild")[0]["pid"].as_u64().unwrap() as u32;
+    wait_pid_dead(grandchild, "grandchild after leader crash");
     drop(client);
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
@@ -806,18 +796,25 @@ fn acp_crash_grandchild_killed_with_group() {
 
 #[test]
 fn acp_guard_closed_before_set_pgid_still_kills() {
-    use std::os::unix::process::CommandExt;
-    let mut child = std::process::Command::new("/bin/sleep");
-    child.arg("30");
-    unsafe {
-        child.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = child.spawn().unwrap();
+    #[cfg(unix)]
+    let mut child = {
+        let mut child = std::process::Command::new("/bin/sleep");
+        child.arg("30");
+        unsafe {
+            child.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        child.spawn().unwrap()
+    };
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("python")
+        .args(["-c", "import time; time.sleep(30)"])
+        .spawn()
+        .unwrap();
     let pid = child.id() as i32;
     let guard = crate::acp::client::ProcessGroupGuard::new();
     guard.kill_now();
@@ -829,6 +826,8 @@ fn acp_guard_closed_before_set_pgid_still_kills() {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
+    #[cfg(windows)]
+    assert!(!status.success(), "terminated child must not exit 0");
 }
 
 #[test]
@@ -1202,7 +1201,10 @@ fn acp_stop_during_ignore_cancel_following_prompt_completes() {
 
 #[test]
 fn acp_guard_never_signals_zero_one_or_own_group() {
+    #[cfg(unix)]
     let own = unsafe { libc::getpgrp() };
+    #[cfg(not(unix))]
+    let own = std::process::id() as i32;
     assert_eq!(kill_target(0, own), None);
     assert_eq!(kill_target(1, own), None);
     assert_eq!(kill_target(own, own), None);
@@ -1211,8 +1213,30 @@ fn acp_guard_never_signals_zero_one_or_own_group() {
 }
 
 fn pid_dead(pid: u32) -> bool {
-    (unsafe { libc::kill(pid as i32, 0) } == -1)
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    #[cfg(unix)]
+    {
+        (unsafe { libc::kill(pid as i32, 0) } == -1)
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            return true;
+        };
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code).is_ok() };
+        let _ = unsafe { CloseHandle(h) };
+        !ok || code != STILL_ACTIVE.0 as u32
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 fn wait_pid_dead(pid: u32, what: &str) {
@@ -1439,22 +1463,29 @@ fn acp_quit_during_graceful_shutdown_leaves_no_agent() {
     drop(client);
     std::thread::sleep(Duration::from_millis(200));
     drop(rt);
-    // The unreaped child of this process stays a zombie; running is the bug.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let running = || {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &leader.to_string()])
-            .output()
-            .unwrap();
-        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        !stat.is_empty() && !stat.starts_with('Z')
-    };
-    while running() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    // The unreaped child of this process stays a zombie on Unix; running is the bug.
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let running = || {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &leader.to_string()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            !stat.is_empty() && !stat.starts_with('Z')
+        };
+        while running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = running();
+        unsafe { libc::kill(-(leader as i32), libc::SIGKILL) };
+        assert!(!survived, "agent {leader} outlived Lume");
     }
-    let survived = running();
-    unsafe { libc::kill(-(leader as i32), libc::SIGKILL) };
-    assert!(!survived, "agent {leader} outlived Lume");
+    #[cfg(windows)]
+    {
+        wait_pid_dead(leader, "stubborn agent after runtime drop");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1565,12 +1596,21 @@ fn acp_end_wakes_the_host_and_frees_the_group_number() {
 #[test]
 fn acp_terminate_groups_sync_respects_guards_and_budget() {
     use super::client::terminate_groups_sync;
+    #[cfg(unix)]
     let own = unsafe { libc::getpgrp() };
+    #[cfg(not(unix))]
+    let own = std::process::id() as i32;
     // 0 / 1 / own records are skipped un-signalled; a live fake group
     // (sleep ignoring nothing) is terminated inside the budget.
+    #[cfg(unix)]
     let mut child = std::process::Command::new("sleep")
         .arg("60")
         .process_group(0)
+        .spawn()
+        .unwrap();
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("python")
+        .args(["-c", "import time; time.sleep(60)"])
         .spawn()
         .unwrap();
     let pid = child.id() as i32;
@@ -1587,6 +1627,7 @@ fn acp_terminate_groups_sync_respects_guards_and_budget() {
 }
 
 /// Every descendant of `root` as (pid, command line).
+#[cfg(unix)]
 fn descendants(root: u32) -> Vec<(u32, String)> {
     let out = std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,command="])
@@ -1627,6 +1668,7 @@ fn descendants(root: u32) -> Vec<(u32, String)> {
 
 /// Uses the user's real agent login and quota; run by hand:
 /// `cargo build --bins && cargo test --bin lume acp::tests::isolation_probe -- --ignored --nocapture`
+#[cfg(unix)]
 #[test]
 #[ignore = "live: isolation probe"]
 fn isolation_probe() {
@@ -1779,16 +1821,7 @@ fn live_page_task() {
 
 fn fake_def_with(mode: &str, log_path: &Path, base: AgentDef) -> AgentDef {
     let mut def = base;
-    let fixture = fake_agent_path();
-    def.command = vec![
-        fixture.to_string_lossy().into_owned(),
-        "--mode".to_string(),
-        mode.to_string(),
-        "--log".to_string(),
-        log_path.to_string_lossy().into_owned(),
-        "--delay-ms".to_string(),
-        "0".to_string(),
-    ];
+    def.command = fake_command(mode, log_path, 0);
     def.needed_binaries = Vec::new();
     def
 }
@@ -1945,10 +1978,10 @@ fn fake_codex_shape_model_fallback_and_permissions() {
     assert!(codex_home.starts_with(&dir), "{codex_home:?}");
     assert!(!codex_home.join("config.toml").exists());
     assert_eq!(codex_env["features"]["shell_tool"], false);
-    assert_eq!(
-        spawn[0]["env"]["HOME"],
-        serde_json::Value::String(std::env::var("HOME").unwrap_or_default())
-    );
+    let expected_home = std::env::var("HOME")
+        .map(serde_json::Value::String)
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(spawn[0]["env"]["HOME"], expected_home);
     drop(client);
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2183,6 +2216,9 @@ fn resolve_with_temp_path_fixtures_missing_node_and_cli() {
     // npx present, node absent: still MissingNode.
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(windows)]
+    let stub = bin.join("npx.cmd");
+    #[cfg(not(windows))]
     let stub = bin.join("npx");
     std::fs::write(&stub, "#!/bin/sh\n").unwrap();
     #[cfg(unix)]
@@ -2197,6 +2233,88 @@ fn resolve_with_temp_path_fixtures_missing_node_and_cli() {
         Some(StartError::MissingNode)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_pathext_lookup_honours_order_and_skips_extensionless_shims() {
+    let dir = short_dir("pathext");
+    let npm = dir.join("npm");
+    let programs = dir.join("programs");
+    std::fs::create_dir_all(&npm).unwrap();
+    std::fs::create_dir_all(&programs).unwrap();
+
+    // npm installs an extensionless POSIX shim next to npx.cmd; Windows lookup
+    // must skip the shim and resolve npx.cmd.
+    std::fs::write(npm.join("npx"), "#!/bin/sh\n").unwrap();
+    std::fs::write(npm.join("npx.cmd"), "@echo off\r\n").unwrap();
+    std::fs::write(npm.join("opencode.cmd"), "@echo off\r\n").unwrap();
+    std::fs::write(programs.join("claude.exe"), "MZ").unwrap();
+    // Both .exe and .cmd present: default PATHEXT (.COM;.EXE;.BAT;.CMD) picks .exe.
+    std::fs::write(programs.join("tool.cmd"), "@echo off\r\n").unwrap();
+    std::fs::write(programs.join("tool.exe"), "MZ").unwrap();
+    // Extensionless-only file is never executable on Windows.
+    std::fs::write(npm.join("bareonly"), "not an exe").unwrap();
+
+    let dirs = vec![npm.clone(), programs.clone()];
+    assert_eq!(
+        find_in_dirs_windows("npx", &dirs, Some(".COM;.EXE;.BAT;.CMD")),
+        Some(npm.join("npx.cmd"))
+    );
+    assert_eq!(
+        find_in_dirs_windows("opencode", &dirs, None),
+        Some(npm.join("opencode.cmd"))
+    );
+    assert_eq!(
+        find_in_dirs_windows("claude", &dirs, None),
+        Some(programs.join("claude.exe"))
+    );
+    assert_eq!(
+        find_in_dirs_windows("claude.exe", &dirs, None),
+        Some(programs.join("claude.exe"))
+    );
+    assert_eq!(
+        find_in_dirs_windows("tool", &dirs, Some(".COM;.EXE;.BAT;.CMD")),
+        Some(programs.join("tool.exe"))
+    );
+    assert_eq!(
+        find_in_dirs_windows("tool", &dirs, Some(".CMD;.EXE")),
+        Some(programs.join("tool.cmd"))
+    );
+    assert_eq!(find_in_dirs_windows("bareonly", &dirs, None), None);
+
+    // Explicit path without extension still honours PATHEXT over an extensionless shim.
+    let explicit = npm.join("npx").to_string_lossy().into_owned();
+    assert_eq!(
+        find_in_dirs_windows(&explicit, &[], None),
+        Some(npm.join("npx.cmd"))
+    );
+    let explicit_no_bare = programs.join("claude").to_string_lossy().into_owned();
+    assert_eq!(
+        find_in_dirs_windows(&explicit_no_bare, &[], None),
+        Some(programs.join("claude.exe"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_install_dirs_include_standard_locations() {
+    let dirs = windows_install_dirs(
+        Some(Path::new("C:/Users/Alice/AppData/Roaming")),
+        Some(Path::new("C:/Users/Alice/AppData/Local")),
+        Some(Path::new("C:/Users/Alice")),
+        Some(Path::new("C:/Program Files")),
+        None,
+        None,
+    );
+    let has = |suffix: &str| {
+        dirs.iter()
+            .any(|p| p.to_string_lossy().replace('\\', "/").ends_with(suffix))
+    };
+    assert!(has("AppData/Roaming/npm"), "{dirs:?}");
+    assert!(has("AppData/Local/Programs"), "{dirs:?}");
+    assert!(has("Alice/.local/bin"), "{dirs:?}");
+    assert!(has("Program Files/nodejs"), "{dirs:?}");
 }
 
 #[test]
@@ -2292,7 +2410,7 @@ fn api_registry_and_deny_all_permission_rule() {
     assert_eq!(api_def.permission_rule, PermissionRule::DenyAll);
     assert!(api_def.is_api());
     assert!(
-        api_def.command[0].ends_with("lume-agent"),
+        api_def.command[0].ends_with(&format!("lume-agent{}", std::env::consts::EXE_SUFFIX)),
         "expected lume-agent beside binary: {:?}",
         api_def.command
     );
@@ -2433,6 +2551,7 @@ fn api_agent_meta_for_new_and_resumed_sessions_and_keychain_failure() {
 fn api_agent_data_lume_api_errors_propagate_from_session_new_and_prompt() {
     use super::keychain::MemoryKeyStore;
     use crate::browser::settings::{ApiConnection, new_api_connection_id};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
@@ -2463,6 +2582,7 @@ for line in sys.stdin:
 "#,
     )
     .unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let conn = ApiConnection::validate(
@@ -2480,7 +2600,18 @@ for line in sys.stdin:
         ("rate", "lume_api:rate_limit", "Too many requests"),
     ] {
         let mut def = super::agent::api_agent_def(&conn);
-        def.command = vec![script.to_string_lossy().into_owned(), mode.to_string()];
+        #[cfg(windows)]
+        {
+            def.command = vec![
+                "python".to_string(),
+                script.to_string_lossy().into_owned(),
+                mode.to_string(),
+            ];
+        }
+        #[cfg(not(windows))]
+        {
+            def.command = vec![script.to_string_lossy().into_owned(), mode.to_string()];
+        }
         let mut cfg = test_config(&dir);
         cfg.key_store = Some(store.clone());
         let client = AcpClient::new(rt.handle(), def, cfg);

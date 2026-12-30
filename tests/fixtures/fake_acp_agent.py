@@ -39,11 +39,55 @@ Everything the tests inspect goes to --log / FAKE_ACP_LOG as JSON lines.
 import argparse
 import json
 import os
+import queue
 import select
 import signal
 import subprocess
 import sys
+import threading
 import time
+
+
+def current_pgrp():
+    return os.getpgrp() if hasattr(os, "getpgrp") else os.getpid()
+
+
+_LINE_QUEUES = {}
+
+
+def _stream_queue(stream):
+    key = id(stream)
+    q = _LINE_QUEUES.get(key)
+    if q is None:
+        q = queue.Queue()
+
+        def _pump():
+            try:
+                while True:
+                    line = stream.readline()
+                    q.put(line)
+                    if not line:
+                        break
+            except Exception:
+                q.put("")
+
+        t = threading.Thread(target=_pump, daemon=True)
+        t.start()
+        _LINE_QUEUES[key] = q
+    return q
+
+
+def readline_timeout(stream, timeout):
+    """Read a line from `stream` with timeout; works on POSIX and Windows pipes."""
+    if os.name != "nt":
+        readable, _, _ = select.select([stream], [], [], timeout)
+        if not readable:
+            return None
+        return stream.readline()
+    try:
+        return _stream_queue(stream).get(timeout=timeout)
+    except queue.Empty:
+        return None
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--mode", default=os.environ.get("FAKE_ACP_MODE", "stream"))
@@ -83,7 +127,10 @@ def send_error(req_id, code, message, data=None):
 
 
 def read_message():
-    line = sys.stdin.readline()
+    if os.name == "nt" and id(sys.stdin) in _LINE_QUEUES:
+        line = _LINE_QUEUES[id(sys.stdin)].get()
+    else:
+        line = sys.stdin.readline()
     if not line:
         return None
     line = line.strip()
@@ -117,10 +164,9 @@ def send_cancel_wait(seconds, stop_on_cancel=False):
     cancelled = False
     while time.time() < deadline:
         remaining = max(0.0, deadline - time.time())
-        readable, _, _ = select.select([sys.stdin], [], [], min(remaining, 0.2))
-        if not readable:
+        line = readline_timeout(sys.stdin, min(remaining, 0.2))
+        if line is None:
             continue
-        line = sys.stdin.readline()
         if not line:
             break
         try:
@@ -195,10 +241,9 @@ def call_mcp_calls(server, calls):
             reply = None
             deadline = time.time() + 90
             while time.time() < deadline:
-                readable, _, _ = select.select([proc.stdout], [], [], 1.0)
-                if not readable:
+                line = readline_timeout(proc.stdout, 1.0)
+                if line is None:
                     continue
-                line = proc.stdout.readline()
                 if not line:
                     break
                 try:
@@ -288,7 +333,7 @@ def main():
     log(
         "spawn",
         pid=os.getpid(),
-        pgid=os.getpgrp(),
+        pgid=current_pgrp(),
         cwd=os.getcwd(),
         argv=sys.argv,
         env={
@@ -379,7 +424,7 @@ def main():
                 mcpServers=mcp_servers,
                 child_env=child_env,
                 pid=os.getpid(),
-                pgid=os.getpgrp(),
+                pgid=current_pgrp(),
             )
             log(
                 "session_new",
@@ -388,7 +433,7 @@ def main():
                 mcpServers=mcp_servers,
                 env=child_env,
                 pid=os.getpid(),
-                pgid=os.getpgrp(),
+                pgid=current_pgrp(),
             )
             result = {"sessionId": session_id}
             if MODE.startswith("codex-"):
@@ -658,7 +703,7 @@ def handle_prompt(req_id, session_id):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        log("grandchild", pid=child.pid, pgid=os.getpgrp())
+        log("grandchild", pid=child.pid, pgid=current_pgrp())
         send_chunk(session_id, "partial ")
         log("crash", pid=os.getpid())
         os._exit(1)
@@ -708,7 +753,7 @@ def handle_prompt(req_id, session_id):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        log("grandchild", pid=child.pid, pgid=os.getpgrp())
+        log("grandchild", pid=child.pid, pgid=current_pgrp())
         if mcp_servers:
             server = mcp_servers[0]
             env = os.environ.copy()
@@ -732,7 +777,7 @@ def handle_prompt(req_id, session_id):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        log("grandchild", pid=child.pid, pgid=os.getpgrp())
+        log("grandchild", pid=child.pid, pgid=current_pgrp())
         send_chunk(session_id, "Hello ")
         send_chunk(session_id, "world")
         send_result(req_id, {"stopReason": "end_turn"})
