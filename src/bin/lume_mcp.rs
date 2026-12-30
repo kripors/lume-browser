@@ -7,16 +7,22 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(windows)]
+use uds_windows::UnixStream;
+
 use rmcp::ServiceExt;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ErrorCode, ErrorData};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router, transport::stdio};
+#[cfg(not(windows))]
+use rmcp::transport::stdio;
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -29,14 +35,27 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// Must match `bridge::bridge_runtime_dir` in the host binary.
 fn bridge_runtime_dir() -> PathBuf {
-    let base = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
     #[cfg(unix)]
-    let uid = unsafe { libc::getuid() };
-    #[cfg(not(unix))]
-    let uid = 0;
-    base.join(format!("lume-bridge-{uid}"))
+    {
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let uid = unsafe { libc::getuid() };
+        base.join(format!("lume-bridge-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("lume")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::env::temp_dir().join("lume-bridge")
+    }
 }
 
 struct Discovery {
@@ -449,8 +468,10 @@ fn fire_shutdown(shutdown: &Arc<tokio::sync::Notify>) {
 }
 
 /// Stdin-close watcher that never reads stdin bytes (rmcp stays the
-/// sole reader): poll() on fd 0 reports POLLHUP once the writer end
-/// is closed, even mid-call with unread input pending.
+/// sole reader): on Unix `poll()` on fd 0 reports `POLLHUP` once the
+/// writer end is closed, even mid-call with unread input pending; on
+/// Windows `PeekNamedPipe` on `STD_INPUT_HANDLE` detects broken pipes
+/// alongside `WatchingStdin`'s EOF hook.
 fn spawn_stdin_watcher(shutdown: Arc<tokio::sync::Notify>) {
     std::thread::Builder::new()
         .name("lume-mcp-stdin-watch".into())
@@ -475,10 +496,69 @@ fn spawn_stdin_watcher(shutdown: Arc<tokio::sync::Notify>) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED};
+                use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+                use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+                use windows::Win32::System::Pipes::PeekNamedPipe;
+
+                let Ok(handle) = (unsafe { GetStdHandle(STD_INPUT_HANDLE) }) else {
+                    return;
+                };
+                if handle.is_invalid() || unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+                    return;
+                }
+                loop {
+                    let mut avail = 0u32;
+                    let res =
+                        unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) };
+                    match res {
+                        Ok(()) => std::thread::sleep(Duration::from_millis(50)),
+                        Err(e)
+                            if e.code() == ERROR_BROKEN_PIPE.to_hresult()
+                                || e.code() == ERROR_PIPE_NOT_CONNECTED.to_hresult() =>
+                        {
+                            fire_shutdown(&shutdown);
+                            return;
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             let _ = &shutdown;
         })
         .ok();
+}
+
+#[cfg(windows)]
+struct WatchingStdin {
+    inner: tokio::io::Stdin,
+    shutdown: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncRead for WatchingStdin {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let wanted = buf.remaining();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        match &poll {
+            std::task::Poll::Ready(Ok(())) if wanted > 0 && buf.filled().len() == before => {
+                fire_shutdown(&self.shutdown);
+            }
+            std::task::Poll::Ready(Err(_)) => {
+                fire_shutdown(&self.shutdown);
+            }
+            _ => {}
+        }
+        poll
+    }
 }
 
 fn spawn_reader(
@@ -575,7 +655,17 @@ async fn main() {
         next_id: Arc::new(AtomicU64::new(1)),
         fatal,
     };
-    let service = match forwarder.serve(stdio()).await {
+    #[cfg(not(windows))]
+    let transport = stdio();
+    #[cfg(windows)]
+    let transport = (
+        WatchingStdin {
+            inner: tokio::io::stdin(),
+            shutdown: shutdown.clone(),
+        },
+        tokio::io::stdout(),
+    );
+    let service = match forwarder.serve(transport).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("lume-mcp: MCP serve failed: {e}");

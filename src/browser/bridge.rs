@@ -11,8 +11,11 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,6 +23,8 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
 
 use super::audit::{AuditLog, AuditRecord, AuditStream, Phase, clean_host, is_mutating_action};
 use super::driver::js::{BridgeAccess, BridgeCtx, JsPageDriver};
@@ -781,17 +786,58 @@ impl BridgeWindows for WindowRegistry {
     }
 }
 
-/// `$TMPDIR/lume-bridge-<uid>` — fixed per user so external clients
-/// can find it (addendum #5). Must match lume_mcp.rs's copy.
+/// Per-user runtime directory for the bridge socket and `external.json`.
+/// Unix: `$TMPDIR/lume-bridge-<uid>` (fixed per user, addendum #5).
+/// Windows: `%LOCALAPPDATA%\lume` (private to the user profile, short
+/// enough for AF_UNIX's 108-byte sun_path limit).
+/// Must match `lume_mcp.rs`'s copy.
 pub fn bridge_runtime_dir() -> PathBuf {
-    let base = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
     #[cfg(unix)]
-    let uid = unsafe { libc::getuid() };
-    #[cfg(not(unix))]
-    let uid = 0;
-    base.join(format!("lume-bridge-{uid}"))
+    {
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let uid = unsafe { libc::getuid() };
+        base.join(format!("lume-bridge-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("lume")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::env::temp_dir().join("lume-bridge")
+    }
+}
+
+/// Maximum byte length of an AF_UNIX socket path excluding the NUL terminator
+/// (Windows `sockaddr_un.sun_path` is 108 bytes, so at most 107 bytes).
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_MAX_SOCKET_PATH_BYTES: usize = 107;
+
+#[cfg(any(windows, test))]
+fn validate_windows_socket_path(path: &std::path::Path) -> std::io::Result<()> {
+    let s = path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bridge socket path is not valid UTF-8",
+        )
+    })?;
+    if s.len() > WINDOWS_MAX_SOCKET_PATH_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "bridge socket path exceeds 108-byte AF_UNIX limit ({} bytes)",
+                s.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn bridge_socket_path() -> PathBuf {
@@ -2744,15 +2790,22 @@ impl BridgeServer {
         hello_timeout: Duration,
         audit: Option<Arc<AuditLog>>,
     ) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        validate_windows_socket_path(&socket_path)?;
         if let Some(dir) = socket_path.parent() {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(dir)?;
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.recursive(true).create(dir)?;
         }
         // Stale-socket probe: a live host answering means this is a
         // second instance — do not bind, unlink, or touch its files.
-        if socket_path.exists() && UnixStream::connect(&socket_path).is_ok() {
+        // Use symlink_metadata (not Path::exists) because Windows AF_UNIX
+        // sockets are reparse points that fail metadata() without
+        // FILE_FLAG_OPEN_REPARSE_POINT.
+        if std::fs::symlink_metadata(&socket_path).is_ok()
+            && UnixStream::connect(&socket_path).is_ok()
+        {
             let tokens: TokenRegistry = Arc::new(Mutex::new(HashMap::new()));
             let conversations = ConversationHub {
                 inner: Arc::default(),
@@ -2979,10 +3032,11 @@ impl BridgeServer {
                 "token": token,
             })
             .to_string();
-            let written = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let written = opts
                 .open(&self.external_path)
                 .and_then(|mut f| f.write_all(body.as_bytes()));
             match written {
@@ -3047,10 +3101,10 @@ impl Drop for BridgeServer {
         self.shutdown.store(true, Ordering::Relaxed);
         // Wake the accept thread. If the socket file is gone nothing can
         // wake it, so joining would hang the quit: let process exit end it.
-        if self.owns_socket
-            && UnixStream::connect(&self.socket_path).is_ok()
-            && let Some(h) = self.accept_handle.take()
-        {
+        // Drop the wake-up stream before joining/unlinking so no handle
+        // lingers on Windows.
+        let woke = self.owns_socket && UnixStream::connect(&self.socket_path).is_ok();
+        if woke && let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
         // Only the owner ever unlinks the socket (T-03-08) or
@@ -4948,9 +5002,9 @@ mod tests {
             slow_ms: AtomicU64::new(slow_ms),
             ..FakeState::default()
         });
-        // Short path: Unix socket paths cap at ~104 bytes.
+        // Short path: Unix socket paths cap at ~104-108 bytes.
         let short = uuid::Uuid::new_v4().simple().to_string();
-        let dir = PathBuf::from("/tmp").join(format!("lbt{}", &short[..8]));
+        let dir = test_temp_base().join(format!("lbt{}", &short[..8]));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("b.sock");
         let server = BridgeServer::start_with(
@@ -5781,8 +5835,65 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 
+    fn test_temp_base() -> PathBuf {
+        #[cfg(unix)]
+        {
+            PathBuf::from("/tmp")
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir()
+        }
+    }
+
+    fn lume_mcp_test_exe() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let lume_mcp = exe
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("lume-mcp{}", std::env::consts::EXE_SUFFIX));
+        assert!(lume_mcp.is_file(), "run cargo build --bins first");
+        lume_mcp
+    }
+
+    #[test]
+    fn shared_runtime_dir_and_windows_socket_path_limit() {
+        let dir = bridge_runtime_dir();
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::getuid() };
+            assert!(
+                dir.ends_with(format!("lume-bridge-{uid}")),
+                "unexpected unix runtime dir: {}",
+                dir.display()
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                dir.ends_with("lume"),
+                "unexpected windows runtime dir: {}",
+                dir.display()
+            );
+        }
+        assert_eq!(bridge_socket_path(), dir.join("bridge.sock"));
+        assert_eq!(external_json_path(), dir.join("external.json"));
+
+        // Windows AF_UNIX sun_path is 108 bytes (107 bytes + NUL terminator).
+        let exact_max = PathBuf::from("a".repeat(WINDOWS_MAX_SOCKET_PATH_BYTES));
+        assert!(validate_windows_socket_path(&exact_max).is_ok());
+        let too_long = PathBuf::from("a".repeat(WINDOWS_MAX_SOCKET_PATH_BYTES + 1));
+        assert_eq!(
+            validate_windows_socket_path(&too_long).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
     #[test]
     fn external_toggle_file_token_and_connection_lifecycle() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let (server, state, sock) = fake_server(0);
         let path = server.external_path().to_path_buf();
@@ -5792,6 +5903,7 @@ mod tests {
         assert!(server.set_external_access(true));
         assert!(server.external_access_on());
         assert!(path.exists(), "on: discovery file written");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600,
@@ -6949,18 +7061,22 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("fake_acp_agent.py");
+        let mut command = Vec::new();
+        #[cfg(windows)]
+        command.push("python".to_string());
+        command.extend([
+            fixture.to_string_lossy().into_owned(),
+            "--mode".to_string(),
+            mode.to_string(),
+            "--log".to_string(),
+            log.to_string_lossy().into_owned(),
+            "--delay-ms".to_string(),
+            "0".to_string(),
+        ]);
         AgentDef {
             id: "fake".to_string(),
             display_name: "Fake ACP".to_string(),
-            command: vec![
-                fixture.to_string_lossy().into_owned(),
-                "--mode".to_string(),
-                mode.to_string(),
-                "--log".to_string(),
-                log.to_string_lossy().into_owned(),
-                "--delay-ms".to_string(),
-                "0".to_string(),
-            ],
+            command,
             needed_binaries: Vec::new(),
             env: no_env,
             session_options: claude_session_options,
@@ -7005,15 +7121,13 @@ mod tests {
         use crate::acp::client::{AcpClient, AcpConfig, AcpEvent};
         for mode in ["stream", "crash"] {
             let (server, _state, sock) = fake_server(0);
-            let dir = PathBuf::from("/tmp").join(format!(
+            let dir = test_temp_base().join(format!(
                 "lbr{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let log = dir.join("fake.log");
-            let exe = std::env::current_exe().unwrap();
-            let lume_mcp = exe.parent().unwrap().parent().unwrap().join("lume-mcp");
-            assert!(lume_mcp.is_file(), "run cargo build --bins first");
+            let lume_mcp = lume_mcp_test_exe();
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -7092,9 +7206,7 @@ mod tests {
         cancel_escalation: Duration,
     ) -> (tokio::runtime::Runtime, crate::acp::client::AcpClient) {
         use crate::acp::client::{AcpClient, AcpConfig};
-        let exe = std::env::current_exe().unwrap();
-        let lume_mcp = exe.parent().unwrap().parent().unwrap().join("lume-mcp");
-        assert!(lume_mcp.is_file(), "run cargo build --bins first");
+        let lume_mcp = lume_mcp_test_exe();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -7148,7 +7260,7 @@ mod tests {
         // test load can exceed the usual 300 ms fake-server deadline.)
         {
             let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
-            let dir = PathBuf::from("/tmp").join(format!(
+            let dir = test_temp_base().join(format!(
                 "lbt{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             ));
@@ -7180,7 +7292,7 @@ mod tests {
         // answers Don't allow (real clock, past the 500 ms guard).
         {
             let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
-            let dir = PathBuf::from("/tmp").join(format!(
+            let dir = test_temp_base().join(format!(
                 "lbt{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             ));
@@ -7214,7 +7326,7 @@ mod tests {
     #[test]
     fn summary_turn_click_refused_then_message_turn_asks_via_gate() {
         let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
-        let dir = PathBuf::from("/tmp").join(format!(
+        let dir = test_temp_base().join(format!(
             "lbs{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
@@ -7272,7 +7384,7 @@ mod tests {
     #[test]
     fn new_conversation_drops_process_revokes_token_fresh_session() {
         let (server, _state, sock) = fake_server(0);
-        let dir = PathBuf::from("/tmp").join(format!(
+        let dir = test_temp_base().join(format!(
             "lbn{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
@@ -7285,16 +7397,7 @@ mod tests {
         let pid1 = client1.pid().expect("spawned");
         drop(client1);
         // Old process group dead.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let gone = unsafe { libc::kill(pid1 as i32, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if gone {
-                break;
-            }
-            assert!(Instant::now() < deadline, "old agent {pid1} survived");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_pid_dead_b(pid1, "old agent");
         assert!(!hello_ok(&sock, &token1), "old token revoked");
         // Fresh client + conversation: second session/new, new token.
         let (rt2, client2) = hub_client(&server, &sock, &dir, "stream");
@@ -7320,8 +7423,31 @@ mod tests {
     }
 
     fn pid_dead_b(pid: u32) -> bool {
-        (unsafe { libc::kill(pid as i32, 0) } == -1)
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        #[cfg(unix)]
+        {
+            (unsafe { libc::kill(pid as i32, 0) } == -1)
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+            else {
+                return true;
+            };
+            let mut code = 0u32;
+            let ok = unsafe { GetExitCodeProcess(h, &mut code).is_ok() };
+            let _ = unsafe { CloseHandle(h) };
+            !ok || code != STILL_ACTIVE.0 as u32
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            true
+        }
     }
 
     fn wait_pid_dead_b(pid: u32, what: &str) {
@@ -7363,7 +7489,7 @@ mod tests {
     fn crash_exactly_one_agent_exited_token_dead_new_process() {
         use crate::acp::client::AcpEvent;
         let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
-        let dir = PathBuf::from("/tmp").join(format!(
+        let dir = test_temp_base().join(format!(
             "lbc{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
@@ -7414,7 +7540,7 @@ mod tests {
     fn escalation_kill_late_call_refused_and_new_process() {
         use crate::acp::client::AcpEvent;
         let (server, state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
-        let dir = PathBuf::from("/tmp").join(format!(
+        let dir = test_temp_base().join(format!(
             "lbe{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
@@ -7509,7 +7635,7 @@ mod tests {
     fn grandchild_and_mcp_child_dead_after_shutdown_and_drop() {
         for use_shutdown in [true, false] {
             let (server, _state, sock) = fake_server_with_hello(0, Duration::from_secs(10));
-            let dir = PathBuf::from("/tmp").join(format!(
+            let dir = test_temp_base().join(format!(
                 "lbgs{}",
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
             ));
@@ -9506,6 +9632,7 @@ mod tests {
         hub.end_turn(conv, 1);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn download_gate_card_cleans_hostile_file_title_and_host() {
         let (_fake, _state, hub, conv) = direct_fake(vec![bt(25, TabOwner::Agent(1), false)]);

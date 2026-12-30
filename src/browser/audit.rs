@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -142,11 +143,11 @@ fn rotated_path(path: &Path) -> PathBuf {
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path)
 }
 
 struct LogStream {
@@ -347,6 +348,7 @@ fn entry_from(record: AuditRecord, outcome: &str) -> AuditEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::thread;
@@ -378,9 +380,12 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join("nested").join("audit.jsonl");
         let log = AuditLog::open(&path).unwrap();
-        assert!(path.exists());
-        let mode = fs::metadata(log.path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert!(log.path().exists());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(log.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -542,8 +547,11 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join("audit.jsonl");
         let log = AuditLog::open(&path).unwrap();
-        let reads_mode = fs::metadata(log.reads_path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(reads_mode, 0o600);
+        #[cfg(unix)]
+        {
+            let reads_mode = fs::metadata(log.reads_path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(reads_mode, 0o600);
+        }
 
         // Write one changing record.
         let mut click = record(1, Phase::Start, 100);
