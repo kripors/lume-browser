@@ -8,8 +8,8 @@ use std::sync::mpsc;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::library::{self, LibraryStore, Suggestion};
-use super::tabs::TabState;
+use super::library::{self, LibraryStore, Suggestion, fold_query, fold_text, fold_words, url_key};
+use super::tabs::{TabId, TabState};
 
 pub const MAX_SUGGESTIONS: usize = 6;
 pub const MAX_TAB_SUGGESTIONS: usize = 2;
@@ -42,9 +42,10 @@ pub struct TabCandidate {
     pub is_lume_page: bool,
 }
 
-/// Snapshot the current window's tabs into plain data.
-pub fn tab_candidates(tabs: &[TabState]) -> Vec<TabCandidate> {
+/// Snapshot the current window's other tabs into plain data.
+pub fn tab_candidates(tabs: &[TabState], active: Option<TabId>) -> Vec<TabCandidate> {
     tabs.iter()
+        .filter(|t| Some(t.id) != active)
         .map(|t| TabCandidate {
             id: t.id.0,
             url: t.url.clone(),
@@ -71,69 +72,6 @@ fn is_suggestible_url(url: &str) -> bool {
     Url::parse(trimmed)
         .map(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
         .unwrap_or(false)
-}
-
-fn fold_latin(c: char) -> char {
-    match c {
-        'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
-        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-        'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' => 'i',
-        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
-        'ú' | 'ù' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
-        'ý' | 'ÿ' | 'ŷ' => 'y',
-        'ś' | 'ŝ' | 'ş' | 'š' => 's',
-        'ź' | 'ż' | 'ž' => 'z',
-        other => other,
-    }
-}
-
-fn fold_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ('\u{0300}'..='\u{036f}').contains(&ch) {
-            continue;
-        }
-        if ch == 'ß' || ch == 'ẞ' {
-            out.push_str("ss");
-            continue;
-        }
-        for lower in ch.to_lowercase() {
-            out.push(fold_latin(lower));
-        }
-    }
-    out
-}
-
-fn fold_words(s: &str) -> Vec<String> {
-    let folded = fold_text(s);
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    for ch in folded.chars() {
-        if ch.is_alphanumeric() {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words
-}
-
-fn url_key(url: &str) -> String {
-    let folded = fold_text(url.trim());
-    let rest = folded
-        .strip_prefix("https://")
-        .or_else(|| folded.strip_prefix("http://"))
-        .unwrap_or(&folded);
-    rest.strip_prefix("www.").unwrap_or(rest).to_string()
-}
-
-fn fold_query(text: &str) -> String {
-    url_key(text.trim())
 }
 
 /// Canonical form used for deduplication: ignores scheme (`http` vs `https`),
@@ -179,7 +117,7 @@ fn tab_match_rank(tab: &TabCandidate, q: &str) -> Option<u8> {
         return Some(0);
     }
     let words = fold_words(&tab.title);
-    if words.iter().any(|w| w.starts_with(q)) {
+    if words.split(' ').any(|w| w.starts_with(q)) {
         return Some(1);
     }
     let tf = fold_text(&tab.title);

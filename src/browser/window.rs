@@ -5006,7 +5006,8 @@ impl Shared {
                 false
             } else {
                 let private = state.kind == WindowKind::Private;
-                let tabs = super::suggest::tab_candidates(state.model.tabs());
+                let active = state.model.active_tab().map(|t| t.id);
+                let tabs = super::suggest::tab_candidates(state.model.tabs(), active);
                 state
                     .suggest
                     .request(id, text, private, tabs, Arc::new(wake_loop))

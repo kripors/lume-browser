@@ -571,7 +571,7 @@ fn fold_latin(c: char) -> char {
 }
 
 /// Lower-case and strip Latin accents so search ignores both.
-fn fold_text(s: &str) -> String {
+pub(super) fn fold_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         if ('\u{0300}'..='\u{036f}').contains(&ch) {
@@ -588,7 +588,7 @@ fn fold_text(s: &str) -> String {
     out
 }
 
-fn fold_words(s: &str) -> String {
+pub(super) fn fold_words(s: &str) -> String {
     let folded = fold_text(s);
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -605,7 +605,7 @@ fn fold_words(s: &str) -> String {
     words.join(" ")
 }
 
-fn url_key(url: &str) -> String {
+pub(super) fn url_key(url: &str) -> String {
     let folded = fold_text(url.trim());
     let rest = folded
         .strip_prefix("https://")
@@ -614,7 +614,7 @@ fn url_key(url: &str) -> String {
     rest.strip_prefix("www.").unwrap_or(rest).to_string()
 }
 
-fn fold_query(text: &str) -> String {
+pub(super) fn fold_query(text: &str) -> String {
     url_key(text.trim())
 }
 

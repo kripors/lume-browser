@@ -31,6 +31,7 @@ const waitingDot = $("waiting-dot");
 let panelOpen = false;
 let panelWaiting = false;
 let sideMode = false;
+let suggestOpen = false; // applyLayout reads it while this script starts
 function applyLayout(isSide) {
   sideMode = !!isSide;
   document.body.classList.toggle("side", sideMode);
@@ -113,7 +114,6 @@ const suggestionsEl = $("suggestions");
 
 const SUGGEST_INTERVAL_MS = 60;
 let suggestItems = [];
-let suggestOpen = false;
 let suggestIndex = -1;
 let suggestTyped = "";
 let suggestReqId = 0;
