@@ -9,13 +9,76 @@
 
 use super::DriverError;
 
-/// Strip every control character from trusted-typing text, keeping `\n` and
-/// `\t` only when the target field is multiline (blocks NSEnterCharacter U+0003,
-/// `\r`, NUL, ESC, etc.).
+/// Strip every control character and Unicode line/paragraph separator from
+/// trusted-typing text, keeping `\n` and `\t` only when the target field is
+/// multiline (blocks NSEnterCharacter U+0003, `\r`, NUL, ESC, U+2028, U+2029).
 pub fn sanitize_trusted_text(text: &str, multiline: bool) -> String {
     text.chars()
-        .filter(|&c| !c.is_control() || (multiline && matches!(c, '\n' | '\t')))
+        .filter(|&c| {
+            (!c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+                || (multiline && matches!(c, '\n' | '\t'))
+        })
         .collect()
+}
+
+/// Keyboard owner saved while a trusted fill temporarily makes a page webview
+/// first responder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedResponder<R> {
+    /// The page webview that took first responder for the fill.
+    pub stolen_for: R,
+    /// The original responder to restore once read-back ends.
+    pub original: R,
+}
+
+/// Decide which responder to keep saved when starting a trusted Type/Backspace
+/// on `page`. Preserves the original owner across consecutive trusted fills.
+pub fn take_responder_for_type<R: PartialEq>(
+    saved: Option<SavedResponder<R>>,
+    current: Option<R>,
+    page: R,
+) -> Option<SavedResponder<R>> {
+    match (saved, current) {
+        // A prior trusted fill still holds focus on our stolen webview: keep its original owner.
+        (Some(prev), Some(cur)) if cur == prev.stolen_for => Some(SavedResponder {
+            stolen_for: page,
+            original: prev.original,
+        }),
+        // Someone other than the target page owns the keyboard: remember them.
+        (_, Some(cur)) if cur != page => Some(SavedResponder {
+            stolen_for: page,
+            original: cur,
+        }),
+        // Page already owned the keyboard (or nothing did): nothing to restore.
+        _ => None,
+    }
+}
+
+/// Decide whether to restore first responder after trusted fill read-back ends,
+/// and to whom. Returns `(restore_target, remaining_saved)`.
+pub fn finish_responder_for_type<R: PartialEq>(
+    saved: Option<SavedResponder<R>>,
+    current: Option<R>,
+    page: Option<R>,
+) -> (Option<R>, Option<SavedResponder<R>>) {
+    let Some(prev) = saved else {
+        return (None, None);
+    };
+    let Some(page) = page else {
+        // Tab or window is gone: do nothing and drop the saved owner.
+        return (None, None);
+    };
+    if prev.stolen_for != page {
+        // Another webview's fill owns the saved state; leave it untouched.
+        return (None, Some(prev));
+    }
+    // Restore only if the page webview is still first responder; if the user
+    // clicked elsewhere meanwhile, leave focus where they put it.
+    if current.as_ref() == Some(&page) && prev.original != page {
+        (Some(prev.original), None)
+    } else {
+        (None, None)
+    }
 }
 
 /// Client CSS point → webview-local points: one CSS px is `zoom`
@@ -215,15 +278,89 @@ mod tests {
 
     #[test]
     fn sanitize_trusted_text_strips_controls_except_multiline_newline_and_tab() {
-        // Single-line strips every control char, including NSEnterCharacter (U+0003), \n, \r, \t, NUL, ESC.
+        // Single-line strips every control char plus U+2028/U+2029 (line/paragraph separators).
         assert_eq!(
-            sanitize_trusted_text("a\u{0003}b\nc\rd\te\u{0000}\u{001b}\u{007f}f", false),
-            "abcdef"
+            sanitize_trusted_text(
+                "a\u{0003}b\nc\rd\te\u{0000}\u{001b}\u{007f}f\u{2028}g\u{2029}h",
+                false
+            ),
+            "abcdefgh"
         );
-        // Multiline keeps \n and \t, still strips U+0003, \r, NUL, ESC, DEL, C1 controls.
+        // Multiline keeps \n and \t, still strips U+0003, \r, NUL, ESC, C1, U+2028, U+2029.
         assert_eq!(
-            sanitize_trusted_text("a\u{0003}b\nc\rd\te\u{0000}\u{001b}\u{0085}f", true),
-            "ab\ncd\tef"
+            sanitize_trusted_text(
+                "a\u{0003}b\nc\rd\te\u{0000}\u{001b}\u{0085}f\u{2028}g\u{2029}h",
+                true
+            ),
+            "ab\ncd\tefgh"
         );
+    }
+
+    #[test]
+    fn responder_restore_decision_preserves_owner_and_respects_user_focus() {
+        const CHAT: u64 = 1;
+        const PAGE: u64 = 2;
+        const ADDR: u64 = 3;
+        const PAGE2: u64 = 4;
+
+        // Chat holds focus -> save chat, then restore chat when page still holds focus.
+        let saved = take_responder_for_type(None, Some(CHAT), PAGE);
+        assert_eq!(
+            saved,
+            Some(SavedResponder {
+                stolen_for: PAGE,
+                original: CHAT
+            })
+        );
+        let (restore, rem) = finish_responder_for_type(saved.clone(), Some(PAGE), Some(PAGE));
+        assert_eq!(restore, Some(CHAT));
+        assert_eq!(rem, None);
+
+        // User clicked address bar meanwhile -> leave focus in address bar.
+        let (restore, rem) = finish_responder_for_type(saved.clone(), Some(ADDR), Some(PAGE));
+        assert_eq!(restore, None);
+        assert_eq!(rem, None);
+
+        // Two trusted fills in a row while page is still first responder -> keep CHAT as owner.
+        let saved2 = take_responder_for_type(saved.clone(), Some(PAGE), PAGE);
+        assert_eq!(
+            saved2,
+            Some(SavedResponder {
+                stolen_for: PAGE,
+                original: CHAT
+            })
+        );
+        let (restore, rem) = finish_responder_for_type(saved2, Some(PAGE), Some(PAGE));
+        assert_eq!(restore, Some(CHAT));
+        assert_eq!(rem, None);
+
+        // Second fill on another tab while first fill's page still held keyboard -> keep CHAT.
+        let saved_other = take_responder_for_type(saved.clone(), Some(PAGE), PAGE2);
+        assert_eq!(
+            saved_other,
+            Some(SavedResponder {
+                stolen_for: PAGE2,
+                original: CHAT
+            })
+        );
+
+        // Page already owned keyboard -> nothing saved, nothing restored.
+        let none_saved = take_responder_for_type(None, Some(PAGE), PAGE);
+        assert_eq!(none_saved, None);
+        assert_eq!(
+            finish_responder_for_type(none_saved, Some(PAGE), Some(PAGE)),
+            (None, None)
+        );
+
+        // Tab or window gone -> do nothing and drop saved state.
+        assert_eq!(
+            finish_responder_for_type(saved.clone(), Some(PAGE), None),
+            (None, None)
+        );
+
+        // Restore arriving for a different webview leaves active saved state alone.
+        let (restore, rem) = finish_responder_for_type(saved.clone(), Some(PAGE), Some(PAGE2));
+        assert_eq!(restore, None);
+        assert_eq!(rem, saved);
     }
 }

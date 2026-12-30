@@ -75,6 +75,9 @@ pub enum TrustedPost {
     /// when the requested trusted fill value is empty (typing "" would
     /// be a no-op and read back the old text).
     Backspace,
+    /// Hand keyboard first responder back to its prior owner after trusted
+    /// fill read-back completes, if the page webview still holds it.
+    RestoreResponder,
 }
 
 /// Pure trusted-fill post decision: empty effective text posts a
@@ -600,9 +603,28 @@ impl Drop for InFlightGuard {
 #[derive(Clone)]
 pub struct JsPageDriver {
     tx: mpsc::Sender<DriverCommand>,
-    window: Arc<Window>,
+    window: Option<Arc<Window>>,
     shared: Arc<DriverShared>,
     bridge_ctx: Option<BridgeCtx>,
+}
+
+/// Restores first responder via a main-thread trusted post on every exit path
+/// of `fill_checked` once a trusted Type/Backspace has been posted.
+struct RestoreResponderGuard<'a> {
+    driver: &'a JsPageDriver,
+    tab: TabId,
+}
+
+impl<'a> RestoreResponderGuard<'a> {
+    fn new(driver: &'a JsPageDriver, tab: TabId) -> Self {
+        Self { driver, tab }
+    }
+}
+
+impl Drop for RestoreResponderGuard<'_> {
+    fn drop(&mut self) {
+        self.driver.restore_trusted_responder(self.tab);
+    }
 }
 
 impl JsPageDriver {
@@ -618,9 +640,25 @@ impl JsPageDriver {
     ) -> Self {
         Self {
             tx,
-            window,
+            window: Some(window),
             shared,
             bridge_ctx: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_channel(tx: mpsc::Sender<DriverCommand>, shared: Arc<DriverShared>) -> Self {
+        Self {
+            tx,
+            window: None,
+            shared,
+            bridge_ctx: None,
+        }
+    }
+
+    fn wake_window(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 
@@ -738,12 +776,30 @@ impl JsPageDriver {
                 });
             }
             // Same evidence discipline as synthetic: arm a page-side
-            // observer, deliver, then require an observed mousedown/
-            // click at the target (or a navigation) before claiming
-            // success. No delivery evidence -> trusted_input_unavailable.
+            // observer (which repeats the facts + hit check last before the
+            // post), deliver, then require an observed mousedown/click at the
+            // target (or a navigation) before claiming success.
             let href_before = self.top_href(tab, Duration::from_secs(3));
-            let arm = format!("armTrusted({ref_arg})");
-            let _ = self.dispatch(tab, self.verb_script(arm));
+            let arm = match &exp_arg {
+                Some(exp) => format!("armTrusted({ref_arg}, {exp})"),
+                None => format!("armTrusted({ref_arg})"),
+            };
+            let arm_body = match self.dispatch(tab, self.verb_script(arm)) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = self.disarm_trusted(tab);
+                    return Err(e);
+                }
+            };
+            let arm_val = match decode_envelope(&arm_body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = self.disarm_trusted(tab);
+                    return Err(e);
+                }
+            };
+            let cx = arm_val.get("x").and_then(|x| x.as_f64()).unwrap_or(cx);
+            let cy = arm_val.get("y").and_then(|x| x.as_f64()).unwrap_or(cy);
             if let Err(e) = self.dispatch_trusted_post(
                 tab,
                 TrustedPost::Click {
@@ -853,6 +909,9 @@ impl JsPageDriver {
             let effective = super::trusted::sanitize_trusted_text(value, multiline);
             // Empty request: typing "" is a no-op that would leave the
             // selected text in place; Backspace clears it instead.
+            // Keep first responder on the page until read-back finishes so
+            // async WebKit key handling never leaks into the chat composer.
+            let restore_guard = RestoreResponderGuard::new(self, tab);
             if let Err(e) =
                 self.dispatch_trusted_post(tab, trusted_fill_post(&effective, multiline))
             {
@@ -892,7 +951,10 @@ impl JsPageDriver {
             if self.disarm_trusted(tab) {
                 return Err(DriverError::ActionChanged);
             }
-            check_fill_readback(&effective, &readback, true)?;
+            let readback_res = check_fill_readback(&effective, &readback, true);
+            // Read-back ended (success or failure): hand keyboard back now.
+            drop(restore_guard);
+            readback_res?;
             let evidence = self.wait_for_evidence(tab, href_before);
             if let (Some(pre), Some(late)) = (pre_fill, self.read_value(tab, r)) {
                 check_late_revert(&effective, &pre, &late)?;
@@ -1004,7 +1066,7 @@ impl JsPageDriver {
             })
             .map_err(|_| DriverError::TabNotFound)?;
         // Wake the tao loop so poll() drains the queue on the main thread.
-        self.window.request_redraw();
+        self.wake_window();
         rx.recv_timeout(timeout).map_err(|_| DriverError::Timeout)?
     }
 
@@ -1165,7 +1227,7 @@ impl JsPageDriver {
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })
             .map_err(|_| DriverError::TabNotFound)?;
-        self.window.request_redraw();
+        self.wake_window();
         rx.recv_timeout(DRIVER_TIMEOUT)
             .map_err(|_| DriverError::Timeout)?
     }
@@ -1191,10 +1253,36 @@ impl JsPageDriver {
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })
             .map_err(|_| DriverError::TabNotFound)?;
-        self.window.request_redraw();
+        self.wake_window();
         rx.recv_timeout(DRIVER_TIMEOUT)
             .map_err(|_| DriverError::Timeout)??;
         Ok(())
+    }
+
+    /// Best-effort main-thread restore of the keyboard owner saved before a
+    /// trusted Type/Backspace. Runs without bridge refusal checks so focus is
+    /// still returned even if the turn ended, paused, or turned read-only.
+    fn restore_trusted_responder(&self, tab: TabId) {
+        let (reply, rx) = mpsc::channel();
+        let timeout = Duration::from_secs(2);
+        if self
+            .tx
+            .send(DriverCommand {
+                tab,
+                script: String::new(),
+                trusted: Some(TrustedPost::RestoreResponder),
+                tab_cmd: None,
+                nav: None,
+                page_world: false,
+                bridge_ctx: None,
+                reply,
+                deadline: Instant::now() + timeout,
+            })
+            .is_ok()
+        {
+            self.wake_window();
+            let _ = rx.recv_timeout(timeout);
+        }
     }
 
     /// Release bridge path: create a background agent tab (D-06).
@@ -1257,7 +1345,7 @@ impl JsPageDriver {
                 deadline: Instant::now() + DRIVER_TIMEOUT,
             })
             .map_err(|_| DriverError::TabNotFound)?;
-        self.window.request_redraw();
+        self.wake_window();
         rx.recv_timeout(DRIVER_TIMEOUT)
             .map_err(|_| DriverError::Timeout)?
     }
@@ -1802,6 +1890,223 @@ mod tests {
         // Select refusal also triggers for any target inside a <select>.
         assert!(trusted_click_select_refused("button", true));
         assert!(!trusted_click_select_refused("button", false));
+    }
+
+    #[test]
+    fn arm_trusted_refusal_reaches_caller_without_posting_click() {
+        let shared = Arc::new(DriverShared::default());
+        let tab = TabId(31);
+        shared.note_active(Some(tab));
+        shared.generations.lock().unwrap().insert(tab, 1);
+        shared
+            .ref_sets
+            .lock()
+            .unwrap()
+            .insert(tab, vec![RefId("e1".into())]);
+        let (tx, rx) = mpsc::channel::<DriverCommand>();
+        let driver = JsPageDriver::with_test_channel(tx, shared);
+
+        let worker = std::thread::spawn(move || {
+            let mut saw_click_post = false;
+            let mut saw_arm = false;
+            let mut saw_disarm = false;
+            while let Ok(cmd) = rx.recv() {
+                // The script carries the whole prelude: match the call only.
+                let call = cmd.script.rsplit("__lume_page_driver.").next().unwrap();
+                if let Some(TrustedPost::Click { .. }) = cmd.trusted {
+                    saw_click_post = true;
+                    let _ = cmd.reply.send(Ok("trusted:posted".into()));
+                } else if call.starts_with("prepareTrusted(") {
+                    let _ = cmd.reply.send(Ok(
+                        r#"{"ok":true,"value":{"x":50,"y":60,"tag":"button","in_select":false}}"#
+                            .into(),
+                    ));
+                } else if cmd.script == "location.href" {
+                    let _ = cmd.reply.send(Ok(r#""https://shop.example/""#.into()));
+                } else if call.starts_with("armTrusted(") {
+                    saw_arm = true;
+                    let _ = cmd
+                        .reply
+                        .send(Ok(r#"{"ok":false,"error":"action_changed"}"#.into()));
+                } else if call.starts_with("disarmTrusted()") {
+                    saw_disarm = true;
+                    let _ = cmd
+                        .reply
+                        .send(Ok(r#"{"ok":true,"value":{"blocked":false}}"#.into()));
+                } else {
+                    let _ = cmd.reply.send(Ok(r#"{"ok":true,"value":{}}"#.into()));
+                }
+            }
+            (saw_arm, saw_disarm, saw_click_post)
+        });
+
+        let expected = ActionFacts {
+            tag: "button".into(),
+            role: "button".into(),
+            name: "Next".into(),
+            ..Default::default()
+        };
+        let err = driver
+            .click_checked(tab, &RefId("e1".into()), true, Some(&expected))
+            .unwrap_err();
+        drop(driver);
+        let (saw_arm, saw_disarm, saw_click_post) = worker.join().unwrap();
+        assert!(matches!(err, DriverError::ActionChanged), "got {err:?}");
+        assert!(saw_arm, "armTrusted must run before post");
+        assert!(saw_disarm, "guard must disarm on armTrusted refusal");
+        assert!(
+            !saw_click_post,
+            "host must not post TrustedPost::Click after armTrusted refuses"
+        );
+    }
+
+    #[test]
+    fn trusted_fill_restores_responder_after_readback_on_all_paths() {
+        #[derive(Clone, Copy)]
+        enum Case {
+            OkType,
+            OkBackspace,
+            MissingReadback,
+            BlockedDuringPoll,
+            PostFailed,
+        }
+
+        for case in [
+            Case::OkType,
+            Case::OkBackspace,
+            Case::MissingReadback,
+            Case::BlockedDuringPoll,
+            Case::PostFailed,
+        ] {
+            let shared = Arc::new(DriverShared::default());
+            let tab = TabId(32);
+            shared.note_active(Some(tab));
+            shared.generations.lock().unwrap().insert(tab, 1);
+            shared
+                .ref_sets
+                .lock()
+                .unwrap()
+                .insert(tab, vec![RefId("e1".into())]);
+            let (tx, rx) = mpsc::channel::<DriverCommand>();
+            let driver = JsPageDriver::with_test_channel(tx, shared);
+
+            let worker = std::thread::spawn(move || {
+                let mut trace: Vec<&'static str> = Vec::new();
+                while let Ok(cmd) = rx.recv() {
+                    // The script carries the whole prelude: match the call only.
+                    let call = cmd.script.rsplit("__lume_page_driver.").next().unwrap();
+                    if let Some(post) = cmd.trusted {
+                        match post {
+                            TrustedPost::Type { .. } => {
+                                trace.push("type");
+                                if matches!(case, Case::PostFailed) {
+                                    let _ = cmd.reply.send(Err(DriverError::TabNotVisible));
+                                } else {
+                                    let _ = cmd.reply.send(Ok("trusted:posted".into()));
+                                }
+                            }
+                            TrustedPost::Backspace => {
+                                trace.push("backspace");
+                                let _ = cmd.reply.send(Ok("trusted:posted".into()));
+                            }
+                            TrustedPost::RestoreResponder => {
+                                trace.push("restore");
+                                let _ = cmd.reply.send(Ok("trusted:posted".into()));
+                            }
+                            TrustedPost::Click { .. } => {
+                                let _ = cmd.reply.send(Ok("trusted:posted".into()));
+                            }
+                        }
+                    } else if call.starts_with("focusTrusted(") {
+                        let _ = cmd.reply.send(Ok(
+                            r#"{"ok":true,"value":{"x":10,"y":10,"multiline":false,"preValue":""}}"#
+                                .into(),
+                        ));
+                    } else if cmd.script == "location.href" {
+                        let _ = cmd.reply.send(Ok(r#""https://shop.example/""#.into()));
+                    } else if call.starts_with("readValue(") {
+                        trace.push("read");
+                        match case {
+                            Case::OkType => {
+                                let _ = cmd.reply.send(Ok(
+                                    r#"{"ok":true,"value":{"value":"ola mundo"}}"#.into(),
+                                ));
+                            }
+                            Case::OkBackspace => {
+                                let _ = cmd
+                                    .reply
+                                    .send(Ok(r#"{"ok":true,"value":{"value":""}}"#.into()));
+                            }
+                            Case::MissingReadback => {
+                                let _ = cmd
+                                    .reply
+                                    .send(Ok(r#"{"ok":false,"error":"stale_ref"}"#.into()));
+                            }
+                            Case::BlockedDuringPoll => {
+                                let _ = cmd
+                                    .reply
+                                    .send(Ok(r#"{"ok":true,"value":{"value":"o"}}"#.into()));
+                            }
+                            Case::PostFailed => {
+                                let _ = cmd
+                                    .reply
+                                    .send(Ok(r#"{"ok":true,"value":{"value":""}}"#.into()));
+                            }
+                        }
+                    } else if call.starts_with("trustedHit()") {
+                        let blocked = matches!(case, Case::BlockedDuringPoll);
+                        let _ = cmd.reply.send(Ok(format!(
+                            r#"{{"ok":true,"value":{{"hit":false,"done":false,"blocked":{blocked}}}}}"#
+                        )));
+                    } else if call.starts_with("disarmTrusted()") {
+                        let _ = cmd
+                            .reply
+                            .send(Ok(r#"{"ok":true,"value":{"blocked":false}}"#.into()));
+                    } else if call.starts_with("evidence()") {
+                        let _ = cmd.reply.send(Ok(
+                            r#"{"ok":true,"value":{"evidence":true,"position_changed":false}}"#
+                                .into(),
+                        ));
+                    } else {
+                        let _ = cmd.reply.send(Ok(r#"{"ok":true,"value":{}}"#.into()));
+                    }
+                }
+                trace
+            });
+
+            let value = if matches!(case, Case::OkBackspace) {
+                ""
+            } else {
+                "ola mundo"
+            };
+            let res = driver.fill_checked(tab, &RefId("e1".into()), value, true, None);
+            drop(driver);
+            let trace = worker.join().unwrap();
+
+            match case {
+                Case::OkType => {
+                    assert!(res.is_ok(), "OkType failed: {res:?}");
+                    let pos_type = trace.iter().position(|&s| s == "type").unwrap();
+                    let pos_read = trace.iter().position(|&s| s == "read").unwrap();
+                    let pos_restore = trace.iter().position(|&s| s == "restore").unwrap();
+                    assert!(pos_type < pos_read && pos_read < pos_restore, "{trace:?}");
+                }
+                Case::OkBackspace => {
+                    assert!(res.is_ok(), "OkBackspace failed: {res:?}");
+                    let pos_bs = trace.iter().position(|&s| s == "backspace").unwrap();
+                    let pos_read = trace.iter().position(|&s| s == "read").unwrap();
+                    let pos_restore = trace.iter().position(|&s| s == "restore").unwrap();
+                    assert!(pos_bs < pos_read && pos_read < pos_restore, "{trace:?}");
+                }
+                Case::MissingReadback | Case::BlockedDuringPoll | Case::PostFailed => {
+                    assert!(res.is_err());
+                    assert!(
+                        trace.contains(&"restore"),
+                        "RestoreResponder must still run on error path: {trace:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

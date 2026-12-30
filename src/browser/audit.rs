@@ -20,6 +20,15 @@ use super::bridge::{card_host, clean_title};
 pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_LABEL_CHARS: usize = 60;
 
+/// Which on-disk audit file receives a record.
+/// `Changing` -> `audit.jsonl` (executed changing actions + visible-card refusals).
+/// `Other` -> `audit-reads.jsonl` (reads + changing calls that did not run for other reasons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditStream {
+    Changing,
+    Other,
+}
+
 /// Actions that change browser or page state; these stay in `audit.jsonl`
 /// while reads go to `audit-reads.jsonl`.
 pub fn is_mutating_action(action: &str) -> bool {
@@ -244,6 +253,16 @@ impl AuditLog {
     /// One JSON line, one write. Changing actions go to `audit.jsonl`, reads
     /// to `audit-reads.jsonl`, each rotating independently at `MAX_FILE_BYTES`.
     pub fn append(&self, record: &AuditRecord) -> io::Result<()> {
+        let stream = if is_mutating_action(&record.action) {
+            AuditStream::Changing
+        } else {
+            AuditStream::Other
+        };
+        self.append_to(stream, record)
+    }
+
+    /// Append one JSON line to an explicit stream (`audit.jsonl` or `audit-reads.jsonl`).
+    pub fn append_to(&self, stream: AuditStream, record: &AuditRecord) -> io::Result<()> {
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(io::Error::new(
@@ -256,10 +275,9 @@ impl AuditLog {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         line.push(b'\n');
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        if is_mutating_action(&cleaned.action) {
-            streams.changing.append_line(&line)
-        } else {
-            streams.reads.append_line(&line)
+        match stream {
+            AuditStream::Changing => streams.changing.append_line(&line),
+            AuditStream::Other => streams.reads.append_line(&line),
         }
     }
 

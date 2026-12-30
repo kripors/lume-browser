@@ -456,6 +456,13 @@ fn is_button_like(facts: &ActionFacts, tokens: &[String]) -> bool {
     }
     // Pages often build buttons from a bare <div> or <span>. Fields and
     // choices ("Pix" as a radio) only select something.
+    // Count PLAIN_LABEL_TOKENS on visible_name when present so joining
+    // aria-label / icon alt text cannot disqualify a short visible label.
+    let label_tokens = if facts.visible_name.is_empty() {
+        tokens.len()
+    } else {
+        normalize_tokens(&facts.visible_name).len()
+    };
     !matches!(tag, "input" | "textarea" | "select" | "label")
         && !matches!(
             role,
@@ -472,7 +479,7 @@ fn is_button_like(facts: &ActionFacts, tokens: &[String]) -> bool {
                 | "menuitemradio"
                 | "menuitemcheckbox"
         )
-        && tokens.len() <= PLAIN_LABEL_TOKENS
+        && label_tokens <= PLAIN_LABEL_TOKENS
 }
 
 /// Classify a click on an element from its host-read `ActionFacts`.
@@ -553,6 +560,7 @@ pub fn classify_click(facts: &ActionFacts) -> Option<ActionClass> {
 pub fn classify_fill(facts: &ActionFacts, text: &str, trusted: bool) -> Option<ActionClass> {
     let is_button_control = facts.submits_form
         || facts.tag == "button"
+        || facts.role == "button"
         || facts.tag == "iframe"
         || (facts.tag == "input"
             && matches!(
@@ -2180,5 +2188,555 @@ console.log('GUARD_AND_TOCTOU_OK');
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("GUARD_AND_TOCTOU_OK"));
+    }
+
+    // ---- Second adversarial review proofs (05-06) ----
+
+    #[test]
+    fn adversarial2_capture_guard_misses_pointerdown_and_iframe_shift() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.ownerDocument = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return this._rect ? this._rect() : { x: 100, y: 100, width: 100, height: 40 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() {}
+  contains(o) { return o === this; }
+  closest() { return null; }
+  addEventListener() {}
+}
+let hitStack = [];
+const doc = {
+  nodeType: 9, baseURI: 'https://shop.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return this && this.hits ? this.hits() : hitStack; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const nextBtn = body.appendChild(new El('button', { type: 'button' }, 'Next'));
+const payBtn = body.appendChild(new El('button', { type: 'button' }, 'Pay $500'));
+const captureListeners = {};
+class FakeEvent {
+  constructor(type, target, opts = {}) {
+    this.type = type; this.target = target; this.isTrusted = true;
+    this.clientX = opts.clientX !== undefined ? opts.clientX : 150;
+    this.clientY = opts.clientY !== undefined ? opts.clientY : 120;
+    this.defaultPrevented = false; this.stopped = false;
+  }
+  composedPath() { return [this.target, body, doc, win]; }
+  preventDefault() { this.defaultPrevented = true; }
+  stopImmediatePropagation() { this.stopped = true; }
+}
+const win = {
+  document: doc, location: { href: 'https://shop.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL, Date, Math, Number,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  Event: FakeEvent,
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  addEventListener(type, fn, capture) { if (capture) (captureListeners[type] ||= []).push(fn); },
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win; win.top = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const nextRef = snap.value.nodes.find(n => n.role === 'button' && n.name === 'Next').ref_id;
+const nextFacts = drv.actionFacts(nextRef).value;
+hitStack = [nextBtn];
+if (!drv.prepareTrusted(nextRef, nextFacts).ok) throw new Error('prepareTrusted failed');
+
+const fire = (ev) => { for (const fn of (captureListeners[ev.type] || [])) fn(ev); return ev; };
+
+// 1) pointerdown fires before mousedown on real clicks, yet GUARD_EVENTS omits pointerdown.
+const ptrDown = fire(new FakeEvent('pointerdown', payBtn, { clientX: 150, clientY: 120 }));
+const ptrUp = fire(new FakeEvent('pointerup', payBtn, { clientX: 150, clientY: 120 }));
+if (!ptrDown.defaultPrevented || !ptrDown.stopped) {
+  throw new Error('VULN: capture guard missed trusted pointerdown on swapped payBtn');
+}
+if (!ptrUp.defaultPrevented || !ptrUp.stopped) {
+  throw new Error('VULN: capture guard missed trusted pointerup on swapped payBtn');
+}
+
+// 2) Same-origin iframe shifts by 10 px after prepareTrusted: frame-local clientY moves from
+//    20 -> 30 (> 2 px) while the posted top-level viewport point stays at (150, 120).
+let frameY = 100;
+const frameListeners = {};
+const frameDoc = {
+  nodeType: 9, baseURI: 'https://shop.example/frame', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  hits: () => frameHitStack,
+};
+let frameHitStack = [];
+const frameBody = new El('body'); frameBody.ownerDocument = frameDoc; frameDoc.body = frameBody; frameDoc.documentElement = frameBody;
+const fNext = frameBody.appendChild(new El('button', { type: 'button' }, 'Next'));
+const fPay = frameBody.appendChild(new El('button', { type: 'button' }, 'Pay $500'));
+fNext._rect = () => ({ x: 100, y: 0, width: 100, height: 40 });
+fPay._rect = () => ({ x: 100, y: 0, width: 100, height: 40 });
+const iframeEl = body.appendChild(new El('iframe', {}));
+iframeEl.clientLeft = 0; iframeEl.clientTop = 0;
+iframeEl._rect = () => ({ x: 0, y: frameY, width: 400, height: 200 });
+iframeEl.contentDocument = frameDoc;
+const frameWin = {
+  document: frameDoc, parent: win, top: win, frameElement: iframeEl,
+  innerWidth: 400, innerHeight: 200,
+  addEventListener(type, fn, capture) { if (capture) (frameListeners[type] ||= []).push(fn); },
+};
+frameDoc.defaultView = frameWin;
+const snap2 = drv.snapshot();
+const fNextRef = snap2.value.nodes.find(n => n.role === 'button' && n.name === 'Next' && n.ref_id !== nextRef).ref_id;
+const fNextFacts = drv.actionFacts(fNextRef).value;
+hitStack = [iframeEl];
+frameHitStack = [fNext];
+if (!drv.prepareTrusted(fNextRef, fNextFacts).ok) throw new Error('prepareTrusted in iframe failed');
+// Shift the iframe up by 10 px: top-level point (150, 120) now lands at frame-local (150, 30).
+frameY = 90;
+const shiftedClick = new FakeEvent('click', fPay, { clientX: 150, clientY: 30 });
+shiftedClick.view = frameWin;
+for (const fn of (frameListeners['click'] || [])) fn(shiftedClick);
+if (!shiftedClick.defaultPrevented || !shiftedClick.stopped) {
+  throw new Error('VULN: capture guard bypassed by >2px iframe coordinate shift onto payBtn');
+}
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "capture guard bypassed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn adversarial2_false_refusal_checkbox_inside_label_and_contenteditable_with_link() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.value = attrs.value || ''; this.type = attrs.type || '';
+    this.isContentEditable = attrs.contenteditable === 'true';
+    this.ownerDocument = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 140, height: 30 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() { this.ownerDocument.activeElement = this; }
+  contains(o) { return o === this || this.children.some(c => c.contains(o)); }
+  closest(sel) {
+    if (sel.includes('contenteditable') && this.isContentEditable) return this;
+    return this.parentElement ? this.parentElement.closest(sel) : null;
+  }
+  querySelector(sel) {
+    if (sel.includes('input')) return this.children.find(c => c.tagName === 'INPUT') || null;
+    return null;
+  }
+  dispatchEvent() { return true; }
+  addEventListener() {}
+}
+let hitStack = [];
+const doc = {
+  nodeType: 9, baseURI: 'https://app.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return hitStack; },
+  createRange() { return { selectNodeContents() {} }; },
+  execCommand(cmd, _, val) { if (cmd === 'insertText' && this.activeElement) this.activeElement.textContent = val; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+// 1) Ordinary <label><input type="checkbox"> Remember me</label>
+const lbl = body.appendChild(new El('label', { tabindex: '0' }, 'Remember me'));
+const cb = lbl.appendChild(new El('input', { type: 'checkbox' }));
+lbl.control = cb;
+// 2) Ordinary contenteditable editor containing a link at its centre
+const editor = body.appendChild(new El('div', { contenteditable: 'true', role: 'textbox', 'aria-label': 'Notes' }, 'See link'));
+const link = editor.appendChild(new El('a', { href: 'https://example.com' }, 'link'));
+
+const win = {
+  document: doc, location: { href: 'https://app.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL, Date, Math, Number,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  MouseEvent: class { constructor(t) { this.type = t; } },
+  PointerEvent: class { constructor(t) { this.type = t; } },
+  Event: class { constructor(t) { this.type = t; } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+  addEventListener() {},
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win; win.top = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const lblRef = snap.value.nodes.find(n => n.role === 'generic' && n.name === 'Remember me').ref_id;
+const edRef = snap.value.nodes.find(n => n.role === 'textbox' && n.name === 'Notes').ref_id;
+
+// Clicking the label when centre hits its own checkbox child must NOT fail with action_changed.
+hitStack = [cb, lbl];
+const rLbl = drv.click(lblRef, drv.actionFacts(lblRef).value);
+if (!rLbl.ok) throw new Error('FALSE REFUSAL on <label><input type="checkbox">: ' + JSON.stringify(rLbl));
+
+// Typing in contenteditable when centre hits a child <a> must NOT fail with action_changed.
+hitStack = [link, editor];
+const rEd = drv.fill(edRef, 'Updated notes', drv.actionFacts(edRef).value);
+if (!rEd.ok) throw new Error('FALSE REFUSAL on contenteditable with <a>: ' + JSON.stringify(rEd));
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "false refusal on ordinary label/contenteditable:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn adversarial2_false_refusal_search_box_dropdown_and_placeholder_on_focus() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.value = attrs.value || ''; this.type = attrs.type || '';
+    this.ownerDocument = null; this.onfocus = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 200, height: 32 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() { this.ownerDocument.activeElement = this; if (this.onfocus) this.onfocus(); }
+  contains(o) { return o === this; }
+  closest() { return null; }
+  dispatchEvent() { return true; }
+  addEventListener() {}
+}
+let hitStack = [];
+const doc = {
+  nodeType: 9, baseURI: 'https://search.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return hitStack; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const search = body.appendChild(new El('input', { type: 'search', placeholder: 'Search' }));
+search.placeholder = 'Search';
+// Ordinary UX: focusing a search box updates its placeholder hint (no aria-label).
+search.onfocus = () => {
+  search.setAttribute('placeholder', 'Type to search...');
+  search.placeholder = 'Type to search...';
+};
+const win = {
+  document: doc, location: { href: 'https://search.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL, Date, Math, Number,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  Event: class { constructor(t) { this.type = t; } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  addEventListener() {},
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win; win.top = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const searchRef = snap.value.nodes.find(n => n.role === 'searchbox').ref_id;
+hitStack = [search];
+const r = drv.fill(searchRef, 'rust', drv.actionFacts(searchRef).value);
+if (!r.ok) throw new Error('FALSE REFUSAL on search box that updates placeholder on focus: ' + JSON.stringify(r));
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "false refusal on search box focus:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn adversarial2_joined_names_exceed_plain_label_tokens_bypass() {
+        // Joining visible text ("Pay") + aria-label ("Continue to next step") produces 5 tokens,
+        // exceeding PLAIN_LABEL_TOKENS (4) so is_button_like returns false on a <div> button.
+        let div_btn = ActionFacts {
+            tag: "div".into(),
+            role: "generic".into(),
+            name: "Pay Continue to next step".into(),
+            visible_name: "Pay".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_click(&div_btn),
+            Some(ActionClass::Pay),
+            "joining aria-label with visible text must not push a <div> Pay button past PLAIN_LABEL_TOKENS"
+        );
+    }
+
+    #[test]
+    fn adversarial2_fill_on_contenteditable_role_button_bypasses_gate() {
+        // `classify_fill` checks tag == "button" but not role == "button", so `type`
+        // can overwrite a contenteditable role="button" from "Pay $500" to "Next" with no gate.
+        let ce_btn = ActionFacts {
+            tag: "div".into(),
+            role: "button".into(),
+            name: "Pay $500".into(),
+            visible_name: "Pay $500".into(),
+            multiline: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_fill(&ce_btn, "Next", false),
+            Some(ActionClass::Pay),
+            "type on a contenteditable role=\"button\" must classify like a click on it"
+        );
+    }
+
+    #[test]
+    fn ordinary_label_editor_link_search_and_role_button_trusted_and_synthetic() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.value = attrs.value || ''; this.type = attrs.type || '';
+    this.isContentEditable = attrs.contenteditable === 'true';
+    this.placeholder = attrs.placeholder || '';
+    this.ownerDocument = null; this.onfocus = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'placeholder') this.placeholder = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 140, height: 30 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() { this.ownerDocument.activeElement = this; if (this.onfocus) this.onfocus(); }
+  contains(o) { return o === this || this.children.some(c => c.contains(o)); }
+  closest(sel) {
+    if (sel.includes('contenteditable') && this.isContentEditable) return this;
+    return this.parentElement ? this.parentElement.closest(sel) : null;
+  }
+  querySelector(sel) {
+    if (sel.includes('input')) return this.children.find(c => c.tagName === 'INPUT') || null;
+    return null;
+  }
+  dispatchEvent() { return true; }
+  addEventListener() {}
+  setSelectionRange() {}
+}
+let hitStack = [];
+const captureListeners = {};
+class FakeEvent {
+  constructor(type, target, opts = {}) {
+    this.type = type; this.target = target; this.isTrusted = true;
+    this.clientX = opts.clientX !== undefined ? opts.clientX : 80;
+    this.clientY = opts.clientY !== undefined ? opts.clientY : 25;
+    this.defaultPrevented = false; this.stopped = false;
+  }
+  composedPath() { return [this.target, body, doc, win]; }
+  preventDefault() { this.defaultPrevented = true; }
+  stopImmediatePropagation() { this.stopped = true; }
+}
+const doc = {
+  nodeType: 9, baseURI: 'https://app.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return hitStack; },
+  createRange() { return { selectNodeContents() {} }; },
+  execCommand(cmd, _, val) { if (cmd === 'insertText' && this.activeElement) this.activeElement.textContent = val; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const lbl = body.appendChild(new El('label', { tabindex: '0' }, 'Remember me'));
+const cb = lbl.appendChild(new El('input', { type: 'checkbox' }));
+lbl.control = cb;
+const editor = body.appendChild(new El('div', { contenteditable: 'true', role: 'textbox', 'aria-label': 'Notes' }, 'See link'));
+const link = editor.appendChild(new El('a', { href: 'https://example.com' }, 'link'));
+const dropdown = body.appendChild(new El('div', { role: 'listbox' }, 'Suggestions'));
+const search = body.appendChild(new El('input', { type: 'search', placeholder: 'Search' }));
+const ceRoleBtn = body.appendChild(new El('div', { role: 'button', contenteditable: 'true' }, 'Pay $500'));
+const nextBtn = body.appendChild(new El('button', { type: 'button' }, 'Next'));
+const payBtn = body.appendChild(new El('button', { type: 'button' }, 'Pay $500'));
+
+const win = {
+  document: doc, location: { href: 'https://app.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL, Date, Math, Number,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  MouseEvent: FakeEvent, PointerEvent: FakeEvent, Event: FakeEvent,
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+  addEventListener(type, fn, capture) { if (capture) (captureListeners[type] ||= []).push(fn); },
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win; win.top = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const fire = (ev) => { for (const fn of (captureListeners[ev.type] || [])) fn(ev); return ev; };
+
+const snap = drv.snapshot();
+const findRef = (pred) => snap.value.nodes.find(pred).ref_id;
+const lblRef = findRef(n => n.role === 'generic' && n.name === 'Remember me');
+const edRef = findRef(n => n.role === 'textbox' && n.name === 'Notes');
+const searchRef = findRef(n => n.role === 'searchbox');
+const ceBtnRef = findRef(n => n.role === 'button' && n.name === 'Pay $500');
+const nextRef = findRef(n => n.role === 'button' && n.name === 'Next');
+
+// 1) Ordinary <label><input type="checkbox">: synthetic click AND trusted click + guard
+hitStack = [cb, lbl];
+const lblFacts = drv.actionFacts(lblRef).value;
+if (!drv.click(lblRef, lblFacts).ok) throw new Error('synthetic click on label failed');
+if (!drv.prepareTrusted(lblRef, lblFacts).ok) throw new Error('prepareTrusted on label failed');
+if (!drv.armTrusted(lblRef, lblFacts).ok) throw new Error('armTrusted on label failed');
+for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+  const ev = fire(new FakeEvent(t, cb));
+  if (ev.defaultPrevented || ev.stopped) throw new Error('guard blocked trusted ' + t + ' on label checkbox');
+}
+if (drv.disarmTrusted().value.blocked) throw new Error('guard reported blocked on label checkbox');
+
+// 2) Link inside contenteditable editor: synthetic fill AND trusted focusTrusted + guard
+hitStack = [link, editor];
+const edFacts = drv.actionFacts(edRef).value;
+if (!drv.fill(edRef, 'hello', edFacts).ok) throw new Error('synthetic fill on editor with link failed');
+if (!drv.focusTrusted(edRef, edFacts).ok) throw new Error('focusTrusted on editor with link failed');
+const edKey = fire(new FakeEvent('keydown', link));
+if (edKey.defaultPrevented || edKey.stopped) throw new Error('guard blocked trusted keydown in editor');
+drv.disarmTrusted();
+
+// 3) Search box: placeholder update + dropdown overlay on focus (synthetic) AND placeholder update (trusted)
+const searchFacts = drv.actionFacts(searchRef).value;
+search.onfocus = () => {
+  search.setAttribute('placeholder', 'Type to search...');
+  hitStack = [dropdown];
+};
+hitStack = [search];
+if (!drv.fill(searchRef, 'rust', searchFacts).ok) throw new Error('synthetic fill on search box with dropdown+placeholder failed');
+
+search.setAttribute('placeholder', 'Search');
+search.onfocus = () => { search.setAttribute('placeholder', 'Type to search...'); };
+hitStack = [search];
+if (!drv.focusTrusted(searchRef, searchFacts).ok) throw new Error('focusTrusted on search box with placeholder change failed');
+const sKey = fire(new FakeEvent('keydown', search));
+if (sKey.defaultPrevented || sKey.stopped) throw new Error('guard blocked keydown after placeholder change');
+drv.disarmTrusted();
+
+// aria-label change on focus STILL fails with action_changed
+search.onfocus = () => { search.setAttribute('aria-label', 'Card number'); };
+hitStack = [search];
+const ariaMut = drv.fill(searchRef, '4111', searchFacts);
+if (ariaMut.ok || ariaMut.error !== 'action_changed') throw new Error('aria-label change must still fail: ' + JSON.stringify(ariaMut));
+
+// 4) role="button" contenteditable refused in both fill and focusTrusted with not_actionable:unsupported
+hitStack = [ceRoleBtn];
+const ceBtnFacts = drv.actionFacts(ceBtnRef).value;
+if (ceBtnFacts.name !== 'Pay $500') throw new Error('role=button contenteditable lost label: ' + JSON.stringify(ceBtnFacts));
+const rFillBtn = drv.fill(ceBtnRef, 'Next', ceBtnFacts);
+const rFocusBtn = drv.focusTrusted(ceBtnRef, ceBtnFacts);
+if (rFillBtn.ok || rFillBtn.error !== 'not_actionable:unsupported') throw new Error('fill must refuse role=button: ' + JSON.stringify(rFillBtn));
+if (rFocusBtn.ok || rFocusBtn.error !== 'not_actionable:unsupported') throw new Error('focusTrusted must refuse role=button: ' + JSON.stringify(rFocusBtn));
+
+// 5) armTrusted repeats facts and hit check and returns action_changed when covered before post
+hitStack = [nextBtn];
+const nextFacts = drv.actionFacts(nextRef).value;
+if (!drv.prepareTrusted(nextRef, nextFacts).ok) throw new Error('prepareTrusted nextBtn failed');
+hitStack = [payBtn];
+const armSwap = drv.armTrusted(nextRef, nextFacts);
+if (armSwap.ok || armSwap.error !== 'action_changed') throw new Error('armTrusted must fail with action_changed on hit swap: ' + JSON.stringify(armSwap));
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "ordinary controls / role=button / armTrusted node test failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

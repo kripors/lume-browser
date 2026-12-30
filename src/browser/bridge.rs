@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use super::audit::{AuditLog, AuditRecord, Phase, is_mutating_action};
+use super::audit::{AuditLog, AuditRecord, AuditStream, Phase, is_mutating_action};
 use super::driver::js::{BridgeAccess, BridgeCtx, JsPageDriver};
 use super::driver::safety::is_invisible_format_char;
 use super::driver::{
@@ -1395,12 +1395,12 @@ impl ConversationHub {
         self.audit_version.load(Ordering::Relaxed)
     }
 
-    /// Append one audit record outside any hub lock. Returns true on success.
-    fn audit_append(&self, record: &AuditRecord) -> bool {
+    /// Append one audit record to an explicit stream outside any hub lock.
+    fn audit_append_to(&self, stream: AuditStream, record: &AuditRecord) -> bool {
         let Some(log) = self.audit_log() else {
             return false;
         };
-        let ok = log.append(record).is_ok();
+        let ok = log.append_to(stream, record).is_ok();
         if ok && record.phase == Phase::End {
             self.audit_version.fetch_add(1, Ordering::Relaxed);
             self.gate.wake_all();
@@ -2326,7 +2326,8 @@ impl ConversationHub {
                     });
             }
             if should_record {
-                state.release_same_key(&vis.key, GateDecision::RefuseDenied);
+                // Queued same-key calls were never shown a visible card: mark them Refused, not Denied.
+                state.release_same_key(&vis.key, GateDecision::RefuseNoAnswer);
             }
             state.promote(now);
             true
@@ -3392,6 +3393,54 @@ impl AuditMeta {
     }
 }
 
+/// Per-call audit context so changing actions write `Phase::Start` to
+/// `audit.jsonl` only right before running, failing closed on write error.
+struct AuditRun {
+    call_id: u64,
+    agent: String,
+    session_kind: String,
+    action: String,
+    init_tab_id: u64,
+    init_tab_title: String,
+    init_host: String,
+    started_changing: bool,
+    start_failed: bool,
+}
+
+impl AuditRun {
+    fn write_changing_start(
+        &mut self,
+        hub: &ConversationHub,
+        meta: &AuditMeta,
+    ) -> Result<(), BridgeError> {
+        let record = AuditRecord {
+            time_ms: now_epoch_ms(),
+            call_id: self.call_id,
+            phase: Phase::Start,
+            agent: self.agent.clone(),
+            session_kind: self.session_kind.clone(),
+            tab_id: meta.tab_id.unwrap_or(self.init_tab_id),
+            tab_title: meta
+                .tab_title
+                .clone()
+                .unwrap_or_else(|| self.init_tab_title.clone()),
+            host: meta.host.clone().unwrap_or_else(|| self.init_host.clone()),
+            action: self.action.clone(),
+            target: meta.target.clone(),
+            decision: meta.decision_or_none().as_str().to_string(),
+            outcome: String::new(),
+            error_code: String::new(),
+        };
+        if hub.audit_append_to(AuditStream::Changing, &record) {
+            self.started_changing = true;
+            Ok(())
+        } else {
+            self.start_failed = true;
+            Err(BridgeError::audit_unavailable())
+        }
+    }
+}
+
 /// Resolve the tool-line context at dispatch start (running line
 /// takes its sequence here). Launched panel sessions only; the label
 /// comes from the resolved tab, never from tool arguments beyond a
@@ -3590,9 +3639,9 @@ fn dispatch(
         );
     }
 
-    // S-10: write Phase::Start before dispatch_inner (outside any hub lock).
-    // If writing fails (or no log is open), changing calls are refused with
-    // `audit_unavailable` while reads proceed.
+    // S-10: reads log Start+End to `audit-reads.jsonl` (best-effort). Changing
+    // actions defer Start until right before execution (after validation,
+    // read-only, summary, pause and permission answer), failing closed there.
     let audit_call_id = next_audit_call_id();
     let (agent, session_kind) = if kind.is_external() {
         ("external".to_string(), "external".to_string())
@@ -3605,41 +3654,37 @@ fn dispatch(
     };
     let (init_tab_id, init_tab_title, init_host, init_target) =
         audit_initial_tab_info(windows, kind, req, current, tool);
-    let start_record = AuditRecord {
-        time_ms: now_epoch_ms(),
-        call_id: audit_call_id,
-        phase: Phase::Start,
-        agent: agent.clone(),
-        session_kind: session_kind.clone(),
-        tab_id: init_tab_id,
-        tab_title: init_tab_title.clone(),
-        host: init_host.clone(),
-        action: audit_action(tool).to_string(),
-        target: init_target.clone(),
-        decision: String::new(),
-        outcome: String::new(),
-        error_code: String::new(),
-    };
-    let start_written = hub.audit_append(&start_record);
-    if !start_written && is_mutating_audit {
-        if let Some(ctx) = &line_ctx {
-            hub.enqueue_tool_line(
-                ctx.conversation,
-                ToolLineEvent {
-                    seq: 0,
-                    call_id: ctx.call_id,
-                    phrase: ctx.done_phrase.clone(),
-                    done_phrase: ctx.done_phrase.clone(),
-                    state: ToolLineState::Failed,
-                },
-            );
-        }
-        return (
-            err_reply(id, &BridgeError::audit_unavailable()),
-            CurrentUpdate::Keep,
-        );
+    let action_name = audit_action(tool).to_string();
+    if !is_mutating_audit {
+        let start_record = AuditRecord {
+            time_ms: now_epoch_ms(),
+            call_id: audit_call_id,
+            phase: Phase::Start,
+            agent: agent.clone(),
+            session_kind: session_kind.clone(),
+            tab_id: init_tab_id,
+            tab_title: init_tab_title.clone(),
+            host: init_host.clone(),
+            action: action_name.clone(),
+            target: init_target.clone(),
+            decision: String::new(),
+            outcome: String::new(),
+            error_code: String::new(),
+        };
+        let _ = hub.audit_append_to(AuditStream::Other, &start_record);
     }
 
+    let mut audit_run = AuditRun {
+        call_id: audit_call_id,
+        agent: agent.clone(),
+        session_kind: session_kind.clone(),
+        action: action_name.clone(),
+        init_tab_id,
+        init_tab_title: init_tab_title.clone(),
+        init_host: init_host.clone(),
+        started_changing: false,
+        start_failed: false,
+    };
     let mut audit_meta = AuditMeta {
         target: init_target,
         ..AuditMeta::default()
@@ -3655,6 +3700,7 @@ fn dispatch(
         generation,
         inflight,
         &mut audit_meta,
+        &mut audit_run,
     );
 
     // Record created tab as current agent tab for Take over / status strip.
@@ -3664,27 +3710,37 @@ fn dispatch(
         hub.note_tool_activity(ctx.conversation, Some(*new_tab), None, None);
     }
 
-    let (outcome_str, error_code) = match &inner {
-        Ok(_) => ("ok".to_string(), String::new()),
-        Err(e) => ("failed".to_string(), e.code.clone()),
-    };
-    let decision = audit_meta.decision_or_none().as_str().to_string();
-    let end_record = AuditRecord {
-        time_ms: now_epoch_ms(),
-        call_id: audit_call_id,
-        phase: Phase::End,
-        agent,
-        session_kind,
-        tab_id: audit_meta.tab_id.unwrap_or(init_tab_id),
-        tab_title: audit_meta.tab_title.unwrap_or(init_tab_title),
-        host: audit_meta.host.unwrap_or(init_host),
-        action: audit_action(tool).to_string(),
-        target: audit_meta.target,
-        decision,
-        outcome: outcome_str,
-        error_code,
-    };
-    let _ = hub.audit_append(&end_record);
+    if !audit_run.start_failed {
+        let (outcome_str, error_code) = match &inner {
+            Ok(_) => ("ok".to_string(), String::new()),
+            Err(e) => ("failed".to_string(), e.code.clone()),
+        };
+        let decision = audit_meta.decision_or_none().as_str().to_string();
+        let end_record = AuditRecord {
+            time_ms: now_epoch_ms(),
+            call_id: audit_call_id,
+            phase: Phase::End,
+            agent,
+            session_kind,
+            tab_id: audit_meta.tab_id.unwrap_or(init_tab_id),
+            tab_title: audit_meta.tab_title.unwrap_or(init_tab_title),
+            host: audit_meta.host.unwrap_or(init_host),
+            action: action_name,
+            target: audit_meta.target,
+            decision,
+            outcome: outcome_str,
+            error_code,
+        };
+        // `audit.jsonl` holds only changing actions that ran, plus visible-card refusals.
+        let end_stream = if !is_mutating_audit {
+            AuditStream::Other
+        } else if audit_run.started_changing || audit_meta.decision == Some(AuditDecision::Denied) {
+            AuditStream::Changing
+        } else {
+            AuditStream::Other
+        };
+        let _ = hub.audit_append_to(end_stream, &end_record);
+    }
 
     if let Some(ctx) = &line_ctx {
         let (phrase, state) = if inner.is_ok() {
@@ -3743,6 +3799,7 @@ fn dispatch_inner(
     generation: u64,
     inflight: &Arc<AtomicUsize>,
     audit_meta: &mut AuditMeta,
+    audit_run: &mut AuditRun,
 ) -> Result<(Value, CurrentUpdate), BridgeError> {
     let call_arrived = hub.gate_now();
     // Launched sessions only act inside an active turn; ctx_for stamps the
@@ -3850,6 +3907,10 @@ fn dispatch_inner(
             // AFTER insertion leaves the model count carrying the tab,
             // so releasing the reservation neither leaks nor doubles.
             limiter.reserve(windows, kind, live_sessions)?;
+            if let Err(e) = audit_run.write_changing_start(hub, audit_meta) {
+                limiter.release();
+                return Err(e);
+            }
             let ctx = ctx_for(
                 kind,
                 generation,
@@ -4345,6 +4406,9 @@ fn dispatch_inner(
                 }
             }
 
+            if changing {
+                audit_run.write_changing_start(hub, audit_meta)?;
+            }
             let mut ctx = ctx_for(
                 kind,
                 generation,
@@ -4385,6 +4449,7 @@ fn dispatch_inner(
                     return Err(BridgeError::user_took_over());
                 }
             }
+            audit_run.write_changing_start(hub, audit_meta)?;
             let ctx = ctx_for(
                 kind,
                 generation,
@@ -8376,7 +8441,9 @@ mod tests {
         );
 
         let log = hub.audit_log().unwrap();
-        let raw = std::fs::read_to_string(log.path()).unwrap();
+        let raw_changing = std::fs::read_to_string(log.path()).unwrap();
+        let raw_other = std::fs::read_to_string(log.reads_path()).unwrap();
+        let raw = format!("{raw_changing}\n{raw_other}");
         for forbidden in [
             "CANARY_TYPED_SECRET_9911",
             "CANARY_OLD_PATH",
@@ -8395,10 +8462,13 @@ mod tests {
                 "canary '{forbidden}' leaked into audit log:\n{raw}"
             );
         }
-        assert!(raw.contains("canary.example"), "host must be recorded");
         assert!(
-            raw.contains("secret_unavailable"),
-            "error code must be recorded"
+            raw_changing.contains("canary.example"),
+            "host must be recorded in audit.jsonl"
+        );
+        assert!(
+            raw_other.contains("secret_unavailable"),
+            "unexecuted secret_unavailable call must be recorded in audit-reads.jsonl"
         );
         hub.end_turn(conv, 1);
     }
@@ -8837,6 +8907,211 @@ mod tests {
         assert!(log.recent(50).unwrap().is_empty());
         assert_eq!(std::fs::metadata(log.path()).unwrap().len(), 0);
         assert_eq!(std::fs::metadata(log.reads_path()).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        hub.end_turn(conv, 1);
+    }
+
+    // ---- Second adversarial review proofs (05-06) ----
+
+    #[test]
+    fn adversarial2_invalid_or_readonly_mutating_calls_evict_audit_trail() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(105, TabOwner::Agent(1), false)]);
+        let dir = std::env::temp_dir().join(format!("lume-adv2-audit-{}", Uuid::new_v4()));
+        let log = Arc::new(AuditLog::open(dir.join("audit.jsonl")).unwrap());
+        hub.set_audit_log(Some(log.clone()));
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        // 1. Perform one real `click` that lands in audit.jsonl.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "click", "args": {"tab": 105, "ref": "e1"}}),
+            None,
+            1,
+        );
+        assert!(v.get("error").is_none(), "{v}");
+        assert!(!state.evals.lock().unwrap().is_empty());
+
+        // 2. Even in read-only mode (or via an external session), flooding 205 invalid
+        //    `click` calls (missing `ref`, failing instantly with `invalid_params`) writes
+        //    205 records into `audit.jsonl` and evicts the real `click` from recent(200).
+        hub.set_read_only(conv, true);
+        for i in 0..205u64 {
+            let _ = dispatch_req(
+                &windows,
+                &limiter,
+                &live,
+                &hub,
+                launched,
+                json!({"id": i + 10, "tool": "click"}),
+                None,
+                1,
+            );
+        }
+
+        let recent = log.recent(200).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            recent
+                .iter()
+                .any(|e| e.action == "click" && e.outcome == "ok"),
+            "real `click` (outcome=ok) was evicted from recent(200) by 205 invalid/read-only click flood calls"
+        );
+        hub.end_turn(conv, 1);
+    }
+
+    #[test]
+    fn audit_changing_file_holds_only_ran_and_visible_card_refusals() {
+        let mut agent_tab = bt(106, TabOwner::Agent(1), false);
+        agent_tab.url = "https://shop.example/checkout".into();
+        let (fake, state, hub, conv) = direct_fake(vec![agent_tab]);
+        state
+            .facts
+            .lock()
+            .unwrap()
+            .insert((TabId(106), "e_del".into()), action_button("Delete"));
+        let dir = std::env::temp_dir().join(format!("lume-audit-split-{}", Uuid::new_v4()));
+        let log = Arc::new(AuditLog::open(dir.join("audit.jsonl")).unwrap());
+        hub.set_audit_log(Some(log.clone()));
+        let now = gate_clock(&hub);
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        let parse_records = |path: &std::path::Path| -> Vec<AuditRecord> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_str::<AuditRecord>(l).unwrap())
+                .collect()
+        };
+
+        // 1) A changing call that RAN has Start and End in audit.jsonl (nothing in audit-reads.jsonl).
+        let v_ok = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "click", "args": {"tab": 106, "ref": "e1"}}),
+            None,
+            1,
+        );
+        assert!(v_ok.get("result").is_some(), "{v_ok}");
+        let ch1 = parse_records(log.path());
+        assert_eq!(
+            ch1.len(),
+            2,
+            "ran call must write Start + End to audit.jsonl: {ch1:?}"
+        );
+        assert_eq!(ch1[0].phase, Phase::Start);
+        assert_eq!(ch1[1].phase, Phase::End);
+        assert_eq!(ch1[1].outcome, "ok");
+        assert!(parse_records(log.reads_path()).is_empty());
+
+        // 2) A refusal on a visible card stays in audit.jsonl (End only, decision=denied).
+        let h = spawn_req(
+            &fake,
+            &hub,
+            1,
+            json!({"id": 2, "tool": "click", "args": {"tab": 106, "ref": "e_del"}}),
+        );
+        let vis = wait_visible_full(&hub, conv);
+        advance(&now, GATE_GUARD);
+        assert!(hub.answer_permission(conv, vis.pending_id, false, false));
+        assert_eq!(h.join().unwrap()["error"]["code"], "user_did_not_allow");
+        let ch2 = parse_records(log.path());
+        assert_eq!(
+            ch2.len(),
+            3,
+            "visible-card refusal adds one End to audit.jsonl: {ch2:?}"
+        );
+        assert_eq!(ch2[2].phase, Phase::End);
+        assert_eq!(ch2[2].decision, "denied");
+        assert_eq!(ch2[2].target, "Delete");
+
+        // 3) Repeated call after refusal writes nothing to audit.jsonl, one End to audit-reads.jsonl.
+        let v_rep = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 3, "tool": "click", "args": {"tab": 106, "ref": "e_del"}}),
+            None,
+            1,
+        );
+        assert_eq!(v_rep["error"]["code"], "user_did_not_allow");
+        assert_eq!(parse_records(log.path()).len(), 3);
+
+        // 4) Call refused by read-only writes nothing to audit.jsonl, one End to audit-reads.jsonl.
+        hub.set_read_only(conv, true);
+        let v_ro = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 4, "tool": "click", "args": {"tab": 106, "ref": "e1"}}),
+            None,
+            1,
+        );
+        assert_eq!(v_ro["error"]["code"], "read_only");
+        assert_eq!(
+            parse_records(log.path()).len(),
+            3,
+            "read-only refusal must write nothing to audit.jsonl"
+        );
+
+        // 5) Bad arguments write nothing to audit.jsonl, one End to audit-reads.jsonl.
+        hub.set_read_only(conv, false);
+        let v_bad = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 5, "tool": "click", "args": {"tab": 106}}),
+            None,
+            1,
+        );
+        assert_eq!(v_bad["error"]["code"], "invalid_params");
+        assert_eq!(parse_records(log.path()).len(), 3);
+
+        let other = parse_records(log.reads_path());
+        assert_eq!(
+            other.len(),
+            3,
+            "expected 3 End records in audit-reads.jsonl: {other:?}"
+        );
+        assert!(other.iter().all(|r| r.phase == Phase::End));
+        assert!(
+            other
+                .iter()
+                .any(|r| r.error_code == "read_only" && r.decision == "refused")
+        );
+        assert!(
+            other
+                .iter()
+                .any(|r| r.error_code == "user_did_not_allow" && r.decision == "refused")
+        );
+        assert!(other.iter().any(|r| r.error_code == "invalid_params"));
+
+        // Activity view still merges both files.
+        let recent = log.recent(50).unwrap();
+        assert_eq!(
+            recent.len(),
+            5,
+            "activity view shows all 5 calls: {recent:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         hub.end_turn(conv, 1);
     }
