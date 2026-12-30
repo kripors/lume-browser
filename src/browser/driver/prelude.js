@@ -1002,7 +1002,7 @@
       && !!a.form_has_text_fields === !!b.form_has_text_fields
       && !!a.multiline === !!b.multiline;
   }
-  const GUARD_EVENTS = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'keydown'];
+  const GUARD_EVENTS = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'keydown', 'beforeinput'];
   function sameOriginAncestorWindows(startWin) {
     const wins = [];
     const seen = new _Set();
@@ -1061,7 +1061,7 @@
     if (!e || !e.isTrusted) return;
     const t = e.type;
     const isMouse = t === 'pointerdown' || t === 'pointerup' || t === 'mousedown' || t === 'mouseup' || t === 'click';
-    const isKey = t === 'keydown';
+    const isKey = t === 'keydown' || t === 'beforeinput';
     if (!isMouse && !isKey) return;
     let realTarget = null;
     try {

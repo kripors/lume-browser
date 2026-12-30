@@ -282,6 +282,146 @@ pub(crate) fn should_invalidate_cached_context(outcome: &CdpEvalOutcome, hr_ok: 
     }
 }
 
+/// Convert a DOM client coordinate (`getBoundingClientRect`, in zoomed CSS px)
+/// into the CDP viewport coordinate space (unzoomed viewport CSS px / DIPs,
+/// never physical Windows DPI pixels).
+#[cfg(any(windows, test))]
+pub(crate) fn cdp_viewport_point(client_x: f64, client_y: f64, zoom: f64) -> (f64, f64) {
+    let z = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    super::driver::trusted::webview_point(client_x, client_y, z)
+}
+
+/// One CDP `Input.*` command to execute in sequence.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CdpInputStep {
+    pub method: &'static str,
+    pub params: String,
+}
+
+/// Build the ordered CDP `Input.dispatchMouseEvent` sequence for a left click.
+#[cfg(any(windows, test))]
+pub(crate) fn cdp_click_steps(client_x: f64, client_y: f64, zoom: f64) -> Vec<CdpInputStep> {
+    let (x, y) = cdp_viewport_point(client_x, client_y, zoom);
+    vec![
+        CdpInputStep {
+            method: "Input.dispatchMouseEvent",
+            params: serde_json::json!({
+                "type": "mouseMoved",
+                "x": x,
+                "y": y,
+                "button": "none",
+                "buttons": 0,
+            })
+            .to_string(),
+        },
+        CdpInputStep {
+            method: "Input.dispatchMouseEvent",
+            params: serde_json::json!({
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "buttons": 1,
+                "clickCount": 1,
+            })
+            .to_string(),
+        },
+        CdpInputStep {
+            method: "Input.dispatchMouseEvent",
+            params: serde_json::json!({
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "buttons": 0,
+                "clickCount": 1,
+            })
+            .to_string(),
+        },
+    ]
+}
+
+/// Build the ordered CDP `Input.dispatchKeyEvent` sequence for Backspace.
+#[cfg(any(windows, test))]
+pub(crate) fn cdp_backspace_steps() -> Vec<CdpInputStep> {
+    vec![
+        CdpInputStep {
+            method: "Input.dispatchKeyEvent",
+            params: serde_json::json!({
+                "type": "rawKeyDown",
+                "key": "Backspace",
+                "code": "Backspace",
+                "windowsVirtualKeyCode": 8,
+                "nativeVirtualKeyCode": 8,
+            })
+            .to_string(),
+        },
+        CdpInputStep {
+            method: "Input.dispatchKeyEvent",
+            params: serde_json::json!({
+                "type": "keyUp",
+                "key": "Backspace",
+                "code": "Backspace",
+                "windowsVirtualKeyCode": 8,
+                "nativeVirtualKeyCode": 8,
+            })
+            .to_string(),
+        },
+    ]
+}
+
+/// Build the ordered CDP `Input.insertText` / `Input.dispatchKeyEvent` sequence
+/// for typing sanitized text into the focused field. All text is JSON-encoded.
+#[cfg(any(windows, test))]
+pub(crate) fn cdp_type_steps(text: &str, allow_newline: bool) -> Vec<CdpInputStep> {
+    let filtered = super::driver::trusted::sanitize_trusted_text(text, allow_newline);
+    if filtered.is_empty() {
+        return Vec::new();
+    }
+    let mut steps = Vec::new();
+    let mut parts = filtered.split('\n').peekable();
+    while let Some(seg) = parts.next() {
+        if !seg.is_empty() {
+            steps.push(CdpInputStep {
+                method: "Input.insertText",
+                params: serde_json::json!({ "text": seg }).to_string(),
+            });
+        }
+        if parts.peek().is_some() {
+            steps.push(CdpInputStep {
+                method: "Input.dispatchKeyEvent",
+                params: serde_json::json!({
+                    "type": "keyDown",
+                    "key": "Enter",
+                    "code": "Enter",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                    "text": "\r",
+                    "unmodifiedText": "\r",
+                })
+                .to_string(),
+            });
+            steps.push(CdpInputStep {
+                method: "Input.dispatchKeyEvent",
+                params: serde_json::json!({
+                    "type": "keyUp",
+                    "key": "Enter",
+                    "code": "Enter",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                })
+                .to_string(),
+            });
+        }
+    }
+    steps
+}
+
 #[cfg(windows)]
 mod platform {
     use std::cell::{Cell, RefCell};
@@ -323,7 +463,7 @@ mod platform {
     use wry::Rect;
 
     use crate::browser::driver::DriverError;
-    use crate::browser::driver::js::CONTENT_WORLD_NAME;
+    use crate::browser::driver::js::{CONTENT_WORLD_NAME, TrustedPost};
     use crate::browser::shortcuts::{
         ShortcutAction, WindowsKeyDecision, WindowsModifiers, classify_windows_key,
     };
@@ -873,6 +1013,24 @@ mod platform {
         let _ = unsafe { controller.SetZoomFactor(factor) };
     }
 
+    pub fn controller_zoom_factor(controller: &ICoreWebView2Controller, fallback: f64) -> f64 {
+        let mut z = 0.0f64;
+        if unsafe { controller.ZoomFactor(&mut z) }.is_ok() && z.is_finite() && z > 0.0 {
+            z
+        } else {
+            fallback
+        }
+    }
+
+    /// Enable or disable WebView2's built-in modal script dialogs (`alert`,
+    /// `confirm`, `prompt`, `beforeunload`). While disabled, `ScriptDialogOpening`
+    /// fires and dismisses them immediately without blocking — matching macOS.
+    pub fn set_default_script_dialogs_enabled(wv: &ICoreWebView2, enabled: bool) {
+        if let Ok(settings) = unsafe { wv.Settings() } {
+            let _ = unsafe { settings.SetAreDefaultScriptDialogsEnabled(enabled) };
+        }
+    }
+
     pub fn eval_script(wv: &ICoreWebView2, script: &str) {
         let js = HSTRING::from(script);
         let _ = unsafe {
@@ -1197,6 +1355,63 @@ mod platform {
         }
     }
 
+    /// Deliver one `TrustedPost` through CDP `Input.dispatchMouseEvent`,
+    /// `Input.dispatchKeyEvent`, and `Input.insertText` on the page's own
+    /// `ICoreWebView2`. Never uses Win32 `SendInput`, never steals OS focus,
+    /// and never counts as user input.
+    pub fn deliver_trusted_post(
+        wv: &ICoreWebView2,
+        controller: &ICoreWebView2Controller,
+        zoom_fallback: f64,
+        post: &TrustedPost,
+        reply: mpsc::Sender<Result<String, DriverError>>,
+    ) {
+        let steps = match post {
+            TrustedPost::Click { client_x, client_y } => {
+                let zoom = controller_zoom_factor(controller, zoom_fallback);
+                super::cdp_click_steps(*client_x, *client_y, zoom)
+            }
+            TrustedPost::Type {
+                text,
+                allow_newline,
+            } => super::cdp_type_steps(text, *allow_newline),
+            TrustedPost::Backspace => super::cdp_backspace_steps(),
+            TrustedPost::RestoreResponder => {
+                let _ = reply.send(Ok("trusted:posted".into()));
+                return;
+            }
+        };
+        run_cdp_input_steps(wv.clone(), steps, 0, reply);
+    }
+
+    fn run_cdp_input_steps(
+        wv: ICoreWebView2,
+        steps: Vec<super::CdpInputStep>,
+        index: usize,
+        reply: mpsc::Sender<Result<String, DriverError>>,
+    ) {
+        let Some(step) = steps.get(index) else {
+            let _ = reply.send(Ok("trusted:posted".into()));
+            return;
+        };
+        let method = step.method;
+        let params = step.params.clone();
+        let wv_next = wv.clone();
+        call_cdp(&wv, method, &params, move |ok, json| {
+            let proto_err = serde_json::from_str::<serde_json::Value>(&json)
+                .ok()
+                .and_then(|v| super::extract_cdp_error_message(&v).map(str::to_owned));
+            if !ok || proto_err.is_some() {
+                let detail = proto_err
+                    .or_else(|| (!json.trim().is_empty()).then(|| json.trim().to_owned()))
+                    .unwrap_or_else(|| format!("{method} failed"));
+                let _ = reply.send(Err(DriverError::Js(format!("trusted: {detail}"))));
+                return;
+            }
+            run_cdp_input_steps(wv_next, steps, index + 1, reply);
+        });
+    }
+
     /// Evaluate `script` inside this page's isolated CDP world (`CONTENT_WORLD_NAME`)
     /// without calling `Runtime.enable` or `Debugger.enable`.
     ///
@@ -1344,6 +1559,16 @@ mod platform {
                     nav_content.clear_isolated_world();
                     Ok(())
                 })),
+                &mut token,
+            )
+        };
+
+        // When default script dialogs are disabled (agent-driven tabs), dismiss
+        // alert/confirm/prompt/beforeunload immediately without calling Accept()
+        // so agent actions never hang on modal popups (matching macOS WebKit).
+        let _ = unsafe {
+            wv.add_ScriptDialogOpening(
+                &ScriptDialogOpeningEventHandler::create(Box::new(move |_, _| Ok(()))),
                 &mut token,
             )
         };
@@ -2343,5 +2568,79 @@ mod tests {
         );
         assert!(!should_retry_stale_context(&thrown, false));
         assert!(!should_invalidate_cached_context(&thrown, true));
+    }
+
+    #[test]
+    fn cdp_coordinates_account_for_page_zoom_at_50_100_and_150_percent() {
+        assert_eq!(cdp_viewport_point(200.0, 120.0, 0.5), (100.0, 60.0));
+        assert_eq!(cdp_viewport_point(200.0, 120.0, 1.0), (200.0, 120.0));
+        assert_eq!(cdp_viewport_point(200.0, 120.0, 1.5), (300.0, 180.0));
+        // Degenerate or non-finite zoom falls back to 100%.
+        assert_eq!(cdp_viewport_point(50.0, 25.0, 0.0), (50.0, 25.0));
+        assert_eq!(cdp_viewport_point(50.0, 25.0, f64::NAN), (50.0, 25.0));
+
+        for (zoom, expected_x, expected_y) in [
+            (0.5, 50.0, 20.0),
+            (1.0, 100.0, 40.0),
+            (1.5, 150.0, 60.0),
+        ] {
+            let steps = cdp_click_steps(100.0, 40.0, zoom);
+            assert_eq!(steps.len(), 3);
+            let types: Vec<String> = steps
+                .iter()
+                .map(|s| {
+                    assert_eq!(s.method, "Input.dispatchMouseEvent");
+                    let v: serde_json::Value = serde_json::from_str(&s.params).unwrap();
+                    assert_eq!(v["x"].as_f64().unwrap(), expected_x);
+                    assert_eq!(v["y"].as_f64().unwrap(), expected_y);
+                    v["type"].as_str().unwrap().to_owned()
+                })
+                .collect();
+            assert_eq!(types, vec!["mouseMoved", "mousePressed", "mouseReleased"]);
+        }
+    }
+
+    #[test]
+    fn cdp_type_and_backspace_json_encode_text_and_respect_multiline() {
+        let single = cdp_type_steps("a\"b\\c\nd\te\u{0000}\u{001b}🙂", false);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].method, "Input.insertText");
+        let v: serde_json::Value = serde_json::from_str(&single[0].params).unwrap();
+        assert_eq!(v["text"], "a\"b\\cde🙂");
+
+        let multi = cdp_type_steps("line1\nline2\t!", true);
+        assert_eq!(multi.len(), 4);
+        assert_eq!(multi[0].method, "Input.insertText");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&multi[0].params).unwrap()["text"],
+            "line1"
+        );
+        assert_eq!(multi[1].method, "Input.dispatchKeyEvent");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&multi[1].params).unwrap()["key"],
+            "Enter"
+        );
+        assert_eq!(multi[2].method, "Input.dispatchKeyEvent");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&multi[2].params).unwrap()["type"],
+            "keyUp"
+        );
+        assert_eq!(multi[3].method, "Input.insertText");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&multi[3].params).unwrap()["text"],
+            "line2\t!"
+        );
+
+        let bs = cdp_backspace_steps();
+        assert_eq!(bs.len(), 2);
+        assert_eq!(bs[0].method, "Input.dispatchKeyEvent");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&bs[0].params).unwrap()["key"],
+            "Backspace"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&bs[1].params).unwrap()["type"],
+            "keyUp"
+        );
     }
 }

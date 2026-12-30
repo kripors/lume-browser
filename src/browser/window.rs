@@ -4474,6 +4474,16 @@ impl Shared {
                 block_autoplay,
                 Box::new(move || finished.on_finished(id)),
             );
+            let is_agent_tab = self
+                .0
+                .lock()
+                .unwrap()
+                .model
+                .get(id)
+                .is_some_and(|t| !t.owner.is_user());
+            if is_agent_tab {
+                super::windows::set_default_script_dialogs_enabled(&wv, false);
+            }
             let weak_dl = Arc::downgrade(&self.0);
             super::downloads::install(
                 &wv,
@@ -7240,6 +7250,10 @@ impl Shared {
         }
         #[cfg(target_os = "macos")]
         self.with_cloned_wkwebview(id, |wv| set_occlusion_detection(wv, true));
+        #[cfg(windows)]
+        self.with_cloned_webview2(id, |wv| {
+            super::windows::set_default_script_dialogs_enabled(wv, true);
+        });
         self.emit_tabs();
         self.mark_dirty();
     }
@@ -7410,6 +7424,10 @@ impl Shared {
         self.close_suggestions();
         let Some(id) = self.active_id() else { return };
         self.take_over(id);
+        #[cfg(windows)]
+        self.with_cloned_webview2(id, |wv| {
+            super::windows::set_default_script_dialogs_enabled(wv, true);
+        });
         let engine = settings_snapshot().search_engine;
         let url = resolve_input_with(input, &engine);
         self.navigate_to(id, url);
@@ -10467,6 +10485,7 @@ impl Shared {
                     self.take_over(id);
                     #[cfg(windows)]
                     self.with_cloned_webview2(id, |wv| {
+                        super::windows::set_default_script_dialogs_enabled(wv, true);
                         super::windows::webview_go_back(wv);
                     });
                     #[cfg(not(windows))]
@@ -10480,6 +10499,7 @@ impl Shared {
                     self.take_over(id);
                     #[cfg(windows)]
                     self.with_cloned_webview2(id, |wv| {
+                        super::windows::set_default_script_dialogs_enabled(wv, true);
                         super::windows::webview_go_forward(wv);
                     });
                     #[cfg(not(windows))]
@@ -10981,6 +11001,7 @@ impl Shared {
     /// here immediately before delivery; never wakes a sleeping tab).
     /// macOS delivery is direct NSEvents on the page WKWebView —
     /// no activation, no window raising, no Accessibility.
+    #[cfg(not(windows))]
     fn execute_trusted_post(
         &self,
         tab: TabId,
@@ -11012,6 +11033,68 @@ impl Shared {
         }
         #[cfg(target_os = "macos")]
         self.execute_trusted_post_macos(tab, post, zoom_percent, window, window_id)
+    }
+
+    /// Windows: deliver one trusted post asynchronously through CDP
+    /// `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, and
+    /// `Input.insertText` on the page's own `ICoreWebView2`, off any lock.
+    #[cfg(windows)]
+    fn execute_trusted_post_windows(
+        &self,
+        tab: TabId,
+        post: &super::driver::js::TrustedPost,
+        reply: std::sync::mpsc::Sender<Result<String, super::driver::DriverError>>,
+    ) {
+        use super::driver::DriverError;
+        use super::driver::js::TrustedPost;
+        use wry::WebViewExtWindows;
+
+        if matches!(post, TrustedPost::RestoreResponder) {
+            let _ = reply.send(Ok("trusted:posted".into()));
+            return;
+        }
+        let (visible_active, loading, zoom_percent, window, pair) = {
+            let state = self.0.lock().unwrap();
+            let tab_state = state.model.get(tab);
+            let page = state.pages.get(&tab);
+            let visible = state.model.active_id() == Some(tab)
+                && tab_state.is_some_and(|t| !t.sleeping)
+                && page.is_some_and(|pg| pg.view.is_some());
+            let loading = tab_state.is_some_and(|t| t.loading)
+                || page.is_some_and(|pg| pg.nav_flags.is_loading());
+            let pair = page
+                .and_then(|pg| pg.view.as_ref())
+                .map(|v| (v.webview(), v.controller()));
+            (
+                visible,
+                loading,
+                tab_state.map(|t| t.zoom).unwrap_or(100.0),
+                state.window.clone(),
+                pair,
+            )
+        };
+        if let Err(e) = super::driver::js::trusted_gate(true, visible_active) {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        let Some(window) = window else {
+            let _ = reply.send(Err(DriverError::TabNotVisible));
+            return;
+        };
+        if !window.is_visible() || window.is_minimized() {
+            let _ = reply.send(Err(DriverError::TabNotVisible));
+            return;
+        }
+        if loading {
+            let _ = reply.send(Err(DriverError::ActionChanged));
+            return;
+        }
+        let Some((wv, ctrl)) = pair else {
+            let _ = reply.send(Err(DriverError::TabNotVisible));
+            return;
+        };
+        super::windows::set_default_script_dialogs_enabled(&wv, false);
+        super::windows::deliver_trusted_post(&wv, &ctrl, zoom_factor(zoom_percent), post, reply);
     }
 
     #[cfg(target_os = "macos")]
@@ -11394,13 +11477,25 @@ impl Shared {
             let _ = cmd.reply.send(result);
         }
         for cmd in trusted_ready {
-            let result = match &cmd.trusted {
-                Some(post) => self.execute_trusted_post(cmd.tab, post),
-                None => Err(super::driver::DriverError::TabNotFound),
-            };
-            let _ = cmd
-                .reply
-                .send(result.map(|()| "trusted:posted".to_string()));
+            #[cfg(windows)]
+            {
+                match &cmd.trusted {
+                    Some(post) => self.execute_trusted_post_windows(cmd.tab, post, cmd.reply),
+                    None => {
+                        let _ = cmd.reply.send(Err(super::driver::DriverError::TabNotFound));
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let result = match &cmd.trusted {
+                    Some(post) => self.execute_trusted_post(cmd.tab, post),
+                    None => Err(super::driver::DriverError::TabNotFound),
+                };
+                let _ = cmd
+                    .reply
+                    .send(result.map(|()| "trusted:posted".to_string()));
+            }
         }
         for cmd in ready {
             if let Some(nav) = &cmd.nav {
@@ -11523,6 +11618,7 @@ impl Shared {
                         })
                     };
                     if let Some((wv, nav_flags)) = target {
+                        super::windows::set_default_script_dialogs_enabled(&wv, false);
                         super::windows::eval_in_isolated_world(&wv, nav_flags, cmd.script, reply);
                     } else {
                         let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
