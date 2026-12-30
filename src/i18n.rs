@@ -726,8 +726,8 @@ const PT: &[(&str, &str)] = &[
     ("Added 1 bookmark.", "1 favorito adicionado."),
     ("Added {n} bookmarks.", "{n} favoritos adicionados."),
     (
-        "No bookmarks found in Comet.",
-        "Nenhum favorito encontrado no Comet.",
+        "No new bookmarks in Comet.",
+        "Nenhum favorito novo no Comet.",
     ),
     (
         "Couldn't import from Comet: {error}",

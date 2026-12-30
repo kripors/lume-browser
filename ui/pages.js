@@ -712,7 +712,7 @@ function onImportDone(event) {
   const added = typeof event.added === "number" ? event.added : 0;
   if (added === 1) status.textContent = tr("Added 1 bookmark.");
   else if (added > 1) status.textContent = tr("Added {n} bookmarks.", { n: added });
-  else status.textContent = tr("No bookmarks found in Comet.");
+  else status.textContent = tr("No new bookmarks in Comet.");
 }
 
 $("new-folder-btn").addEventListener("click", () => {
