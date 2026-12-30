@@ -6909,8 +6909,8 @@ mod tests {
             .join("fixtures")
             .join("fake_acp_agent.py");
         AgentDef {
-            id: "fake",
-            display_name: "Fake ACP",
+            id: "fake".to_string(),
+            display_name: "Fake ACP".to_string(),
             command: vec![
                 fixture.to_string_lossy().into_owned(),
                 "--mode".to_string(),
@@ -6925,6 +6925,7 @@ mod tests {
             session_options: claude_session_options,
             permission_rule: PermissionRule::ClaudeNamePrefix,
             supports_model_fallback: false,
+            api: None,
         }
     }
 
@@ -6990,6 +6991,7 @@ mod tests {
                     resume: None,
                     model: None,
                     app_data_dir: Some(dir.join("appdata")),
+                    key_store: None,
                 },
             );
             assert!(client.prompt("hello"));
@@ -7070,6 +7072,7 @@ mod tests {
                 resume: None,
                 model: None,
                 app_data_dir: Some(dir.join("appdata")),
+                key_store: None,
             },
         );
         (rt, client)

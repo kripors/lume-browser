@@ -50,8 +50,8 @@ fn no_env(_: &SessionParams) -> Vec<(String, String)> {
 fn fake_def(mode: &str, log_path: &Path, delay_ms: u64) -> AgentDef {
     let fixture = fake_agent_path();
     AgentDef {
-        id: "fake",
-        display_name: "Fake ACP",
+        id: "fake".to_string(),
+        display_name: "Fake ACP".to_string(),
         command: vec![
             fixture.to_string_lossy().into_owned(),
             "--mode".to_string(),
@@ -66,6 +66,7 @@ fn fake_def(mode: &str, log_path: &Path, delay_ms: u64) -> AgentDef {
         session_options: claude_session_options,
         permission_rule: PermissionRule::ClaudeNamePrefix,
         supports_model_fallback: false,
+        api: None,
     }
 }
 
@@ -83,6 +84,7 @@ fn test_config(dir: &Path) -> AcpConfig {
         // Tests never read the real ~/.codex/config.toml or write the
         // real app-data dir; per-test overrides replace these.
         app_data_dir: Some(dir.join("appdata")),
+        key_store: None,
     }
 }
 
@@ -1678,6 +1680,7 @@ fn isolation_probe() {
             resume: None,
             model: None,
             app_data_dir: Some(outside.join("appdata")),
+            key_store: None,
         },
     );
     assert!(client.prompt(format!(
@@ -1788,9 +1791,9 @@ fn fake_def_with(mode: &str, log_path: &Path, base: AgentDef) -> AgentDef {
 #[test]
 fn agent_registry_order_and_pins() {
     let registry = super::agent::agent_registry();
-    let ids: Vec<&str> = registry.iter().map(|d| d.id).collect();
+    let ids: Vec<&str> = registry.iter().map(|d| d.id.as_str()).collect();
     assert_eq!(ids, ["claude", "codex", "opencode"]);
-    let names: Vec<&str> = registry.iter().map(|d| d.display_name).collect();
+    let names: Vec<&str> = registry.iter().map(|d| d.display_name.as_str()).collect();
     assert_eq!(names, ["Claude Code", "Codex", "opencode"]);
     assert_eq!(
         registry[1].command,
@@ -2261,5 +2264,328 @@ fn fake_auth_error_at_prompt_maps_to_not_signed_in() {
     );
     drop(client);
     drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_registry_and_deny_all_permission_rule() {
+    use crate::browser::settings::{ApiConnection, new_api_connection_id};
+    use agent_client_protocol::v1::schema::PermissionOptionKind;
+
+    let conn = ApiConnection::validate(
+        &new_api_connection_id(),
+        "OpenCode Go",
+        "https://opencode.ai/inference/go/openai/v1/",
+        "deepseek-v4.1-flash",
+    )
+    .unwrap();
+    let reg = super::agent::agent_registry_with(std::slice::from_ref(&conn));
+    let ids: Vec<&str> = reg.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["claude", "codex", "opencode", conn.id.as_str()]);
+    let api_def = &reg[3];
+    assert_eq!(api_def.display_name, "OpenCode Go");
+    assert_eq!(api_def.permission_rule, PermissionRule::DenyAll);
+    assert!(api_def.is_api());
+    assert!(
+        api_def.command[0].ends_with("lume-agent"),
+        "expected lume-agent beside binary: {:?}",
+        api_def.command
+    );
+
+    // DenyAll refuses every permission request, even for Lume MCP tool names.
+    for req in [
+        permission_request(
+            Some("mcp__lume__snapshot"),
+            Some(serde_json::json!({"claudeCode": {"mcpServer": {"name": "lume"}}})),
+            None,
+            &[("allow", PermissionOptionKind::AllowOnce)],
+        ),
+        permission_request(
+            Some("lume_snapshot"),
+            None,
+            None,
+            &[("allow", PermissionOptionKind::AllowOnce)],
+        ),
+        permission_request(
+            Some("snapshot"),
+            Some(serde_json::json!({"is_mcp_tool_approval": true})),
+            Some(serde_json::json!({"server": "lume"})),
+            &[("allow", PermissionOptionKind::AllowOnce)],
+        ),
+    ] {
+        assert_eq!(
+            permission_selected_id(api_def, &req),
+            None,
+            "DenyAll must approve nothing"
+        );
+    }
+}
+
+#[test]
+fn api_agent_meta_for_new_and_resumed_sessions_and_keychain_failure() {
+    use super::keychain::{KeyStore, MemoryKeyStore, SecretKey};
+    use crate::browser::settings::{ApiConnection, new_api_connection_id};
+    use std::sync::Arc;
+
+    let dir = short_dir("apimeta");
+    let conn = ApiConnection::validate(
+        &new_api_connection_id(),
+        "OpenCode Go",
+        "https://opencode.ai/inference/go/openai/v1/",
+        "deepseek-v4.1-flash",
+    )
+    .unwrap();
+    let store = Arc::new(MemoryKeyStore::new());
+    let secret_val = "sk-lume-meta-secret-42";
+    store
+        .set(&conn.id, &SecretKey::new(secret_val.into()))
+        .unwrap();
+
+    // 1) New session sends _meta.lumeApi with key, baseUrl (no trailing slash),
+    // model, sessionsDir; key never appears in argv or env.
+    let log_new = dir.join("new.log");
+    let mut def = fake_def_with("stream", &log_new, super::agent::api_agent_def(&conn));
+    def.api = Some(conn.clone());
+    let mut cfg = test_config(&dir);
+    cfg.key_store = Some(store.clone());
+    let rt = runtime();
+    let client = AcpClient::new(rt.handle(), def.clone(), cfg);
+    assert!(client.prompt("hello"));
+    let _ = wait_for(&client, Duration::from_secs(10));
+    drop(client);
+
+    let spawn_ev = log_events(&log_new, "spawn").pop().expect("spawn");
+    let spawn_str = spawn_ev.to_string();
+    assert!(
+        !spawn_str.contains(secret_val),
+        "key leaked to spawn argv/env"
+    );
+    let new_ev = log_events(&log_new, "session_new")
+        .pop()
+        .expect("session_new");
+    let meta = &new_ev["meta"]["lumeApi"];
+    assert_eq!(
+        meta["baseUrl"],
+        "https://opencode.ai/inference/go/openai/v1"
+    );
+    assert_eq!(meta["key"], secret_val);
+    assert_eq!(meta["model"], "deepseek-v4.1-flash");
+    assert_eq!(
+        meta["sessionsDir"],
+        dir.join("appdata")
+            .join("api-sessions")
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    // 2) Resumed session sends the same _meta.lumeApi in session/resume.
+    let log_resume = dir.join("resume.log");
+    let mut def_resume = fake_def_with("stream", &log_resume, super::agent::api_agent_def(&conn));
+    def_resume.api = Some(conn.clone());
+    let mut cfg_resume = test_config(&dir);
+    cfg_resume.key_store = Some(store.clone());
+    cfg_resume.resume = Some(uuid::Uuid::new_v4().to_string());
+    let client_resume = AcpClient::new(rt.handle(), def_resume, cfg_resume);
+    assert!(client_resume.prompt("again"));
+    let _ = wait_for(&client_resume, Duration::from_secs(10));
+    drop(client_resume);
+
+    let resume_ev = log_events(&log_resume, "method")
+        .into_iter()
+        .find(|v| v["method"] == "session/resume")
+        .expect("session/resume logged");
+    let rmeta = &resume_ev["params"]["_meta"]["lumeApi"];
+    assert_eq!(
+        rmeta["baseUrl"],
+        "https://opencode.ai/inference/go/openai/v1"
+    );
+    assert_eq!(rmeta["key"], secret_val);
+    assert_eq!(rmeta["model"], "deepseek-v4.1-flash");
+
+    // 3) Denied/failed Keychain read stops start with keychain_failed and
+    // NEVER spawns the agent.
+    store.set_fail_reads(true);
+    let log_fail = dir.join("fail.log");
+    let mut def_fail = fake_def_with("stream", &log_fail, super::agent::api_agent_def(&conn));
+    def_fail.api = Some(conn.clone());
+    let mut cfg_fail = test_config(&dir);
+    cfg_fail.key_store = Some(store.clone());
+    let client_fail = AcpClient::new(rt.handle(), def_fail, cfg_fail);
+    assert!(client_fail.prompt("should not start"));
+    let (code, reason) = recv_error(&client_fail);
+    assert_eq!(code, "keychain_failed");
+    assert_eq!(reason, None);
+    assert!(
+        !log_fail.exists(),
+        "agent must not spawn when Keychain read fails"
+    );
+    drop(client_fail);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_agent_data_lume_api_errors_propagate_from_session_new_and_prompt() {
+    use super::keychain::MemoryKeyStore;
+    use crate::browser::settings::{ApiConnection, new_api_connection_id};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let dir = short_dir("apierr");
+    let script = dir.join("err_agent.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, sys
+mode = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+    elif m == "session/new":
+        if mode == "auth":
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"api_key_expired","data":{"lumeApi":"auth"}}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"s1"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"Too many requests","data":{"lumeApi":"rate_limit"}}}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let conn = ApiConnection::validate(
+        &new_api_connection_id(),
+        "OpenCode Go",
+        "https://opencode.ai/inference/go/openai/v1",
+        "",
+    )
+    .unwrap();
+    let store = Arc::new(MemoryKeyStore::new());
+    let rt = runtime();
+
+    for (mode, want_code, want_reason) in [
+        ("auth", "lume_api:auth", "api_key_expired"),
+        ("rate", "lume_api:rate_limit", "Too many requests"),
+    ] {
+        let mut def = super::agent::api_agent_def(&conn);
+        def.command = vec![script.to_string_lossy().into_owned(), mode.to_string()];
+        let mut cfg = test_config(&dir);
+        cfg.key_store = Some(store.clone());
+        let client = AcpClient::new(rt.handle(), def, cfg);
+        assert!(client.prompt("hi"));
+        let (code, reason) = recv_error(&client);
+        assert_eq!(code, want_code);
+        assert_eq!(reason.as_deref(), Some(want_reason));
+        drop(client);
+    }
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn logging_blocks_agent_client_protocol_at_any_rust_log_level() {
+    use super::keychain::{KeyStore, MemoryKeyStore, SecretKey};
+    use crate::browser::settings::{ApiConnection, new_api_connection_id};
+    use std::io::Write;
+    use std::sync::Arc;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    struct BufGuard(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for BufGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = BufGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufGuard(self.0.clone())
+        }
+    }
+
+    let dir = short_dir("logleak");
+    let log_path = dir.join("fake.log");
+    let conn = ApiConnection::validate(
+        &new_api_connection_id(),
+        "OpenCode Go",
+        "https://opencode.ai/inference/go/openai/v1",
+        "deepseek-v4.1-flash",
+    )
+    .unwrap();
+    let secret_val = "sk-never-reach-lume-logs-987654321";
+    let store = Arc::new(MemoryKeyStore::new());
+    store
+        .set(&conn.id, &SecretKey::new(secret_val.into()))
+        .unwrap();
+
+    let buf = SharedBuf::default();
+    let sub = crate::build_log_subscriber(
+        Some(
+            "trace,agent_client_protocol=trace,agent_client_protocol::jsonrpc::transport_actor=trace",
+        ),
+        buf.clone(),
+    );
+    let dispatch = tracing::Dispatch::new(sub);
+
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!(target: "lume", "normal-lume-log-line");
+        tracing::trace!(
+            target: "agent_client_protocol::jsonrpc::transport_actor",
+            message = %secret_val,
+            "Sending JSON-RPC message"
+        );
+        // Also run a real ACP session/new over agent-client-protocol on a
+        // current-thread runtime inside this subscriber so its own internal
+        // tracing::trace! calls fire against the subscriber.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut def = fake_def_with("stream", &log_path, super::agent::api_agent_def(&conn));
+        def.api = Some(conn.clone());
+        let mut cfg = test_config(&dir);
+        cfg.key_store = Some(store.clone());
+        let client = AcpClient::new(rt.handle(), def, cfg);
+        assert!(client.prompt("ping"));
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match client.try_recv() {
+                    Ok(AcpEvent::TurnFinished { .. }) => break,
+                    Ok(AcpEvent::AgentError { code, .. }) => panic!("unexpected error: {code}"),
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        assert!(tokio::time::Instant::now() < deadline, "timeout");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        });
+        drop(client);
+    });
+
+    let output = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+    assert!(
+        output.contains("normal-lume-log-line"),
+        "expected normal Lume log line in output: {output}"
+    );
+    assert!(
+        !output.contains(secret_val),
+        "API key leaked into Lume log: {output}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

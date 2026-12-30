@@ -888,6 +888,46 @@ let sitesItems = [];
 let agentSig = null;
 let extSig = null;
 const siteCache = {};
+let lastAgents = [];
+let lastApiConnections = [];
+let apiEditor = null; // { mode: "add"|"edit", preset, id, origUrl, hasKey, opener }
+
+const API_PRESETS = {
+  opencode_go: {
+    name: "OpenCode Go",
+    base_url: "https://opencode.ai/inference/go/openai/v1",
+    keyMode: "required",
+  },
+  ollama: {
+    name: "Ollama",
+    base_url: "http://127.0.0.1:11434/v1",
+    keyMode: "none",
+  },
+  other: {
+    name: "",
+    base_url: "",
+    keyMode: "optional",
+  },
+};
+
+function apiUrlOrigin(raw) {
+  try {
+    const url = new URL(String(raw || "").trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return url.origin;
+  } catch (e) {
+    return null;
+  }
+}
+
+function apiHostLabel(raw) {
+  try {
+    const url = new URL(raw);
+    return url.host || raw;
+  } catch (e) {
+    return raw || "";
+  }
+}
 
 const SITE_LISTS = {
   never_sleep: { list: "never-sleep-list", input: "never-sleep-input" },
@@ -947,10 +987,26 @@ function addSite(key) {
   send({ type: "settings_set", key, value: sites });
 }
 
-function renderAgents(agents, selected) {
+function renderAgents(agents, apiConnections, selected) {
   const container = $("agent-options");
   const list = Array.isArray(agents) ? agents : [];
-  const sig = JSON.stringify(list.map((a) => [a.id, a.name, !!a.found])) + "|" + String(selected);
+  const conns = Array.isArray(apiConnections) ? apiConnections : [];
+  lastAgents = list;
+  lastApiConnections = conns;
+
+  // Close editor if the edited connection was removed from another window.
+  if (apiEditor && apiEditor.mode === "edit" && !conns.some((c) => c.id === apiEditor.id)) {
+    closeApiEditor(false);
+  }
+  const addBtn = $("add-api-conn-btn");
+  if (addBtn) addBtn.disabled = conns.length >= 20;
+
+  const sig =
+    JSON.stringify(list.map((a) => [a.id, a.name, !!a.found])) +
+    "|" +
+    JSON.stringify(conns.map((c) => [c.id, c.name, c.base_url, c.model, !!c.has_key])) +
+    "|" +
+    String(selected);
   if (agentSig === sig) {
     for (const input of container.querySelectorAll('input[type="radio"]')) {
       input.checked = input.value === selected;
@@ -962,7 +1018,7 @@ function renderAgents(agents, selected) {
     container.textContent = "";
     list.forEach((agent, i) => {
       const label = elem("label", "radio-row");
-      label.dataset.row = String(i);
+      label.dataset.row = String(agent.id);
       const input = elem("input");
       input.type = "radio";
       input.name = "agent";
@@ -978,8 +1034,263 @@ function renderAgents(agents, selected) {
       }
       container.appendChild(label);
     });
-  }, { fallback: () => container });
-  $("agent-empty").hidden = list.length > 0;
+    conns.forEach((conn, idx) => {
+      const row = elem("div", "agent-conn-row");
+      row.dataset.row = String(conn.id);
+
+      const label = elem("label", "radio-row agent-conn-label");
+      const input = elem("input");
+      input.type = "radio";
+      input.name = "agent";
+      input.value = String(conn.id);
+      input.id = "agent-api-" + idx;
+      input.dataset.focus = "agent";
+      input.checked = conn.id === selected;
+      label.appendChild(input);
+
+      const meta = elem("span", "agent-conn-meta");
+      meta.appendChild(elem("span", null, conn.name || String(conn.id)));
+      const parts = [apiHostLabel(conn.base_url)];
+      if (conn.model) parts.push(conn.model);
+      parts.push(tr(conn.has_key ? "Key saved" : "No key"));
+      meta.appendChild(elem("span", "agent-conn-sub", parts.filter(Boolean).join(" · ")));
+      label.appendChild(meta);
+      row.appendChild(label);
+
+      const btns = elem("div", "agent-conn-btns");
+      const editBtn = elem("button", "btn small", tr("Edit"));
+      editBtn.type = "button";
+      editBtn.dataset.focus = "edit";
+      editBtn.setAttribute("aria-label", tr("Edit {name}", { name: conn.name }));
+      editBtn.addEventListener("click", (e) => openApiEditorEdit(conn, e.currentTarget));
+
+      const removeBtn = elem("button", "btn small danger", tr("Remove"));
+      removeBtn.type = "button";
+      removeBtn.dataset.focus = "remove";
+      removeBtn.setAttribute("aria-label", tr("Remove {name}", { name: conn.name }));
+      removeBtn.addEventListener("click", (e) => {
+        askConfirm({
+          title: tr("Remove connection"),
+          message: tr("Remove “{name}”? Its saved key will be deleted.", { name: conn.name }),
+          okLabel: tr("Remove"),
+          opener: e.currentTarget,
+          onOk: () => send({ type: "api_connection_delete", id: conn.id }),
+        });
+      });
+
+      btns.append(editBtn, removeBtn);
+      row.appendChild(btns);
+      container.appendChild(row);
+    });
+  }, { fallback: () => $("add-api-conn-btn") || container });
+  $("agent-empty").hidden = list.length > 0 || conns.length > 0;
+}
+
+function setApiEditorError(msg) {
+  const el = $("api-conn-error");
+  if (!msg) {
+    el.textContent = "";
+    el.hidden = true;
+  } else {
+    el.textContent = msg;
+    el.hidden = false;
+  }
+}
+
+function updateApiOriginWarning() {
+  const warn = $("api-conn-origin-warn");
+  const keyInput = $("api-conn-key");
+  const clearWrap = $("api-conn-clear-wrap");
+  if (!apiEditor || apiEditor.mode !== "edit" || !apiEditor.hasKey) {
+    warn.hidden = true;
+    warn.textContent = "";
+    return;
+  }
+  const orig = apiUrlOrigin(apiEditor.origUrl);
+  const next = apiUrlOrigin($("api-conn-url").value);
+  const changed = !!(orig && next && orig !== next);
+  if (changed) {
+    warn.textContent = tr(
+      "Changing the address origin deletes the saved key. Paste the key again for the new address."
+    );
+    warn.hidden = false;
+    keyInput.placeholder = tr("Paste API key");
+    clearWrap.hidden = true;
+    $("api-conn-clear-key").checked = false;
+  } else {
+    warn.hidden = true;
+    warn.textContent = "";
+    keyInput.placeholder = tr("Leave blank to keep saved key");
+    clearWrap.hidden = false;
+  }
+}
+
+function applyApiPreset(presetKey) {
+  if (!apiEditor || apiEditor.mode !== "add") return;
+  const preset = API_PRESETS[presetKey] || API_PRESETS.other;
+  apiEditor.preset = presetKey;
+  for (const btn of document.querySelectorAll("[data-api-preset]")) {
+    btn.setAttribute("aria-pressed", btn.dataset.apiPreset === presetKey ? "true" : "false");
+  }
+  $("api-conn-name").value = preset.name;
+  $("api-conn-url").value = preset.base_url;
+  $("api-conn-key").value = "";
+  $("api-conn-model").value = "";
+  $("api-conn-clear-key").checked = false;
+  $("api-conn-clear-wrap").hidden = true;
+  $("api-conn-origin-warn").hidden = true;
+  setApiEditorError("");
+
+  const noKey = preset.keyMode === "none";
+  $("api-conn-key-wrap").hidden = noKey;
+  $("api-conn-no-key-hint").hidden = !noKey;
+  const keyHint = $("api-conn-key-hint");
+  if (preset.keyMode === "required") {
+    $("api-conn-key-label").textContent = tr("API key");
+    $("api-conn-key").placeholder = tr("Paste API key");
+    keyHint.textContent = tr("Stored in macOS Keychain.");
+    keyHint.hidden = false;
+  } else if (preset.keyMode === "optional") {
+    $("api-conn-key-label").textContent = tr("API key (optional)");
+    $("api-conn-key").placeholder = tr("Optional");
+    keyHint.textContent = tr("Stored in macOS Keychain.");
+    keyHint.hidden = false;
+  } else {
+    keyHint.hidden = true;
+  }
+}
+
+function openApiEditorAdd(opener) {
+  apiEditor = {
+    mode: "add",
+    preset: "opencode_go",
+    id: null,
+    origUrl: "",
+    hasKey: false,
+    opener: opener || $("add-api-conn-btn"),
+  };
+  $("api-conn-status").textContent = "";
+  $("api-presets-row").hidden = false;
+  applyApiPreset("opencode_go");
+  $("api-conn-editor").hidden = false;
+  $("api-conn-key").focus({ preventScroll: true });
+}
+
+function openApiEditorEdit(conn, opener) {
+  apiEditor = {
+    mode: "edit",
+    preset: null,
+    id: conn.id,
+    origUrl: conn.base_url,
+    hasKey: !!conn.has_key,
+    opener: opener || null,
+  };
+  $("api-conn-status").textContent = "";
+  $("api-presets-row").hidden = true;
+  $("api-conn-key-wrap").hidden = false;
+  $("api-conn-no-key-hint").hidden = true;
+  $("api-conn-name").value = conn.name || "";
+  $("api-conn-url").value = conn.base_url || "";
+  $("api-conn-key").value = "";
+  $("api-conn-model").value = conn.model || "";
+  $("api-conn-clear-key").checked = false;
+  $("api-conn-key-label").textContent = tr("API key (optional)");
+  setApiEditorError("");
+
+  const keyHint = $("api-conn-key-hint");
+  if (conn.has_key) {
+    keyHint.textContent = tr(
+      "Key saved. A key belongs to one origin: changing scheme, host or port deletes it."
+    );
+    keyHint.hidden = false;
+    $("api-conn-key").placeholder = tr("Leave blank to keep saved key");
+    $("api-conn-clear-wrap").hidden = false;
+  } else {
+    keyHint.textContent = tr("No key saved.");
+    keyHint.hidden = false;
+    $("api-conn-key").placeholder = tr("Optional");
+    $("api-conn-clear-wrap").hidden = true;
+  }
+  updateApiOriginWarning();
+  $("api-conn-editor").hidden = false;
+  $("api-conn-name").focus({ preventScroll: true });
+}
+
+function closeApiEditor(restoreFocus = true) {
+  const ed = apiEditor;
+  apiEditor = null;
+  $("api-conn-key").value = "";
+  $("api-conn-clear-key").checked = false;
+  setApiEditorError("");
+  $("api-conn-origin-warn").hidden = true;
+  $("api-conn-editor").hidden = true;
+  if (restoreFocus && ed) {
+    let target = ed.opener;
+    if ((!target || !target.isConnected || target.disabled) && ed.id) {
+      const row = $("agent-options").querySelector('[data-row="' + ed.id + '"]');
+      target = row && row.querySelector('[data-focus="edit"]');
+    }
+    if (!target || !target.isConnected || target.disabled) target = $("add-api-conn-btn");
+    if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
+  }
+}
+
+function saveApiEditor() {
+  if (!apiEditor) return;
+  const name = $("api-conn-name").value.trim();
+  const baseUrl = $("api-conn-url").value.trim();
+  const model = $("api-conn-model").value.trim();
+  const rawKey = $("api-conn-key").value.trim();
+  const clearKey = $("api-conn-clear-key").checked;
+
+  if (!name) {
+    setApiEditorError(tr("Enter a name."));
+    $("api-conn-name").focus();
+    return;
+  }
+  if (!baseUrl) {
+    setApiEditorError(tr("Enter an https:// address (or http:// for localhost)."));
+    $("api-conn-url").focus();
+    return;
+  }
+  if (apiEditor.mode === "add" && apiEditor.preset === "opencode_go" && !rawKey) {
+    setApiEditorError(tr("Paste your API key."));
+    $("api-conn-key").focus();
+    return;
+  }
+  setApiEditorError("");
+  const msg = {
+    type: "api_connection_save",
+    id: apiEditor.mode === "edit" ? apiEditor.id : null,
+    name,
+    base_url: baseUrl,
+    model,
+    clear_key: apiEditor.mode === "edit" ? clearKey : false,
+  };
+  if (apiEditor.mode === "add" && apiEditor.preset === "ollama") {
+    msg.key = null;
+  } else if (rawKey) {
+    msg.key = rawKey;
+  } else {
+    msg.key = null;
+  }
+  send(msg);
+}
+
+function onApiConnectionResult(event) {
+  if (event.ok) {
+    $("api-conn-key").value = "";
+    closeApiEditor(true);
+    if (event.origin_changed && event.key_cleared) {
+      $("api-conn-status").textContent = tr(
+        "Saved. The old key was deleted because the address origin changed."
+      );
+    } else {
+      $("api-conn-status").textContent = tr("Saved.");
+    }
+  } else {
+    setApiEditorError(event.error || tr("Check the connection details."));
+  }
 }
 
 function renderExtensions(extensions) {
@@ -1064,7 +1375,7 @@ function onSettings(event) {
   syncSwatchGroup("wallpaper", normalizeWallpaper(values.wallpaper));
   const shownDir = typeof event.download_dir_shown === "string" ? event.download_dir_shown : "";
   $("download-dir-shown").textContent = shownDir || tr("Default folder");
-  renderAgents(event.agents || [], values.agent);
+  renderAgents(event.agents || [], event.api_connections || [], values.agent);
   renderExtensions(event.extensions || []);
   renderSiteList("never_sleep", Array.isArray(values.never_sleep) ? values.never_sleep : []);
   renderSiteList("ads_allowed_sites", Array.isArray(values.ads_allowed_sites) ? values.ads_allowed_sites : []);
@@ -1133,6 +1444,28 @@ $("agent-options").addEventListener("change", (e) => {
   const input = e.target.closest('input[type="radio"]');
   if (!input || input.disabled) return;
   send({ type: "settings_set", key: "agent", value: input.value });
+});
+$("add-api-conn-btn").addEventListener("click", (e) => openApiEditorAdd(e.currentTarget));
+for (const btn of document.querySelectorAll("[data-api-preset]")) {
+  btn.addEventListener("click", () => {
+    applyApiPreset(btn.dataset.apiPreset);
+    if (btn.dataset.apiPreset === "opencode_go") $("api-conn-key").focus();
+    else if (btn.dataset.apiPreset === "other") $("api-conn-name").focus();
+    else $("api-conn-model").focus();
+  });
+}
+$("api-conn-url").addEventListener("input", () => updateApiOriginWarning());
+$("api-conn-save").addEventListener("click", () => saveApiEditor());
+$("api-conn-cancel").addEventListener("click", () => closeApiEditor(true));
+$("api-conn-editor").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    closeApiEditor(true);
+  } else if (e.key === "Enter" && e.target.tagName === "INPUT" && e.target.type !== "checkbox") {
+    e.preventDefault();
+    saveApiEditor();
+  }
 });
 $("extension-options").addEventListener("change", (e) => {
   const input = e.target.closest('input[type="checkbox"]');
@@ -1203,6 +1536,9 @@ window.__lume_receive = (event) => {
       break;
     case "settings":
       onSettings(event);
+      break;
+    case "api_connection_result":
+      onApiConnectionResult(event);
       break;
     case "sites":
       onSites(event);

@@ -139,7 +139,28 @@ enum Job {
     List(mpsc::Sender<Vec<ChatInfo>>),
     Load(String, mpsc::Sender<Option<Chat>>),
     SaveModel(String, ModelItem),
+    DeleteModel(String),
     Models(mpsc::Sender<Vec<(String, ModelItem)>>),
+}
+
+/// Strictly a canonical 36-character UUID (no slashes, dots, or path components).
+pub fn is_valid_session_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.is_ascii()
+        && uuid::Uuid::parse_str(id)
+            .is_ok_and(|u| u.hyphenated().to_string().eq_ignore_ascii_case(id))
+}
+
+/// Delete `<app_data_dir>/api-sessions/<session_id>.json` only if `session_id`
+/// is a valid UUID. Returns true when a file was deleted.
+pub fn delete_api_session_file(app_data_dir: &Path, session_id: &str) -> bool {
+    if !is_valid_session_uuid(session_id) {
+        return false;
+    }
+    let path = app_data_dir
+        .join("api-sessions")
+        .join(format!("{session_id}.json"));
+    std::fs::remove_file(path).is_ok()
 }
 
 /// Jobs run in order, so a list or load sees every earlier save. Dropping
@@ -156,6 +177,7 @@ pub fn default_db_path() -> Option<PathBuf> {
 impl ChatStore {
     pub fn spawn(path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
+        let app_data_dir = path.parent().map(Path::to_path_buf);
         let handle = std::thread::Builder::new()
             .name("lume-chats".into())
             .spawn(move || {
@@ -167,7 +189,7 @@ impl ChatStore {
                     }
                 };
                 for job in rx {
-                    if let Err(e) = run(&conn, job) {
+                    if let Err(e) = run(&conn, app_data_dir.as_deref(), job) {
                         tracing::error!("chats: {e}");
                     }
                 }
@@ -213,6 +235,11 @@ impl ChatStore {
         self.send(Job::SaveModel(agent_id, model));
     }
 
+    /// Forget the remembered model for an agent (e.g. edited/removed connection).
+    pub fn delete_model(&self, agent_id: String) {
+        self.send(Job::DeleteModel(agent_id));
+    }
+
     /// The picked model of each agent, by agent id.
     pub fn models(&self) -> Vec<(String, ModelItem)> {
         let (tx, rx) = mpsc::channel();
@@ -242,7 +269,7 @@ fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn run(conn: &Connection, job: Job) -> Result<()> {
+fn run(conn: &Connection, app_data_dir: Option<&Path>, job: Job) -> Result<()> {
     match job {
         Job::Save(chat, now) => {
             conn.execute(
@@ -259,7 +286,15 @@ fn run(conn: &Connection, job: Job) -> Result<()> {
             )?;
         }
         Job::Delete(id) => {
-            conn.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+            let session_id: Option<Option<String>> = conn
+                .query_row("SELECT session_id FROM chats WHERE id = ?1", [&id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            conn.execute("DELETE FROM chats WHERE id = ?1", [&id])?;
+            if let (Some(dir), Some(Some(sid))) = (app_data_dir, session_id) {
+                delete_api_session_file(dir, &sid);
+            }
         }
         Job::List(reply) => {
             let mut stmt = conn.prepare(
@@ -310,6 +345,9 @@ fn run(conn: &Connection, job: Job) -> Result<()> {
                 "INSERT OR REPLACE INTO models (agent_id, value, name) VALUES (?1, ?2, ?3)",
                 [agent_id, model.value, model.name],
             )?;
+        }
+        Job::DeleteModel(agent_id) => {
+            conn.execute("DELETE FROM models WHERE agent_id = ?1", [agent_id])?;
         }
         Job::Models(reply) => {
             let mut stmt = conn.prepare("SELECT agent_id, value, name FROM models")?;
@@ -395,6 +433,68 @@ mod tests {
         assert_eq!(store.load(chat.id), None);
         assert!(store.list().is_empty());
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chat_deletion_removes_uuid_api_session_and_rejects_hostile_ids() {
+        let dir = std::env::temp_dir().join(format!("lume-chats-api-{}", uuid::Uuid::new_v4()));
+        let sessions = dir.join("api-sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let db = dir.join("chats.db");
+
+        // Victim files that must never be touched by hostile session ids.
+        let outside_victim = dir.join("settings.json");
+        std::fs::write(&outside_victim, b"{}").unwrap();
+        let non_uuid_victim = sessions.join("not-a-uuid.json");
+        std::fs::write(&non_uuid_victim, b"[]").unwrap();
+
+        let valid_sid = uuid::Uuid::new_v4().to_string();
+        let valid_file = sessions.join(format!("{valid_sid}.json"));
+        std::fs::write(&valid_file, b"[]").unwrap();
+
+        let store = ChatStore::spawn(db);
+        let mut good_chat = Chat::new("api-550e8400-e29b-41d4-a716-446655440000");
+        good_chat.session_id = Some(valid_sid.clone());
+        store.save(good_chat.clone());
+
+        let hostile_ids = [
+            "../settings",
+            "../../settings",
+            "not-a-uuid",
+            "/tmp/evil",
+            &format!("{valid_sid}/../../settings"),
+            "550e8400e29b41d4a716446655440000", // missing hyphens
+        ];
+        let mut hostile_chat_ids = Vec::new();
+        for sid in hostile_ids {
+            assert!(!is_valid_session_uuid(sid), "should reject {sid}");
+            let mut chat = Chat::new("api-550e8400-e29b-41d4-a716-446655440000");
+            chat.session_id = Some(sid.to_string());
+            hostile_chat_ids.push(chat.id.clone());
+            store.save(chat);
+        }
+
+        store.delete(good_chat.id.clone());
+        for cid in hostile_chat_ids {
+            store.delete(cid);
+        }
+        // Flush the store thread before asserting filesystem state.
+        assert!(store.list().is_empty());
+        drop(store);
+
+        assert!(
+            !valid_file.exists(),
+            "valid UUID api-session file must be deleted"
+        );
+        assert!(
+            outside_victim.exists(),
+            "hostile traversal must not delete settings.json"
+        );
+        assert!(
+            non_uuid_victim.exists(),
+            "non-UUID file must not be deleted"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

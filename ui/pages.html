@@ -169,6 +169,50 @@
         <p class="hint">Changes the next new conversation.</p>
         <div id="agent-options" class="radio-list" role="radiogroup" aria-labelledby="sg-agent" tabindex="-1"></div>
         <p id="agent-empty" class="hint" hidden>No agent found. Install one to use Agent chat.</p>
+        <div class="api-conn-actions">
+          <button id="add-api-conn-btn" type="button" class="btn">Add connection</button>
+          <span id="api-conn-status" class="hint" role="status"></span>
+        </div>
+        <div id="api-conn-editor" class="bm-editor api-editor" hidden>
+          <div id="api-presets-row" class="api-presets-block">
+            <span class="bm-field-label" id="api-preset-label">Service</span>
+            <div class="api-presets" role="group" aria-labelledby="api-preset-label">
+              <button type="button" class="btn small preset-btn" data-api-preset="opencode_go" aria-pressed="true">OpenCode Go</button>
+              <button type="button" class="btn small preset-btn" data-api-preset="ollama" aria-pressed="false">Ollama</button>
+              <button type="button" class="btn small preset-btn" data-api-preset="other" aria-pressed="false">Other</button>
+            </div>
+          </div>
+          <label class="bm-field" for="api-conn-name">
+            <span>Name</span>
+            <input id="api-conn-name" type="text" autocomplete="off" spellcheck="false" maxlength="200">
+          </label>
+          <label class="bm-field" for="api-conn-url">
+            <span>Address</span>
+            <input id="api-conn-url" type="text" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1">
+          </label>
+          <div id="api-conn-key-wrap">
+            <label class="bm-field" for="api-conn-key">
+              <span id="api-conn-key-label">API key</span>
+              <input id="api-conn-key" type="password" autocomplete="off" spellcheck="false">
+            </label>
+            <p id="api-conn-key-hint" class="hint" hidden></p>
+            <p id="api-conn-origin-warn" class="api-warn" role="status" hidden></p>
+            <label id="api-conn-clear-wrap" class="check-row" hidden>
+              <input id="api-conn-clear-key" type="checkbox">
+              <span>Remove saved key</span>
+            </label>
+          </div>
+          <p id="api-conn-no-key-hint" class="hint" hidden>No key needed.</p>
+          <label class="bm-field" for="api-conn-model">
+            <span>Model (optional)</span>
+            <input id="api-conn-model" type="text" autocomplete="off" spellcheck="false" maxlength="200" placeholder="Optional">
+          </label>
+          <p id="api-conn-error" class="api-error" role="alert" hidden></p>
+          <div class="bm-editor-buttons">
+            <button id="api-conn-save" type="button" class="btn small">Save</button>
+            <button id="api-conn-cancel" type="button" class="btn small">Cancel</button>
+          </div>
+        </div>
       </section>
 
       <section class="settings-group" aria-labelledby="sg-privacy">

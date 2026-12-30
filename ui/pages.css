@@ -84,7 +84,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 }
 .link-btn:hover { text-decoration: underline; }
 
-input[type="text"], input[type="search"], input[type="number"], select {
+input[type="text"], input[type="search"], input[type="number"], input[type="password"], select {
   height: 28px; padding: 0 9px; border: 1px solid var(--separator);
   border-radius: 7px; background: var(--dominant); color: var(--text);
   font: inherit; font-size: 12px; max-width: 100%;
@@ -173,6 +173,34 @@ input[type="number"] { width: 96px; }
 .check-row input, .radio-row input { flex: none; }
 .check-group { display: flex; flex-direction: column; gap: 2px; }
 .radio-list { display: flex; flex-direction: column; gap: 2px; }
+.agent-conn-row {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex-wrap: wrap; padding: 3px 0;
+}
+.agent-conn-label { flex: 1 1 200px; min-width: 0; padding: 2px 0; }
+.agent-conn-meta {
+  display: flex; flex-direction: column; min-width: 0; gap: 1px;
+}
+.agent-conn-sub {
+  color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere;
+}
+.agent-conn-btns { display: flex; gap: 4px; flex: 0 0 auto; }
+.api-conn-actions {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px;
+}
+#api-conn-status:empty { display: none; }
+.api-editor { margin-top: 10px; max-width: 480px; }
+.api-presets-block { display: flex; flex-direction: column; gap: 4px; }
+.bm-field-label { font-size: 11px; color: var(--text-secondary); }
+.api-presets { display: flex; gap: 6px; flex-wrap: wrap; }
+.preset-btn[aria-pressed="true"] {
+  background: var(--accent); color: var(--on-accent); border-color: var(--accent);
+}
+.preset-btn[aria-pressed="true"]:hover {
+  background: var(--accent); color: var(--on-accent);
+}
+.api-warn { color: var(--destructive); font-size: 12px; margin: 4px 0 0; }
+.api-error { color: var(--destructive); font-size: 12px; margin: 2px 0; }
 .swatch-block { margin: 12px 0; }
 .swatch-grid { display: flex; flex-wrap: wrap; gap: 8px; }
 .swatch-option {

@@ -38,6 +38,7 @@ objc2-app-kit = "0.3"
 objc2-web-kit = { version = "0.3", features = ["WKContentWorld", "WKFrameInfo", "WKUserContentController", "WKUserScript", "block2"] }
 block2 = "0.6"
 adblock = { version = "0.14", default-features = false, features = ["content-blocking", "full-regex-handling"] }
+security-framework = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

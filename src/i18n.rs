@@ -777,6 +777,112 @@ const PT: &[(&str, &str)] = &[
     ("Dunes", "Dunas"),
     ("Mist", "Névoa"),
     ("Night", "Noite"),
+    // API connections and errors
+    ("Add connection", "Adicionar conexão"),
+    ("Service", "Serviço"),
+    ("Other", "Outro"),
+    ("Name", "Nome"),
+    ("API key", "Chave de API"),
+    ("API key (optional)", "Chave de API (opcional)"),
+    ("Paste API key", "Cole a chave de API"),
+    ("Paste your API key.", "Cole a sua chave de API."),
+    ("Optional", "Opcional"),
+    ("Model (optional)", "Modelo (opcional)"),
+    ("No key needed.", "Não precisa de chave."),
+    ("Stored in macOS Keychain.", "Guardada nas Chaves do macOS."),
+    ("Key saved", "Chave salva"),
+    ("No key", "Sem chave"),
+    ("No key saved.", "Nenhuma chave salva."),
+    (
+        "Leave blank to keep saved key",
+        "Deixe em branco para manter a chave salva",
+    ),
+    ("Remove saved key", "Remover chave salva"),
+    ("Remove connection", "Remover conexão"),
+    ("Edit {name}", "Editar {name}"),
+    ("Remove {name}", "Remover {name}"),
+    (
+        "Remove “{name}”? Its saved key will be deleted.",
+        "Remover “{name}”? A chave salva será excluída.",
+    ),
+    (
+        "Key saved. A key belongs to one origin: changing scheme, host or port deletes it.",
+        "Chave salva. A chave pertence a uma origem: mudar o protocolo, o endereço ou a porta a exclui.",
+    ),
+    (
+        "Changing the address origin deletes the saved key. Paste the key again for the new address.",
+        "Mudar a origem do endereço exclui a chave salva. Cole a chave de novo para o novo endereço.",
+    ),
+    ("Saved.", "Salvo."),
+    (
+        "Saved. The old key was deleted because the address origin changed.",
+        "Salvo. A chave antiga foi excluída porque a origem do endereço mudou.",
+    ),
+    ("Removed connection", "Conexão removida"),
+    ("Enter a name.", "Digite um nome."),
+    (
+        "Enter an https:// address (or http:// for localhost).",
+        "Digite um endereço https:// (ou http:// para localhost).",
+    ),
+    (
+        "Enter a valid model name.",
+        "Digite um nome de modelo válido.",
+    ),
+    (
+        "Key contains invalid characters.",
+        "A chave tem caracteres inválidos.",
+    ),
+    (
+        "You can add at most 20 connections.",
+        "Você pode adicionar no máximo 20 conexões.",
+    ),
+    (
+        "Connection no longer exists.",
+        "Esta conexão não existe mais.",
+    ),
+    (
+        "Check the connection details.",
+        "Confira os dados da conexão.",
+    ),
+    (
+        "Couldn't save the key in Keychain.",
+        "Não foi possível salvar a chave nas Chaves do macOS.",
+    ),
+    (
+        "Couldn't read the key from Keychain.",
+        "Não foi possível ler a chave nas Chaves do macOS.",
+    ),
+    (
+        "Allow Keychain access for Lume, then try again.",
+        "Permita que o Lume acesse as Chaves e tente de novo.",
+    ),
+    ("{agent} couldn't start.", "{agent} não conseguiu iniciar."),
+    (
+        "Lume couldn't find its API agent helper.",
+        "O Lume não encontrou o auxiliar do agente de API.",
+    ),
+    ("The key was refused", "A chave foi recusada"),
+    (
+        "Check or replace the key in Settings.",
+        "Confira ou troque a chave em Configurações.",
+    ),
+    ("Open Settings", "Abrir Configurações"),
+    (
+        "{agent} hit a rate limit.",
+        "{agent} atingiu o limite de pedidos.",
+    ),
+    (
+        "Couldn't reach {agent}.",
+        "Não foi possível conectar a {agent}.",
+    ),
+    (
+        "{agent} couldn't use that model.",
+        "{agent} não conseguiu usar esse modelo.",
+    ),
+    (
+        "Check the connection or try again.",
+        "Confira a conexão ou tente de novo.",
+    ),
 ];
 
 #[cfg(test)]

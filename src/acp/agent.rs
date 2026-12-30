@@ -6,12 +6,15 @@ use agent_client_protocol::v1::schema::{
     EnvVariable, McpServer, McpServerStdio, Meta, NewSessionRequest,
 };
 
+use crate::browser::settings::ApiConnection;
+
 /// Typed start/session errors. Their text is never logged or shown via
 /// Display/Debug; callers use [`AcpError::code`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpError {
     MissingMcpServer,
     MissingBinary(String),
+    KeychainFailed,
     Workdir,
     SpawnFailed,
     InitializeFailed,
@@ -25,6 +28,7 @@ impl AcpError {
         match self {
             AcpError::MissingMcpServer => "missing_mcp_server",
             AcpError::MissingBinary(_) => "missing_binary",
+            AcpError::KeychainFailed => "keychain_failed",
             AcpError::Workdir => "workdir_failed",
             AcpError::SpawnFailed => "spawn_failed",
             AcpError::InitializeFailed => "initialize_failed",
@@ -41,6 +45,8 @@ pub enum PermissionRule {
     ClaudeNamePrefix,
     CodexMetaServer,
     OpencodeNamePrefix,
+    /// API agents never request permission over ACP; refuse everything.
+    DenyAll,
 }
 
 /// Per-session inputs handed to an agent's session-options builder.
@@ -59,8 +65,8 @@ pub struct SessionParams {
 
 #[derive(Clone)]
 pub struct AgentDef {
-    pub id: &'static str,
-    pub display_name: &'static str,
+    pub id: String,
+    pub display_name: String,
     /// argv template; argv[0] and needed binaries are resolved on PATH.
     pub command: Vec<String>,
     pub needed_binaries: Vec<&'static str>,
@@ -72,6 +78,15 @@ pub struct AgentDef {
     /// One-shot `session/set_config_option` model retry on a
     /// `modelNotFound` prompt error (Codex only, RESEARCH Point 1).
     pub supports_model_fallback: bool,
+    /// Present for user-configured API connections (no key; read from Keychain
+    /// in the client task right before starting a session).
+    pub api: Option<ApiConnection>,
+}
+
+impl AgentDef {
+    pub fn is_api(&self) -> bool {
+        self.api.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -88,8 +103,8 @@ fn no_extra_env(_: &SessionParams) -> Vec<(String, String)> {
 /// own tools and user settings are off via `_meta.claudeCode.options`.
 pub fn claude_code() -> AgentDef {
     AgentDef {
-        id: "claude",
-        display_name: "Claude Code",
+        id: "claude".to_string(),
+        display_name: "Claude Code".to_string(),
         command: vec![
             "npx".to_string(),
             "-y".to_string(),
@@ -100,6 +115,7 @@ pub fn claude_code() -> AgentDef {
         session_options: claude_session_options,
         permission_rule: PermissionRule::ClaudeNamePrefix,
         supports_model_fallback: false,
+        api: None,
     }
 }
 
@@ -202,8 +218,8 @@ fn codex_env(params: &SessionParams) -> Vec<(String, String)> {
 /// one-shot model fallback lives in the client.
 pub fn codex() -> AgentDef {
     AgentDef {
-        id: "codex",
-        display_name: "Codex",
+        id: "codex".to_string(),
+        display_name: "Codex".to_string(),
         command: vec![
             "npx".to_string(),
             "-y".to_string(),
@@ -214,6 +230,7 @@ pub fn codex() -> AgentDef {
         session_options: plain_session_options,
         permission_rule: PermissionRule::CodexMetaServer,
         supports_model_fallback: true,
+        api: None,
     }
 }
 
@@ -245,22 +262,69 @@ fn opencode_env(params: &SessionParams) -> Vec<(String, String)> {
 /// defensive — the deny-all config above is the load-bearing layer.
 pub fn opencode() -> AgentDef {
     AgentDef {
-        id: "opencode",
-        display_name: "opencode",
+        id: "opencode".to_string(),
+        display_name: "opencode".to_string(),
         command: vec!["opencode".to_string(), "acp".to_string()],
         needed_binaries: vec!["opencode"],
         env: opencode_env,
         session_options: plain_session_options,
         permission_rule: PermissionRule::OpencodeNamePrefix,
         supports_model_fallback: false,
+        api: None,
     }
 }
 
-/// The picker registry, in picker order (Claude Code default, Codex,
-/// opencode). The panel renders its options from this list, so
-/// options and definitions cannot drift.
-pub fn agent_registry() -> Vec<AgentDef> {
+/// Path to `lume-agent` beside the running `lume` binary.
+pub fn lume_agent_path() -> Result<PathBuf, AcpError> {
+    let exe =
+        std::env::current_exe().map_err(|_| AcpError::MissingBinary("lume-agent".to_string()))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| AcpError::MissingBinary("lume-agent".to_string()))?;
+    Ok(dir.join("lume-agent"))
+}
+
+/// Agent definition for a saved OpenAI-compatible API connection.
+pub fn api_agent_def(conn: &ApiConnection) -> AgentDef {
+    let cmd = lume_agent_path()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "lume-agent".to_string());
+    AgentDef {
+        id: conn.id.clone(),
+        display_name: conn.name.clone(),
+        command: vec![cmd],
+        needed_binaries: Vec::new(),
+        env: no_extra_env,
+        session_options: plain_session_options,
+        permission_rule: PermissionRule::DenyAll,
+        supports_model_fallback: false,
+        api: Some(conn.clone()),
+    }
+}
+
+/// The three built-in CLI agents, in picker order.
+pub fn builtin_agent_registry() -> Vec<AgentDef> {
     vec![claude_code(), codex(), opencode()]
+}
+
+/// The three built-in agents followed by the given API connections.
+pub fn agent_registry_with(connections: &[ApiConnection]) -> Vec<AgentDef> {
+    let mut list = builtin_agent_registry();
+    list.extend(connections.iter().map(api_agent_def));
+    list
+}
+
+/// The picker registry: the three built-in agents plus saved API connections.
+pub fn agent_registry() -> Vec<AgentDef> {
+    let settings = crate::browser::window::settings_snapshot();
+    agent_registry_with(&settings.api_connections)
+}
+
+#[allow(dead_code)] // used by tests
+pub fn agent_def_by_id_with(id: &str, connections: &[ApiConnection]) -> Option<AgentDef> {
+    agent_registry_with(connections)
+        .into_iter()
+        .find(|def| def.id == id)
 }
 
 pub fn agent_def_by_id(id: &str) -> Option<AgentDef> {

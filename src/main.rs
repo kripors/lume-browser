@@ -231,8 +231,56 @@ fn set_dock_icon() {
 #[cfg(not(target_os = "macos"))]
 fn set_dock_icon() {}
 
+/// Targets that carry raw JSON-RPC payloads (including `_meta.lumeApi.key`)
+/// and must never reach Lume's log regardless of `RUST_LOG`.
+fn is_blocked_log_target(target: &str) -> bool {
+    target == "agent_client_protocol"
+        || target.starts_with("agent_client_protocol::")
+        || target == "sacp"
+        || target.starts_with("sacp::")
+}
+
+/// Build Lume's tracing subscriber. Respects `rust_log` (`RUST_LOG`) while
+/// unconditionally dropping every event and span from `agent_client_protocol`
+/// so API keys in ACP `_meta` can never be written to logs at any level.
+pub(crate) fn build_log_subscriber<W>(
+    rust_log: Option<&str>,
+    writer: W,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::filter::{Targets, filter_fn};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let targets = rust_log
+        .and_then(|spec| spec.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
+    let filter = filter_fn(move |meta| {
+        if is_blocked_log_target(meta.target())
+            || meta.module_path().is_some_and(is_blocked_log_target)
+        {
+            return false;
+        }
+        targets.would_enable(meta.target(), meta.level())
+    });
+    tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .with_filter(filter),
+    )
+}
+
+fn init_logging() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let _ = build_log_subscriber(rust_log.as_deref(), std::io::stderr).try_init();
+}
+
 fn main() -> Result<()> {
-    tracing_subscriber::fmt().init();
+    init_logging();
     i18n::init();
     browser::window::init_settings();
 
