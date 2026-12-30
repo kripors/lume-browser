@@ -698,6 +698,12 @@ fn main() -> Result<()> {
                             .map(|sc| sc.action)
                     };
                     let Some(action) = action else { continue };
+                    #[cfg(target_os = "macos")]
+                    if action == ShortcutAction::CloseTab
+                        && browser::extensions::close_focused_popup()
+                    {
+                        continue;
+                    }
                     if action == ShortcutAction::NewPrivateWindow {
                         if let Ok(w) = open_private_window(
                             event_loop,

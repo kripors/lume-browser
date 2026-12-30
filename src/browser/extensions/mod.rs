@@ -14,10 +14,13 @@ use block2::{DynBlock, RcBlock};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, NSObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWindow};
+use objc2_app_kit::{
+    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
+};
 use objc2_foundation::{
-    NSArray, NSDataBase64EncodingOptions, NSDictionary, NSError, NSObjectProtocol, NSPoint, NSRect,
-    NSRectEdge, NSRunLoop, NSSize, NSString, NSURL, NSUUID,
+    NSArray, NSDataBase64EncodingOptions, NSDictionary, NSError, NSNotification, NSObjectProtocol,
+    NSPoint, NSRect, NSRectEdge, NSRunLoop, NSSize, NSString, NSURL, NSURLRequest, NSUUID,
 };
 use objc2_web_kit::*;
 
@@ -80,6 +83,8 @@ struct Extensions {
     controller: Retained<WKWebExtensionController>,
     _delegate: Retained<Delegate>,
     window: Retained<LumeWindow>,
+    /// Small windows extensions opened for themselves.
+    popups: Vec<Retained<LumeWindow>>,
     loaded: Vec<Loaded>,
     /// Where the next popup opens, in the toolbar webview, plus preferred edge.
     anchor: Option<(Retained<WKWebView>, NSRect, NSRectEdge)>,
@@ -125,7 +130,9 @@ define_class!(
             &self,
             _: &WKWebExtensionContext,
         ) -> Option<Retained<ProtocolObject<dyn WKWebExtensionWindow>>> {
-            window().map(ProtocolObject::from_retained)
+            self.popup()
+                .or_else(window)
+                .map(ProtocolObject::from_retained)
         }
 
         #[unsafe(method(indexInWindowForWebExtensionContext:))]
@@ -201,8 +208,20 @@ impl LumeTab {
     }
 
     fn request(&self, request: Request, done: &DynBlock<dyn Fn(*mut NSError)>) {
-        push(request);
+        match self.popup() {
+            Some(popup) => popup.carry_out(request),
+            None => push(request),
+        }
         done.call((std::ptr::null_mut(),));
+    }
+
+    /// The extension's own window, when this is its page and not a user tab.
+    fn popup(&self) -> Option<Retained<LumeWindow>> {
+        let popups = EXTENSIONS.with_borrow(|e| e.as_ref().map(|e| e.popups.clone()))?;
+        popups.into_iter().find(|p| {
+            let tabs = p.ivars().tabs.borrow();
+            tabs.iter().any(|t| std::ptr::eq(&**t, self))
+        })
     }
 
     fn proto(&self) -> &ProtocolObject<dyn WKWebExtensionTab> {
@@ -210,14 +229,70 @@ impl LumeTab {
     }
 }
 
+/// A small window an extension opened to show one of its own pages.
+struct Popup {
+    window: Retained<NSWindow>,
+    context: Retained<WKWebExtensionContext>,
+}
+
+#[derive(Default)]
+struct WindowState {
+    tabs: RefCell<Vec<Retained<LumeTab>>>,
+    /// Unset for the normal window.
+    popup: Option<Popup>,
+}
+
 define_class!(
-    /// The one normal window, listing the user's tabs only.
+    /// The one normal window, listing the user's tabs only, or a `Popup`.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = RefCell<Vec<Retained<LumeTab>>>]
+    #[ivars = WindowState]
     struct LumeWindow;
 
     unsafe impl NSObjectProtocol for LumeWindow {}
+
+    unsafe impl NSWindowDelegate for LumeWindow {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn became_key(&self, _: &NSNotification) {
+            if let Some(popup) = &self.ivars().popup {
+                unsafe { popup.context.didFocusWindow(Some(self.proto())) };
+            }
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn resigned_key(&self, _: &NSNotification) {
+            if let (Some(popup), Some(main)) = (&self.ivars().popup, window()) {
+                unsafe { popup.context.didFocusWindow(Some(main.proto())) };
+            }
+        }
+
+        // Closed by the user or by the extension, which waits to hear of it.
+        #[unsafe(method(windowWillClose:))]
+        fn will_close(&self, _: &NSNotification) {
+            let gone = EXTENSIONS.with_borrow_mut(|e| {
+                let popups = &mut e.as_mut()?.popups;
+                let at = popups.iter().position(|p| std::ptr::eq(&**p, self))?;
+                Some(popups.remove(at))
+            });
+            let (Some(gone), Some(popup)) = (gone, &self.ivars().popup) else {
+                return;
+            };
+            unsafe {
+                for tab in self.ivars().tabs.borrow().iter() {
+                    popup.context.didCloseTab_windowIsClosing(tab.proto(), true);
+                }
+                popup.context.didCloseWindow(self.proto());
+                if let Some(main) = window() {
+                    popup.context.didFocusWindow(Some(main.proto()));
+                }
+            }
+            // AppKit still uses the window until this event ends.
+            let release = RcBlock::new(move || {
+                let _ = &gone;
+            });
+            unsafe { NSRunLoop::mainRunLoop().performBlock(&release) };
+        }
+    }
 
     unsafe impl WKWebExtensionWindow for LumeWindow {
         #[unsafe(method_id(tabsForWebExtensionContext:))]
@@ -227,6 +302,7 @@ define_class!(
         ) -> Retained<NSArray<ProtocolObject<dyn WKWebExtensionTab>>> {
             let tabs: Vec<_> = self
                 .ivars()
+                .tabs
                 .borrow()
                 .iter()
                 .cloned()
@@ -249,20 +325,44 @@ define_class!(
             self.on_screen().map_or(NSRect::ZERO, |w| w.frame())
         }
 
-        // An extension's "window" is a tab here, so there is nothing to move.
+        #[unsafe(method(windowTypeForWebExtensionContext:))]
+        fn window_type(&self, _: &WKWebExtensionContext) -> WKWebExtensionWindowType {
+            match self.ivars().popup {
+                Some(_) => WKWebExtensionWindowType::Popup,
+                None => WKWebExtensionWindowType::Normal,
+            }
+        }
+
         // Without an answer Bitwarden's page stays blank.
         #[unsafe(method(setFrame:forWebExtensionContext:completionHandler:))]
         fn set_frame(
             &self,
-            _: NSRect,
+            frame: NSRect,
             _: &WKWebExtensionContext,
             done: &DynBlock<dyn Fn(*mut NSError)>,
         ) {
+            // The user's own window stays where the user put it.
+            if let Some(popup) = &self.ivars().popup {
+                place(&popup.window, frame);
+            }
             done.call((std::ptr::null_mut(),));
         }
 
         #[unsafe(method(focusForWebExtensionContext:completionHandler:))]
         fn focus(&self, _: &WKWebExtensionContext, done: &DynBlock<dyn Fn(*mut NSError)>) {
+            if let Some(popup) = &self.ivars().popup {
+                popup.window.makeKeyAndOrderFront(None);
+            }
+            done.call((std::ptr::null_mut(),));
+        }
+
+        // Bitwarden opens a window per passkey request and closes it here.
+        #[unsafe(method(closeForWebExtensionContext:completionHandler:))]
+        fn close(&self, _: &WKWebExtensionContext, done: &DynBlock<dyn Fn(*mut NSError)>) {
+            // An extension may not close the user's own window.
+            if let Some(popup) = &self.ivars().popup {
+                popup.window.close();
+            }
             done.call((std::ptr::null_mut(),));
         }
 
@@ -276,17 +376,53 @@ define_class!(
 );
 
 impl LumeWindow {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(RefCell::default());
+    fn new(mtm: MainThreadMarker, popup: Option<Popup>) -> Retained<Self> {
+        let state = WindowState {
+            popup,
+            ..Default::default()
+        };
+        let this = Self::alloc(mtm).set_ivars(state);
         unsafe { msg_send![super(this), init] }
     }
 
+    /// What an extension asked of the page in this popup.
+    fn carry_out(&self, request: Request) {
+        let Some(popup) = &self.ivars().popup else {
+            return;
+        };
+        let view = || self.active()?.ivars().view.borrow().as_ref()?.load();
+        match request {
+            Request::Close(_) => popup.window.close(),
+            Request::Activate(_) => popup.window.makeKeyAndOrderFront(None),
+            Request::Reload(_) => {
+                if let Some(view) = view() {
+                    unsafe { view.reload() };
+                }
+            }
+            // Popups show pages of their extension, nothing else.
+            Request::Load(_, url) => {
+                if let (Some(view), Some(url)) =
+                    (view(), NSURL::URLWithString(&NSString::from_str(&url)))
+                    && unsafe { popup.context.webExtensionController() }
+                        .and_then(|c| unsafe { c.extensionContextForURL(&url) })
+                        .is_some_and(|c| c == popup.context)
+                {
+                    unsafe { view.loadRequest(&NSURLRequest::requestWithURL(&url)) };
+                }
+            }
+            Request::Open { .. } => {}
+        }
+    }
+
     fn active(&self) -> Option<Retained<LumeTab>> {
-        let tabs = self.ivars().borrow();
+        let tabs = self.ivars().tabs.borrow();
         tabs.iter().find(|t| t.ivars().active.get()).cloned()
     }
 
     fn on_screen(&self) -> Option<Retained<NSWindow>> {
+        if let Some(popup) = &self.ivars().popup {
+            return Some(popup.window.clone());
+        }
         let view = self.active()?.ivars().view.borrow().as_ref()?.load()?;
         view.window()
     }
@@ -310,11 +446,14 @@ define_class!(
         fn open_windows(
             &self,
             _: &WKWebExtensionController,
-            _: &WKWebExtensionContext,
+            context: &WKWebExtensionContext,
         ) -> Retained<NSArray<ProtocolObject<dyn WKWebExtensionWindow>>> {
-            let windows: Vec<_> = window()
-                .map(ProtocolObject::from_retained)
+            // WebKit wants the one in front first.
+            let mut windows: Vec<_> = popups(context).into_iter().chain(window()).collect();
+            windows.sort_by_key(|w| w.on_screen().is_none_or(|w| !w.isKeyWindow()));
+            let windows: Vec<_> = windows
                 .into_iter()
+                .map(ProtocolObject::from_retained)
                 .collect();
             NSArray::from_retained_slice(&windows)
         }
@@ -323,9 +462,13 @@ define_class!(
         fn focused_window(
             &self,
             _: &WKWebExtensionController,
-            _: &WKWebExtensionContext,
+            context: &WKWebExtensionContext,
         ) -> Option<Retained<ProtocolObject<dyn WKWebExtensionWindow>>> {
-            window().map(ProtocolObject::from_retained)
+            popups(context)
+                .into_iter()
+                .find(|p| p.on_screen().is_some_and(|w| w.isKeyWindow()))
+                .or_else(window)
+                .map(ProtocolObject::from_retained)
         }
 
         #[unsafe(method(webExtensionController:openNewTabUsingConfiguration:forExtensionContext:completionHandler:))]
@@ -344,15 +487,21 @@ define_class!(
             });
         }
 
-        // Lume has one normal window, so a "new window" is a tab in it.
+        // An extension's own page gets a small window. Lume has one normal
+        // window, so any other "new window" is a tab in it.
         #[unsafe(method(webExtensionController:openNewWindowUsingConfiguration:forExtensionContext:completionHandler:))]
         fn open_window(
             &self,
             _: &WKWebExtensionController,
             config: &WKWebExtensionWindowConfiguration,
-            _: &WKWebExtensionContext,
+            context: &WKWebExtensionContext,
             done: &DynBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionWindow>, *mut NSError)>,
         ) {
+            if let Some(popup) = open_popup(config, context) {
+                let popup = std::ptr::from_ref(popup.proto());
+                done.call((popup.cast_mut(), std::ptr::null_mut()));
+                return;
+            }
             let done = done.copy();
             open(unsafe { config.tabURLs() }.firstObject(), true, move |_| {
                 let window = window();
@@ -413,6 +562,122 @@ define_class!(
 
 fn window() -> Option<Retained<LumeWindow>> {
     EXTENSIONS.with_borrow(|e| e.as_ref().map(|e| e.window.clone()))
+}
+
+/// The windows this extension opened. Others do not hear of them.
+fn popups(context: &WKWebExtensionContext) -> Vec<Retained<LumeWindow>> {
+    let mut all = EXTENSIONS
+        .with_borrow(|e| e.as_ref().map(|e| e.popups.clone()))
+        .unwrap_or_default();
+    all.retain(|p| {
+        let popup = p.ivars().popup.as_ref();
+        popup.is_some_and(|p| std::ptr::eq(&*p.context, context))
+    });
+    all
+}
+
+/// Move a popup, when the extension gave a usable place and size.
+fn place(window: &NSWindow, frame: NSRect) {
+    let NSRect { origin, size } = frame;
+    if size.width >= 1.0 && size.height >= 1.0 {
+        window.setContentSize(size);
+    }
+    if origin.x.is_finite() && origin.y.is_finite() {
+        let at = NSRect::new(origin, window.frame().size);
+        let screen = window.screen();
+        // Never where the user cannot reach it.
+        window.setFrame_display(
+            window.constrainFrameRect_toScreen(at, screen.as_deref()),
+            true,
+        );
+    }
+}
+
+fn open_popup(
+    config: &WKWebExtensionWindowConfiguration,
+    context: &WKWebExtensionContext,
+) -> Option<Retained<LumeWindow>> {
+    let mtm = MainThreadMarker::new()?;
+    if unsafe { config.windowType() } != WKWebExtensionWindowType::Popup {
+        return None;
+    }
+    let url = unsafe { config.tabURLs() }.firstObject()?;
+    let owner = unsafe { controller()?.extensionContextForURL(&url) }?;
+    if !std::ptr::eq(&*owner, context) {
+        return None;
+    }
+    let size = NSRect::new(NSPoint::ZERO, NSSize::new(380.0, 630.0));
+    let view = unsafe {
+        let web = context.webViewConfiguration()?;
+        WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), size, &web)
+    };
+    let own = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            size,
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // `Retained` releases it.
+    unsafe { own.setReleasedWhenClosed(false) };
+    let id = unsafe { context.uniqueIdentifier() }.to_string();
+    let name = KNOWN.iter().find(|k| k.0 == id).map_or("Lume", |k| k.1);
+    own.setTitle(&NSString::from_str(name));
+    own.setContentView(Some(&view));
+    own.center();
+    place(&own, unsafe { config.frame() });
+
+    let tab = LumeTab::new(mtm, 0);
+    let state = tab.ivars();
+    state.active.set(true);
+    state.title.replace(name.to_owned());
+    if let Some(url) = url.absoluteString() {
+        state.url.replace(url.to_string());
+    }
+    state.view.replace(Some(Weak::from_retained(&view)));
+    let popup = LumeWindow::new(
+        mtm,
+        Some(Popup {
+            window: own.clone(),
+            context: owner,
+        }),
+    );
+    popup.ivars().tabs.replace(vec![tab.clone()]);
+    EXTENSIONS.with_borrow_mut(|e| {
+        if let Some(e) = e {
+            e.popups.push(popup.clone());
+        }
+    });
+    own.setDelegate(Some(ProtocolObject::from_ref(&*popup)));
+    unsafe {
+        context.didOpenWindow(popup.proto());
+        context.didOpenTab(tab.proto());
+        view.loadRequest(&NSURLRequest::requestWithURL(&url));
+    }
+    if unsafe { config.shouldBeFocused() } {
+        own.makeKeyAndOrderFront(None);
+    } else {
+        own.orderFront(None);
+    }
+    Some(popup)
+}
+
+/// Close the extension window in front, if one is. ⌘W must not reach the tab
+/// behind it.
+pub fn close_focused_popup() -> bool {
+    let popups = EXTENSIONS
+        .with_borrow(|e| e.as_ref().map(|e| e.popups.clone()))
+        .unwrap_or_default();
+    let focused = popups
+        .iter()
+        .filter_map(|p| p.on_screen())
+        .find(|w| w.isKeyWindow());
+    if let Some(window) = &focused {
+        window.close();
+    }
+    focused.is_some()
 }
 
 fn controller() -> Option<Retained<WKWebExtensionController>> {
@@ -482,11 +747,12 @@ pub fn start() {
     let delegate: Retained<Delegate> =
         unsafe { msg_send![super(Delegate::alloc(mtm).set_ivars(())), init] };
     unsafe { controller.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
-    let window = LumeWindow::new(mtm);
+    let window = LumeWindow::new(mtm, None);
     EXTENSIONS.set(Some(Extensions {
         controller: controller.clone(),
         _delegate: delegate,
         window: window.clone(),
+        popups: Vec::new(),
         loaded: Vec::new(),
         anchor: None,
     }));
@@ -588,6 +854,11 @@ pub fn turn_off(id: &str) {
         Some((e.controller.clone(), e.loaded.remove(at).context))
     });
     if let Some((controller, context)) = context {
+        for popup in popups(&context) {
+            if let Some(window) = popup.on_screen() {
+                window.close();
+            }
+        }
         let _ = unsafe { controller.unloadExtensionContext_error(&context) };
         save_on(id, false);
     }
@@ -658,7 +929,7 @@ fn load_context(id: &'static str, extension: &WKWebExtension) -> Result<()> {
         if let Some(window) = window() {
             context.didOpenWindow(window.proto());
             context.didFocusWindow(Some(window.proto()));
-            for tab in window.ivars().borrow().clone() {
+            for tab in window.ivars().tabs.borrow().clone() {
                 context.didOpenTab(tab.proto());
             }
             if let Some(tab) = window.active() {
@@ -706,7 +977,7 @@ pub fn sync(tabs: Vec<TabInfo>, active: Option<u64>) {
     else {
         return;
     };
-    let before = window.ivars().borrow().clone();
+    let before = window.ivars().tabs.borrow().clone();
     let was_active = window.active();
     let mut opened = Vec::new();
     let mut changed = Vec::new();
@@ -741,7 +1012,7 @@ pub fn sync(tabs: Vec<TabInfo>, active: Option<u64>) {
         .into_iter()
         .filter(|old| !now.iter().any(|t| std::ptr::eq(&**t, &**old)))
         .collect();
-    window.ivars().replace(now);
+    window.ivars().tabs.replace(now);
     let is_active = window.active();
     unsafe {
         for tab in &opened {
@@ -770,7 +1041,7 @@ pub fn sync(tabs: Vec<TabInfo>, active: Option<u64>) {
 
 pub fn tab(id: u64) -> Option<Retained<LumeTab>> {
     let window = window()?;
-    let tabs = window.ivars().borrow();
+    let tabs = window.ivars().tabs.borrow();
     tabs.iter().find(|t| t.ivars().id.get() == id).cloned()
 }
 
