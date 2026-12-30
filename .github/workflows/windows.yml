@@ -56,6 +56,7 @@ jobs:
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           New-Item -ItemType Directory -Force shots | Out-Null
+          function FrontTitle() { $s = New-Object System.Text.StringBuilder 200; [void][W.U]::GetWindowText([W.U]::GetForegroundWindow(), $s, 200); $s.ToString() }
           function Shot($n) {
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
@@ -63,12 +64,12 @@ jobs:
             $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $bmp.Save("$PWD/shots/$n.png")
             $q = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
-            Write-Host "$n alive=$([bool]$q) responding=$($q.Responding) title=$($q.MainWindowTitle) front=$([W.U]::GetForegroundWindow() -eq $h)"
+            Write-Host "$n alive=$([bool]$q) responding=$($q.Responding) title=$($q.MainWindowTitle) front=$(FrontTitle)"
           }
           $sh = New-Object -ComObject WScript.Shell
           function Keys($k, $s = 2) { [void]$sh.AppActivate($p.Id); Start-Sleep -Milliseconds 400; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep $s }
           function Go($u, $s = 6) { Keys '^l' 1; Keys $u 1; Keys '{ENTER}' $s }
-          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e); [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h,int x,int y,int w,int t,bool r);'
+          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int d,int e); [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h,int x,int y,int w,int t,bool r);'
           function Click($x, $yy, $right = $false) { [void][W.U]::SetCursorPos($x, $yy); Start-Sleep -Milliseconds 200; if ($right) { [W.U]::mouse_event(8,0,0,0,0); [W.U]::mouse_event(16,0,0,0,0) } else { [W.U]::mouse_event(2,0,0,0,0); [W.U]::mouse_event(4,0,0,0,0) }; Start-Sleep 2 }
           function Send($k, $s = 2) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep $s }
           function Nav($u, $s = 6) { Send '^l' 1; Send $u 1; Send '{ENTER}' $s }
@@ -89,8 +90,12 @@ jobs:
           Send '^t' 2; Nav 'data:text/html,<title>Link</title><a href=https://github.com/kripors/lume-browser/archive/refs/heads/main.zip style=font-size:60px>baixar</a>' 4; Click 100 190; Start-Sleep 8; Shot '10b-link-download'; Send '^w' 2; Send '^1' 2
           Get-ChildItem "$env:USERPROFILE/Downloads" | Select-Object Name, Length
           Send '^+a' 4; Shot '11-chat'; Send '^+a' 2
-          Send '^+n' 6; Nav 'https://example.com'; Shot '12-private'
-          Send '^w' 4; Shot '13-private-closed'
+          foreach ($i in 1..3) {
+            Send '^+n' 1; $w = 1; while ((FrontTitle) -notlike '*Private*' -and $w -lt 30) { Start-Sleep 1; $w++ }
+            Write-Host "private $i front after ${w}s"; Start-Sleep 5
+            Nav 'https://example.com'; Shot "12-private-$i"
+            Send '^w' 5; Shot "13-private-closed-$i"
+          }
           Get-ChildItem "$env:LOCALAPPDATA/lume" | Select-Object Name
           [void](Get-Process -Id $p.Id).CloseMainWindow(); Start-Sleep 5
           Write-Host "exited=$($p.HasExited) code=$($p.ExitCode) leftover=$((Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count)"
