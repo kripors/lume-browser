@@ -2,6 +2,8 @@
 
 A light desktop browser for macOS, written in Rust, where the AI agent you already use can operate web pages for you.
 
+![Lume with pinned tabs, a tab group, a Wikipedia page and the agent chat, where the agent opened a second page to answer a question](assets/screenshot.png)
+
 Lume uses the WebKit engine that ships with macOS instead of bundling a browser engine, so the whole app is about 18 MB. It has no AI model of its own: you connect Claude Code, Codex, opencode, or any OpenAI-compatible API, and ask it to read pages, click, fill in forms and move between tabs.
 
 > **Status:** early development. Lume runs on macOS only. There are no signed releases yet, so you build it from source.
