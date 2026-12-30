@@ -433,6 +433,115 @@ exit 1
             time.sleep(0.3)
         return False
 
+    def uia_find_rect(hwnd, names, timeout=8.0, control_types=("Button",)):
+        """Return `(cx, cy, name, toggle_state)` for the matching UIA element, or None."""
+        ps_names = ",".join(_ps_quote(n) for n in names)
+        ps_types = ",".join(_ps_quote(t) for t in control_types)
+        script = f"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$hwnd = [IntPtr]{int(hwnd)}
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+if (-not $root) {{ exit 1 }}
+$names = @({ps_names})
+$types = @({ps_types})
+$all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+foreach ($el in $all) {{
+    $n = $el.Current.Name
+    if (-not $n) {{ continue }}
+    $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\\.', ''
+    if ($types -notcontains $ct) {{ continue }}
+    foreach ($want in $names) {{
+        if ($n.Trim().ToLower() -eq $want.Trim().ToLower()) {{
+            $r = $el.Current.BoundingRectangle
+            if ($r.Width -le 0 -or $r.Height -le 0) {{ continue }}
+            $ts = 'unknown'
+            $tp = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) {{
+                $ts = $tp.Current.ToggleState.ToString()
+            }}
+            $cx = [int]($r.Left + $r.Width / 2)
+            $cy = [int]($r.Top + $r.Height / 2)
+            Write-Output ($cx.ToString() + '|' + $cy.ToString() + '|' + $ts + '|' + $n)
+            exit 0
+        }}
+    }}
+}}
+exit 1
+"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                out = (proc.stdout or "").strip()
+                if proc.returncode == 0 and "|" in out:
+                    parts = out.split("|", 3)
+                    return (int(parts[0]), int(parts[1]), parts[3], parts[2])
+            except Exception:
+                pass
+            time.sleep(0.3)
+        return None
+
+    def uia_click_button(hwnd, names, timeout=8.0, control_types=("Button",)):
+        """Find a button's screen rectangle via UIA and perform a real mouse click."""
+        found = uia_find_rect(hwnd, names, timeout=timeout, control_types=control_types)
+        if not found:
+            return None
+        cx, cy, name, _ = found
+        click_screen(cx, cy)
+        return f"CLICKED:{name}@{cx},{cy}"
+
+    def uia_read_text(hwnd, names, timeout=4.0, control_types=("Edit",)):
+        """Read ValuePattern value of a matching UIA Edit control."""
+        ps_names = ",".join(_ps_quote(n) for n in names)
+        ps_types = ",".join(_ps_quote(t) for t in control_types)
+        script = f"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$hwnd = [IntPtr]{int(hwnd)}
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+if (-not $root) {{ exit 1 }}
+$names = @({ps_names})
+$types = @({ps_types})
+$all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+foreach ($el in $all) {{
+    $n = $el.Current.Name
+    if (-not $n) {{ continue }}
+    $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\\.', ''
+    if ($types -notcontains $ct) {{ continue }}
+    foreach ($want in $names) {{
+        if ($n.Trim().ToLower() -eq $want.Trim().ToLower()) {{
+            $vp = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{
+                Write-Output $vp.Current.Value
+                exit 0
+            }}
+        }}
+    }}
+}}
+exit 1
+"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0:
+                    return (proc.stdout or "").rstrip("\r\n")
+            except Exception:
+                pass
+            time.sleep(0.25)
+        return None
+
 else:
 
     def get_real_appdata():

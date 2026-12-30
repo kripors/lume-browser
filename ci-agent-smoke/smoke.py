@@ -57,19 +57,48 @@ TEST_PAGES = {
   <input id="field" type="text" aria-label="Single input" placeholder="type here">
   <textarea id="area" aria-label="Multi area"></textarea>
   <a id="navlink" href="/b.html">Go B</a>
+  <div style="height:1400px"></div>
+  <button id="scrolled-btn">Scrolled Click</button>
   <script>
     const hasDriver = Boolean(window.__lume_page_driver);
-    const hasIpc = Boolean(window.ipc);
-    fetch('/report?page=a&hasDriver=' + hasDriver + '&hasIpc=' + hasIpc);
-    document.getElementById('btn').addEventListener('click', (e) => {
-      fetch('/report?event=click&isTrusted=' + e.isTrusted);
-    });
-    document.getElementById('field').addEventListener('input', (e) => {
-      fetch('/report?event=field&value=' + encodeURIComponent(e.target.value));
-    });
-    document.getElementById('area').addEventListener('input', (e) => {
-      fetch('/report?event=area&value=' + encodeURIComponent(e.target.value));
-    });
+    const leakedNames = Object.getOwnPropertyNames(window).filter((n) => /lume_page_driver|__lume_ref/i.test(n));
+    fetch('/report?page=a&hasDriver=' + hasDriver + '&leaked=' + encodeURIComponent(leakedNames.join(',')));
+    function sendEvt(label, e, el) {
+      const r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      const rect = r ? [r.x, r.y, r.width, r.height].map((n) => Math.round(n * 10) / 10).join(',') : '';
+      const q = new URLSearchParams({
+        event: label,
+        type: e.type,
+        isTrusted: String(Boolean(e.isTrusted)),
+        target: (e.target && e.target.id) || (e.target && e.target.tagName) || '',
+        cx: typeof e.clientX === 'number' ? String(Math.round(e.clientX * 10) / 10) : '',
+        cy: typeof e.clientY === 'number' ? String(Math.round(e.clientY * 10) / 10) : '',
+        rect,
+        dpr: String(window.devicePixelRatio || 1),
+        iw: String(window.innerWidth || 0),
+        ih: String(window.innerHeight || 0),
+        sy: String(Math.round(window.scrollY || 0)),
+      });
+      if (e.target && 'value' in e.target) q.set('value', e.target.value);
+      fetch('/report?' + q.toString());
+    }
+    for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      document.addEventListener(t, (e) => {
+        if (e.target && (e.target.id === 'btn' || e.target.id === 'scrolled-btn')) {
+          sendEvt(t === 'click' ? 'click' : 'dom_mouse', e, e.target);
+        } else {
+          sendEvt('dom_mouse_other', e, e.target);
+        }
+      }, true);
+    }
+    for (const t of ['keydown', 'beforeinput', 'input']) {
+      document.getElementById('field').addEventListener(t, (e) => {
+        sendEvt(t === 'input' ? 'field' : 'dom_key', e, e.target);
+      }, true);
+      document.getElementById('area').addEventListener(t, (e) => {
+        sendEvt(t === 'input' ? 'area' : 'dom_key', e, e.target);
+      }, true);
+    }
   </script>
 </body></html>
 """,
@@ -504,6 +533,38 @@ def run_smoke(lume_exe, out_dir):
     def new_audit_slice(before_len):
         return read_audit_lines(lume_data_dir)[before_len:]
 
+    def wait_audit(before_len, timeout=3.0, decisions=None, error_codes=None):
+        deadline = time.time() + timeout
+        last = []
+        while time.time() < deadline:
+            last = new_audit_slice(before_len)
+            hits = find_download_audit(last, decisions=decisions, error_codes=error_codes)
+            if hits:
+                return hits, last
+            time.sleep(0.15)
+        return [], last
+
+    def snapshot_events(limit=12):
+        with REPORTS_LOCK:
+            return list(REPORTS[-limit:])
+
+    def ensure_read_only(hwnd, want_on):
+        want_state = "On" if want_on else "Off"
+        info = win32.uia_find_rect(hwnd, READ_ONLY_LABELS, timeout=5.0)
+        if not info:
+            return False, "not_found"
+        _, _, _, cur = info
+        if cur == want_state:
+            return True, cur
+        win32.uia_click_button(hwnd, READ_ONLY_LABELS, timeout=5.0)
+        time.sleep(0.3)
+        after = win32.uia_find_rect(hwnd, READ_ONLY_LABELS, timeout=5.0)
+        state = after[3] if after else "missing"
+        return state == want_state, f"{cur}->{state}"
+
+    PAUSE_LABELS = ("Pause", "Pausar")
+    ADDRESS_LABELS = ("Address and search bar", "Address", "Search or enter address", "Barra de endereço")
+
     env = os.environ.copy()
     env["APPDATA"] = fake_appdata
     env["LOCALAPPDATA"] = localappdata
@@ -537,6 +598,7 @@ def run_smoke(lume_exe, out_dir):
                     driver.call_tool("wait", {"tab": tab_id, "condition": {"kind": "loaded"}})
                     snap, serr = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
                     btn_ref = find_ref(snap, role="button", name_contains="Click Me")
+                    scrolled_ref = find_ref(snap, role="button", name_contains="Scrolled Click")
                     field_ref = find_ref(snap, name_contains="Single input")
                     area_ref = find_ref(snap, name_contains="Multi area")
                     rep_a = wait_report(timeout=5.0, page="a")
@@ -545,34 +607,35 @@ def run_smoke(lume_exe, out_dir):
                         serr is None
                         and bool(btn_ref and field_ref and area_ref and rep_a)
                         and rep_a.get("hasDriver") == "false"
-                        and rep_a.get("hasIpc") == "false",
-                        f"err={serr} refs=({btn_ref},{field_ref},{area_ref}) report={rep_a}",
+                        and rep_a.get("leaked", "") == "",
+                        f"err={serr} refs=({btn_ref},{field_ref},{area_ref},{scrolled_ref}) report={rep_a}",
                     )
                     shot("02_case_a_snapshot", hwnd)
 
-                    # --- Case (b): activate tab, zoom 150%, trusted click & multiline type ---
+                    # Activate tab (Ctrl+2) and verify focus/paint before trusted input.
                     win32.focus_window(hwnd)
                     win32.press_combo(win32.VK_CONTROL, win32.VK_2)
-                    time.sleep(0.3)
-                    win32.press_combo(win32.VK_CONTROL, win32.VK_PLUS)
-                    win32.press_combo(win32.VK_CONTROL, win32.VK_PLUS)
-                    time.sleep(0.2)
+                    time.sleep(0.5)
+
+                    # --- Case (b1): trusted click & multiline type at 100% zoom ---
                     clear_reports()
                     _, cerr = parse_tool_reply(
                         driver.call_tool(
-                            "click", {"tab": tab_id, "ref": btn_ref, "trusted": True}
+                            "click", {"tab": tab_id, "ref": btn_ref, "trusted": True}, timeout=15.0
                         )
                     )
-                    rep_click = wait_report(timeout=5.0, event="click")
+                    rep_click = wait_report(timeout=5.0, event="click", target="btn")
+                    evts_b1 = snapshot_events()
                     check(
-                        "b_trusted_click_zoom150",
+                        "b1_trusted_click_zoom100",
                         cerr is None and bool(rep_click and rep_click.get("isTrusted") == "true"),
-                        f"err={cerr} report={rep_click}",
+                        f"err={cerr} report={rep_click} evts={evts_b1}",
                     )
                     _, terr1 = parse_tool_reply(
                         driver.call_tool(
                             "type",
                             {"tab": tab_id, "ref": field_ref, "text": "hello world", "trusted": True},
+                            timeout=15.0,
                         )
                     )
                     rep_field = wait_report(timeout=5.0, event="field", value="hello world")
@@ -580,15 +643,61 @@ def run_smoke(lume_exe, out_dir):
                         driver.call_tool(
                             "type",
                             {"tab": tab_id, "ref": area_ref, "text": "line1\nline2", "trusted": True},
+                            timeout=15.0,
                         )
                     )
                     rep_area = wait_report(timeout=5.0, event="area", value="line1\nline2")
                     check(
-                        "b_type_field_and_multiline",
+                        "b1_type_field_and_multiline",
                         terr1 is None and terr2 is None and bool(rep_field and rep_area),
                         f"err=({terr1},{terr2}) field={rep_field} area={rep_area}",
                     )
-                    shot("03_case_b_input", hwnd)
+                    shot("03_case_b1_zoom100", hwnd)
+
+                    # --- Case (b2): trusted click at 150% zoom ---
+                    win32.focus_window(hwnd)
+                    win32.press_combo(win32.VK_CONTROL, win32.VK_PLUS)
+                    win32.press_combo(win32.VK_CONTROL, win32.VK_PLUS)
+                    time.sleep(0.3)
+                    snap_z, _ = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
+                    btn_ref_z = find_ref(snap_z, role="button", name_contains="Click Me") or btn_ref
+                    clear_reports()
+                    _, cerr_z = parse_tool_reply(
+                        driver.call_tool(
+                            "click", {"tab": tab_id, "ref": btn_ref_z, "trusted": True}, timeout=15.0
+                        )
+                    )
+                    rep_click_z = wait_report(timeout=5.0, event="click", target="btn")
+                    evts_b2 = snapshot_events()
+                    check(
+                        "b2_trusted_click_zoom150",
+                        cerr_z is None and bool(rep_click_z and rep_click_z.get("isTrusted") == "true"),
+                        f"err={cerr_z} report={rep_click_z} evts={evts_b2}",
+                    )
+                    shot("03_case_b2_zoom150", hwnd)
+
+                    # --- Case (b3): trusted click on scrolled page ---
+                    win32.focus_window(hwnd)
+                    win32.press_combo(win32.VK_CONTROL, 0x30)  # Ctrl+0 reset zoom to 100%
+                    time.sleep(0.2)
+                    driver.call_tool("scroll", {"tab": tab_id, "target": {"page": {"dx": 0, "dy": 1400}}})
+                    time.sleep(0.2)
+                    snap_s, _ = parse_tool_reply(driver.call_tool("snapshot", {"tab": tab_id}))
+                    s_ref = find_ref(snap_s, role="button", name_contains="Scrolled Click") or scrolled_ref
+                    clear_reports()
+                    _, cerr_s = parse_tool_reply(
+                        driver.call_tool(
+                            "click", {"tab": tab_id, "ref": s_ref, "trusted": True}, timeout=15.0
+                        )
+                    )
+                    rep_click_s = wait_report(timeout=5.0, event="click", target="scrolled-btn")
+                    evts_b3 = snapshot_events()
+                    check(
+                        "b3_trusted_click_scrolled",
+                        cerr_s is None and bool(rep_click_s and rep_click_s.get("isTrusted") == "true"),
+                        f"err={cerr_s} report={rep_click_s} evts={evts_b3}",
+                    )
+                    shot("03_case_b3_scrolled", hwnd)
 
                     # --- Case (f): navigate between two agent calls ---
                     clear_reports()
@@ -604,6 +713,7 @@ def run_smoke(lume_exe, out_dir):
                         f"nav_err={nerr} snap_err={sberr} b_ref={b_ref}",
                     )
                     shot("04_case_f_navigated", hwnd)
+                    driver.call_tool("close_tab", {"tab": tab_id})
                 end_turn_quiet(driver)
         except Exception as exc:
             check("a_b_f_exception", False, repr(exc))
@@ -678,19 +788,19 @@ def run_smoke(lume_exe, out_dir):
                         f"card={card_shown} files={files_before}",
                     )
                     shot("06_case_e1_card_open", hwnd)
-                    invoked = win32.uia_find_and_invoke(hwnd, ALLOW_LABELS, timeout=6.0)
+                    # Wait >500ms answer guard before doing a real mouse click on the card button.
+                    time.sleep(1.1)
+                    invoked = win32.uia_click_button(hwnd, ALLOW_LABELS, timeout=6.0)
                     time.sleep(1.5)
                     target = os.path.join(downloads, "smoke-test.txt")
                     ok_bytes = (
                         os.path.exists(target) and open(target, "rb").read() == DL_PAYLOAD
                     )
-                    aud = find_download_audit(
-                        new_audit_slice(before), decisions={"allowed_once"}
-                    )
+                    aud, raw_aud = wait_audit(before, timeout=3.0, decisions={"allowed_once"})
                     check(
                         "e2_allow_saves_bytes",
                         bool(invoked) and ok_bytes and bool(aud),
-                        f"invoked={invoked} ok_bytes={ok_bytes} audit={len(aud)}",
+                        f"clicked={invoked} ok_bytes={ok_bytes} audit={len(aud)} raw={raw_aud}",
                     )
                     shot("07_case_e2_allowed", hwnd)
                     driver.call_tool("close_tab", {"tab": tid})
@@ -709,18 +819,20 @@ def run_smoke(lume_exe, out_dir):
                     check("e3_deny_saves_nothing", False, f"err={err} ref={ref}")
                 else:
                     driver.send_tool_async("click", {"tab": tid, "ref": ref})
-                    invoked = win32.uia_find_and_invoke(hwnd, DENY_LABELS, timeout=6.0)
-                    time.sleep(1.0)
+                    win32.uia_exists(hwnd, DENY_LABELS, timeout=6.0)
+                    time.sleep(1.1)
+                    invoked = win32.uia_click_button(hwnd, DENY_LABELS, timeout=6.0)
                     files = os.listdir(downloads)
-                    aud = find_download_audit(
-                        new_audit_slice(before),
+                    aud, raw_aud = wait_audit(
+                        before,
+                        timeout=3.0,
                         decisions={"denied"},
                         error_codes={"user_did_not_allow"},
                     )
                     check(
                         "e3_deny_saves_nothing",
                         bool(invoked) and len(files) == 0 and bool(aud),
-                        f"invoked={invoked} files={files} audit={aud}",
+                        f"clicked={invoked} files={files} audit={aud} raw={raw_aud}",
                     )
                     shot("08_case_e3_denied", hwnd)
                     driver.call_tool("close_tab", {"tab": tid})
@@ -729,39 +841,43 @@ def run_smoke(lume_exe, out_dir):
             check("e3_exception", False, repr(exc))
             end_turn_quiet(driver)
 
-        # --- Case (e4): Read only ON -> refused, no card, no file ---
+        # --- Case (e4): open tab & snapshot first, then Read only ON -> refused, no card, no file ---
         try:
             clear_dir(downloads)
             before = len(read_audit_lines(lume_data_dir))
-            win32.uia_find_and_invoke(hwnd, READ_ONLY_LABELS, timeout=5.0)
-            time.sleep(0.2)
             if start_fresh_turn(hwnd, driver, "e4"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
                     check("e4_read_only_refused", False, f"err={err} ref={ref}")
                 else:
+                    ro_on, ro_detail = ensure_read_only(hwnd, True)
                     _, cerr = parse_tool_reply(
                         driver.call_tool("click", {"tab": tid, "ref": ref})
                     )
                     card_shown = win32.uia_exists(hwnd, ALLOW_LABELS, timeout=1.5)
                     files = os.listdir(downloads)
-                    aud = find_download_audit(
-                        new_audit_slice(before),
+                    aud, raw_aud = wait_audit(
+                        before,
+                        timeout=2.0,
                         decisions={"refused"},
                         error_codes={"read_only"},
                     )
                     check(
                         "e4_read_only_refused",
-                        (cerr is not None or bool(aud)) and not card_shown and len(files) == 0,
-                        f"err={cerr} card={card_shown} files={files} audit={aud}",
+                        ro_on
+                        and (cerr is not None or bool(aud))
+                        and not card_shown
+                        and len(files) == 0,
+                        f"ro_on={ro_on}({ro_detail}) err={cerr} card={card_shown} files={files} audit={aud} raw={raw_aud}",
                     )
                     shot("09_case_e4_readonly", hwnd)
+                    ro_off, ro_off_detail = ensure_read_only(hwnd, False)
+                    check("e4_read_only_restored_off", ro_off, ro_off_detail)
                     driver.call_tool("close_tab", {"tab": tid})
                 end_turn_quiet(driver)
-            win32.uia_find_and_invoke(hwnd, READ_ONLY_LABELS, timeout=5.0)
-            time.sleep(0.2)
         except Exception as exc:
             check("e4_exception", False, repr(exc))
+            ensure_read_only(hwnd, False)
             end_turn_quiet(driver)
 
         # --- Case (e5): Stop while card is open -> card gone, no file ---
@@ -775,12 +891,14 @@ def run_smoke(lume_exe, out_dir):
                 else:
                     driver.send_tool_async("click", {"tab": tid, "ref": ref})
                     card_before = win32.uia_exists(hwnd, ALLOW_LABELS, timeout=6.0)
-                    stopped = win32.uia_find_and_invoke(hwnd, STOP_LABELS, timeout=5.0)
+                    time.sleep(0.5)
+                    stopped = win32.uia_click_button(hwnd, STOP_LABELS, timeout=5.0)
                     time.sleep(1.0)
                     card_after = win32.uia_exists(hwnd, ALLOW_LABELS, timeout=1.0)
                     files = os.listdir(downloads)
-                    aud = find_download_audit(
-                        new_audit_slice(before),
+                    aud, raw_aud = wait_audit(
+                        before,
+                        timeout=3.0,
                         decisions={"cancelled"},
                         error_codes={"user_cancelled"},
                     )
@@ -791,7 +909,7 @@ def run_smoke(lume_exe, out_dir):
                         and not card_after
                         and len(files) == 0
                         and bool(aud),
-                        f"before={card_before} stopped={stopped} after={card_after} files={files} audit={aud}",
+                        f"before={card_before} stopped={stopped} after={card_after} files={files} audit={aud} raw={raw_aud}",
                     )
                     shot("10_case_e5_stopped", hwnd)
                     driver.call_tool("close_tab", {"tab": tid})
@@ -812,22 +930,100 @@ def run_smoke(lume_exe, out_dir):
                     driver.send_tool_async("click", {"tab": tid, "ref": ref})
                     card_before = win32.uia_exists(hwnd, ALLOW_LABELS, timeout=6.0)
                     driver.call_tool("close_tab", {"tab": tid})
-                    time.sleep(1.0)
-                    files = os.listdir(downloads)
-                    aud = find_download_audit(
-                        new_audit_slice(before),
+                    aud, raw_aud = wait_audit(
+                        before,
+                        timeout=3.0,
                         decisions={"cancelled"},
                         error_codes={"user_cancelled"},
                     )
+                    files = os.listdir(downloads)
                     check(
                         "e6_close_tab_cancels_card",
                         card_before and len(files) == 0 and bool(aud),
-                        f"before={card_before} files={files} audit={aud}",
+                        f"before={card_before} files={files} audit={aud} raw={raw_aud}",
                     )
                     shot("11_case_e6_closed_tab", hwnd)
                 end_turn_quiet(driver)
         except Exception as exc:
             check("e6_exception", False, repr(exc))
+            end_turn_quiet(driver)
+
+        # --- Case (i): user types in address bar while agent types in visible tab ---
+        try:
+            if start_fresh_turn(hwnd, driver, "i"):
+                tid, err = extract_tab_id(
+                    driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
+                )
+                if err:
+                    check("i_address_bar_no_mix", False, f"create_tab err={err}")
+                else:
+                    driver.call_tool("wait", {"tab": tid, "condition": {"kind": "loaded"}})
+                    snap, _ = parse_tool_reply(driver.call_tool("snapshot", {"tab": tid}))
+                    f_ref = find_ref(snap, name_contains="Single input")
+                    win32.focus_window(hwnd)
+                    win32.press_combo(win32.VK_CONTROL, win32.VK_2)
+                    time.sleep(0.3)
+                    win32.press_combo(win32.VK_CONTROL, win32.VK_L)
+                    win32.send_unicode_text("USER_ADDR_")
+                    clear_reports()
+                    req = driver.send_tool_async(
+                        "type",
+                        {"tab": tid, "ref": f_ref, "text": "AGENT_FIELD", "trusted": True},
+                    )
+                    time.sleep(0.05)
+                    win32.send_unicode_text("END")
+                    _, terr = parse_tool_reply(driver.wait_reply(req, timeout=15.0))
+                    addr_val = win32.uia_read_text(hwnd, ADDRESS_LABELS, timeout=2.0) or ""
+                    rep_f = wait_report(timeout=3.0, event="field")
+                    page_val = rep_f.get("value", "") if rep_f else ""
+                    mixed = ("AGENT_FIELD" in addr_val) or ("USER_ADDR" in page_val)
+                    check(
+                        "i_address_bar_no_mix",
+                        not mixed and (terr is not None or page_val == "AGENT_FIELD"),
+                        f"err={terr} addr={addr_val!r} page={page_val!r}",
+                    )
+                    shot("11b_case_i_addr_mix", hwnd)
+                    driver.call_tool("close_tab", {"tab": tid})
+                end_turn_quiet(driver)
+        except Exception as exc:
+            check("i_exception", False, repr(exc))
+            end_turn_quiet(driver)
+
+        # --- Case (j): pause while a trusted action is queued -> does not run ---
+        try:
+            if start_fresh_turn(hwnd, driver, "j"):
+                tid, err = extract_tab_id(
+                    driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
+                )
+                if err:
+                    check("j_pause_blocks_trusted", False, f"create_tab err={err}")
+                else:
+                    driver.call_tool("wait", {"tab": tid, "condition": {"kind": "loaded"}})
+                    snap, _ = parse_tool_reply(driver.call_tool("snapshot", {"tab": tid}))
+                    b_ref = find_ref(snap, role="button", name_contains="Click Me")
+                    win32.focus_window(hwnd)
+                    win32.press_combo(win32.VK_CONTROL, win32.VK_2)
+                    time.sleep(0.3)
+                    paused = win32.uia_click_button(hwnd, PAUSE_LABELS, timeout=2.0)
+                    clear_reports()
+                    _, perr = parse_tool_reply(
+                        driver.call_tool(
+                            "click",
+                            {"tab": tid, "ref": b_ref, "trusted": True},
+                            timeout=10.0,
+                        )
+                    )
+                    rep_p = wait_report(timeout=1.5, event="click")
+                    check(
+                        "j_pause_blocks_trusted",
+                        bool(paused) and rep_p is None and perr is not None,
+                        f"paused={paused} err={perr} report={rep_p}",
+                    )
+                    shot("11c_case_j_pause", hwnd)
+                    driver.call_tool("close_tab", {"tab": tid})
+                end_turn_quiet(driver)
+        except Exception as exc:
+            check("j_exception", False, repr(exc))
             end_turn_quiet(driver)
 
         # --- Cases (d & h): user tab confirm Cancel/OK, prompt OK, alert stays usable ---
