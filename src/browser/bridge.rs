@@ -5553,7 +5553,7 @@ mod tests {
     #[test]
     fn revoke_after_enqueue_zero_evaluations() {
         let (fake, state, hub, _conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
-        state.slow_ms.store(300, Ordering::Relaxed);
+        state.slow_ms.store(1500, Ordering::Relaxed);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
         let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
@@ -5576,7 +5576,7 @@ mod tests {
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(500));
         fake.revoke_session(1);
         let v = handle.join().unwrap();
         assert_eq!(v["error"]["code"], "revoked", "{v}");
@@ -6148,7 +6148,7 @@ mod tests {
     #[test]
     fn queued_call_before_stop_refused_at_drain_zero_evals() {
         let (fake, state, hub, conv) = direct_fake(vec![bt(77, TabOwner::Agent(1), false)]);
-        state.slow_ms.store(300, Ordering::Relaxed);
+        state.slow_ms.store(1500, Ordering::Relaxed);
         let windows: Arc<dyn BridgeWindows> = fake.clone();
         let limiter = Arc::new(CreateLimiter::default());
         let live: LiveSessions = Arc::new(Mutex::new([1u64].into_iter().collect()));
@@ -6171,7 +6171,7 @@ mod tests {
                 )
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(500));
         hub.clear_turn_on_stop(conv);
         let v = handle.join().unwrap();
         assert_eq!(v["error"]["code"], "no_active_turn", "{v}");
@@ -8084,9 +8084,9 @@ mod tests {
 
         // Also refuses a call already queued in execution (slow_ms).
         hub.set_read_only(conv, false);
-        state.slow_ms.store(120, Ordering::Relaxed);
+        state.slow_ms.store(1500, Ordering::Relaxed);
         let h_exec = spawn_click(&fake, &hub, 1, 41);
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(500));
         hub.set_read_only(conv, true);
         assert_eq!(h_exec.join().unwrap()["error"]["code"], "read_only");
         assert!(state.evals.lock().unwrap().is_empty());
@@ -8333,9 +8333,9 @@ mod tests {
 
         // Part A: changing call already queued in execution (slow_ms) is refused
         // even when the user resumes BEFORE it drains (epoch check, not flag alone).
-        state.slow_ms.store(120, Ordering::Relaxed);
+        state.slow_ms.store(1500, Ordering::Relaxed);
         let h_inflight = spawn_click(&fake, &hub, 1, 81);
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(500));
         assert!(hub.pause_agent(conv));
         assert!(hub.resume_agent(conv));
         assert_eq!(
@@ -8355,7 +8355,7 @@ mod tests {
             json!({"id": 1, "tool": "snapshot", "args": {"tab": 81}}),
         );
         let h_change = spawn_click(&fake, &hub, 1, 81);
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(500));
         assert!(hub.resume_agent(conv));
         assert!(
             h_read.join().unwrap().get("result").is_some(),
@@ -8387,7 +8387,8 @@ mod tests {
             1,
             json!({"id": 1, "tool": "snapshot", "args": {"tab": 82}}),
         );
-        std::thread::sleep(Duration::from_millis(25));
+        // The call must be waiting before the clock moves; CI Macs are slow.
+        std::thread::sleep(Duration::from_millis(500));
         advance(&now, PAUSE_WAIT_LIMIT);
         hub.gate_tick(conv);
         let v = h_exp.join().unwrap();
@@ -8395,7 +8396,7 @@ mod tests {
 
         // 2) Stop while paused releases waiters at once and clears pause.
         let h_stop = spawn_click(&fake, &hub, 1, 82);
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(500));
         hub.clear_turn_on_stop(conv);
         assert!(!hub.is_paused(conv), "Stop clears pause");
         assert_eq!(h_stop.join().unwrap()["error"]["code"], "user_cancelled");
@@ -8411,7 +8412,7 @@ mod tests {
             1,
             json!({"id": 2, "tool": "snapshot", "args": {"tab": 82}}),
         );
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(500));
         hub.end_turn(conv, 2);
         assert!(!hub.is_paused(conv), "end_turn clears pause");
         assert_eq!(h_end.join().unwrap()["error"]["code"], "user_cancelled");

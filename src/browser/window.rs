@@ -943,9 +943,6 @@ fn settled_url(view: &WebView) -> Option<String> {
 
 #[cfg(windows)]
 fn load_ended(page: &mut PageRuntime) -> bool {
-    if page.nav_flags.take_failed() {
-        return true;
-    }
     if page
         .load_started
         .is_some_and(|t| t.elapsed() >= COMMIT_TIMEOUT)
@@ -4470,7 +4467,7 @@ impl Shared {
                 &wv,
                 win_id,
                 id,
-                nav_flags,
+                nav_flags.clone(),
                 block_autoplay,
                 Box::new(move || finished.on_finished(id)),
             );
@@ -4489,6 +4486,7 @@ impl Shared {
                 &wv,
                 win_id,
                 id,
+                nav_flags,
                 Box::new(move || {
                     let arc = weak_dl.upgrade()?;
                     let (origin, hwnd, shown_in, raw) = {
@@ -7759,17 +7757,12 @@ impl Shared {
         #[cfg(windows)]
         {
             use wry::WebViewExtWindows;
-            let (failed, wv) = {
+            // Failed loads never get here: `poll` shows them.
+            let wv = {
                 let state = self.0.lock().unwrap();
                 let page = state.pages.get(&id);
-                let failed = page.is_some_and(|p| p.nav_flags.take_failed());
-                let wv = page.and_then(|p| p.view.as_ref()).map(|v| v.webview());
-                (failed, wv)
+                page.and_then(|p| p.view.as_ref()).map(|v| v.webview())
             };
-            if failed {
-                self.fail(id);
-                return;
-            }
             let live_url = wv
                 .as_ref()
                 .and_then(super::windows::webview_url)
@@ -11811,6 +11804,8 @@ impl Shared {
                     && !page.committed
                     && page.load_started.is_some()
                     && load_ended(page);
+                #[cfg(windows)]
+                let failed = failed || (!lume && page.nav_flags.take_failed());
                 // TOOL-04: keep driver history bounds fresh across
                 // same-document moves (no Finished event fires there).
                 #[cfg(windows)]
@@ -12407,7 +12402,15 @@ pub fn open_private_window<T: 'static>(
     target: &EventLoopWindowTarget<T>,
     runtime: Option<tokio::runtime::Handle>,
 ) -> Result<BrowserWindow> {
-    BrowserWindow::new_with_kind(target, WindowKind::Private, runtime)
+    let win = BrowserWindow::new_with_kind(target, WindowKind::Private, runtime)?;
+    // Creating the webviews can take seconds, and Windows may give the
+    // keyboard to another window meanwhile.
+    #[cfg(windows)]
+    {
+        win.window.set_focus();
+        win.restore_keyboard();
+    }
+    Ok(win)
 }
 
 impl BrowserWindow {

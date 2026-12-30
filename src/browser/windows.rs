@@ -427,8 +427,9 @@ mod platform {
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
 
     use anyhow::Result;
     use muda::ContextMenu;
@@ -1275,24 +1276,76 @@ mod platform {
 
     // ---- Page navigation, cert errors, fullscreen, autoplay, window.close ----
 
+    /// How long a failed load waits for a download to claim it.
+    const FAIL_GRACE: Duration = Duration::from_millis(300);
+
     /// Shared per-page WebView2 navigation flags updated by WebView2 events
     /// without acquiring `State`.
     #[derive(Default)]
     pub struct PageNavFlags {
         loading: AtomicBool,
-        failed: AtomicBool,
+        /// When the newest load failed; shown after `FAIL_GRACE`.
+        failed_at: Mutex<Option<Instant>>,
+        /// The newest load turned into a download, which WebView2 reports
+        /// as a failed navigation.
+        download: AtomicBool,
+        /// WebView2 id of the newest navigation.
+        latest: AtomicU64,
+        /// The newest navigation shows Lume's own text, not a site.
+        own_text: AtomicBool,
         /// Cached CDP isolated-world `executionContextId` for `CONTENT_WORLD_NAME`
         /// (0 when none has been created yet or after a main-frame document load).
         isolated_context_id: AtomicI64,
     }
 
     impl PageNavFlags {
+        pub fn started(&self, id: u64, uri: &str) {
+            self.latest.store(id, Ordering::Release);
+            self.own_text.store(
+                uri.starts_with("data:") || uri.starts_with("about:"),
+                Ordering::Release,
+            );
+            self.reset();
+        }
+
+        /// The page started a download. This event may come before or after
+        /// the failed navigation it belongs to.
+        pub fn became_download(&self) {
+            self.download.store(true, Ordering::Release);
+            *self.failed_at.lock().unwrap() = None;
+        }
+
+        /// False when there is nothing to finish: the load failed (see
+        /// `take_failed`), became a download, or another load took over.
+        /// Every tab starts with the "New Tab" text, and waking it cancels
+        /// that text, not the site.
+        pub fn completed(&self, id: u64, ok: bool, failed: bool) -> bool {
+            if id != self.latest.load(Ordering::Acquire)
+                || (!ok && self.own_text.load(Ordering::Acquire))
+            {
+                return false;
+            }
+            self.loading.store(false, Ordering::Release);
+            if failed {
+                if !self.download.load(Ordering::Acquire) {
+                    *self.failed_at.lock().unwrap() = Some(Instant::now());
+                }
+                return false;
+            }
+            true
+        }
+
         pub fn is_loading(&self) -> bool {
             self.loading.load(Ordering::Acquire)
         }
 
         pub fn take_failed(&self) -> bool {
-            self.failed.swap(false, Ordering::AcqRel)
+            let mut at = self.failed_at.lock().unwrap();
+            let due = at.is_some_and(|t| t.elapsed() >= FAIL_GRACE);
+            if due {
+                *at = None;
+            }
+            due
         }
 
         pub fn isolated_context_id(&self) -> i64 {
@@ -1318,7 +1371,8 @@ mod platform {
 
         pub fn reset(&self) {
             self.loading.store(true, Ordering::Release);
-            self.failed.store(false, Ordering::Release);
+            self.download.store(false, Ordering::Release);
+            *self.failed_at.lock().unwrap() = None;
             self.isolated_context_id.store(0, Ordering::Release);
         }
     }
@@ -1541,9 +1595,15 @@ mod platform {
         let nav_start = nav.clone();
         let _ = unsafe {
             wv.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
-                    nav_start.loading.store(true, Ordering::Release);
-                    nav_start.failed.store(false, Ordering::Release);
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut id = 0u64;
+                    let _ = args.NavigationId(&mut id);
+                    let mut uri = PWSTR::null();
+                    let _ = args.Uri(&mut uri);
+                    nav_start.started(id, &take_pwstr(uri));
                     Ok(())
                 })),
                 &mut token,
@@ -1577,8 +1637,9 @@ mod platform {
         let _ = unsafe {
             wv.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                    nav_done.loading.store(false, Ordering::Release);
                     if let Some(args) = args {
+                        let mut id = 0u64;
+                        let _ = args.NavigationId(&mut id);
                         let mut ok = BOOL(0);
                         let _ = args.IsSuccess(&mut ok);
                         let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
@@ -1590,11 +1651,18 @@ mod platform {
                         {
                             let _ = args2.HttpStatusCode(&mut http);
                         }
-                        if !ok.as_bool()
+                        let ok = ok.as_bool();
+                        let failed = !ok
                             && http == 0
-                            && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
-                        {
-                            nav_done.failed.store(true, Ordering::Release);
+                            && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
+                        if !nav_done.completed(id, ok, failed) {
+                            if failed {
+                                std::thread::spawn(|| {
+                                    std::thread::sleep(FAIL_GRACE);
+                                    wake_loop();
+                                });
+                            }
+                            return Ok(());
                         }
                     }
                     finished();
@@ -2091,6 +2159,7 @@ mod platform {
             wv: &ICoreWebView2,
             window_id: WindowId,
             tab_id: TabId,
+            nav: Arc<PageNavFlags>,
             classify: Box<dyn Fn() -> Option<DownloadClassification> + 'static>,
         ) {
             let Ok(wv4) = wv.cast::<ICoreWebView2_4>() else {
@@ -2103,6 +2172,7 @@ mod platform {
                         let Some(args) = args else {
                             return Ok(());
                         };
+                        nav.became_download();
                         // Never let WebView2 show Edge's default download UI or auto-open files.
                         let _ = args.SetHandled(true);
 
@@ -2662,6 +2732,52 @@ pub use platform::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_navigation_never_shows_the_error_page() {
+        let nav = PageNavFlags::default();
+        // Waking a tab: the "New Tab" text is cancelled by the site's load,
+        // whichever of the two events comes first.
+        nav.started(1, "data:text/html;charset=utf-8;base64,PGgxPg==");
+        assert!(!nav.completed(1, false, true));
+        nav.started(2, "https://example.com/");
+        assert!(!nav.completed(1, false, true));
+        assert!(nav.is_loading() && !nav.take_failed());
+        assert!(nav.completed(2, true, false));
+        assert!(!nav.is_loading() && !nav.take_failed());
+
+        // A real failure of the newest load still counts, once.
+        nav.started(3, "https://nope.invalid/");
+        assert!(!nav.completed(3, false, true));
+        assert!(!nav.take_failed(), "a download may still claim it");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(nav.take_failed() && !nav.take_failed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_download_is_not_a_failed_page_in_either_event_order() {
+        for download_first in [true, false] {
+            let nav = PageNavFlags::default();
+            nav.started(1, "https://example.com/a.zip");
+            if download_first {
+                nav.became_download();
+            }
+            assert!(!nav.completed(1, false, true));
+            if !download_first {
+                nav.became_download();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            assert!(!nav.take_failed() && !nav.is_loading());
+
+            // The next load on the same tab can fail as usual.
+            nav.started(2, "https://nope.invalid/");
+            assert!(!nav.completed(2, false, true));
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            assert!(nav.take_failed());
+        }
+    }
 
     fn phys(r: Rect) -> (i32, i32, i32, i32) {
         let p = r.position.to_physical::<i32>(1.0);
