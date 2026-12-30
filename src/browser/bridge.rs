@@ -8840,4 +8840,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         hub.end_turn(conv, 1);
     }
+
+    // ---- Second adversarial review proofs (05-06) ----
+
+    #[test]
+    fn adversarial2_invalid_or_readonly_mutating_calls_evict_audit_trail() {
+        let (fake, state, hub, conv) = direct_fake(vec![bt(105, TabOwner::Agent(1), false)]);
+        let dir = std::env::temp_dir().join(format!("lume-adv2-audit-{}", Uuid::new_v4()));
+        let log = Arc::new(AuditLog::open(dir.join("audit.jsonl")).unwrap());
+        hub.set_audit_log(Some(log.clone()));
+        let windows: Arc<dyn BridgeWindows> = fake.clone();
+        let limiter = Arc::new(CreateLimiter::default());
+        let live: LiveSessions = Arc::new(Mutex::new(std::collections::HashSet::from([1u64])));
+        let launched = SessionKind::Launched { session: 1 };
+
+        // 1. Perform one real `click` that lands in audit.jsonl.
+        let v = dispatch_req(
+            &windows,
+            &limiter,
+            &live,
+            &hub,
+            launched,
+            json!({"id": 1, "tool": "click", "args": {"tab": 105, "ref": "e1"}}),
+            None,
+            1,
+        );
+        assert!(v.get("error").is_none(), "{v}");
+        assert!(!state.evals.lock().unwrap().is_empty());
+
+        // 2. Even in read-only mode (or via an external session), flooding 205 invalid
+        //    `click` calls (missing `ref`, failing instantly with `invalid_params`) writes
+        //    205 records into `audit.jsonl` and evicts the real `click` from recent(200).
+        hub.set_read_only(conv, true);
+        for i in 0..205u64 {
+            let _ = dispatch_req(
+                &windows,
+                &limiter,
+                &live,
+                &hub,
+                launched,
+                json!({"id": i + 10, "tool": "click"}),
+                None,
+                1,
+            );
+        }
+
+        let recent = log.recent(200).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            recent.iter().any(|e| e.action == "click" && e.outcome == "ok"),
+            "real `click` (outcome=ok) was evicted from recent(200) by 205 invalid/read-only click flood calls"
+        );
+        hub.end_turn(conv, 1);
+    }
 }

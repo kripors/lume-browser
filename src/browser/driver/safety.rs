@@ -2181,4 +2181,336 @@ console.log('GUARD_AND_TOCTOU_OK');
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("GUARD_AND_TOCTOU_OK"));
     }
+
+    // ---- Second adversarial review proofs (05-06) ----
+
+    #[test]
+    fn adversarial2_capture_guard_misses_pointerdown_and_iframe_shift() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.ownerDocument = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 100, y: 100, width: 100, height: 40 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() {}
+  contains(o) { return o === this; }
+  closest() { return null; }
+  addEventListener() {}
+}
+let hitStack = [];
+const doc = {
+  nodeType: 9, baseURI: 'https://shop.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return hitStack; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const nextBtn = body.appendChild(new El('button', { type: 'button' }, 'Next'));
+const payBtn = body.appendChild(new El('button', { type: 'button' }, 'Pay $500'));
+const captureListeners = {};
+class FakeEvent {
+  constructor(type, target, opts = {}) {
+    this.type = type; this.target = target; this.isTrusted = true;
+    this.clientX = opts.clientX !== undefined ? opts.clientX : 150;
+    this.clientY = opts.clientY !== undefined ? opts.clientY : 120;
+    this.defaultPrevented = false; this.stopped = false;
+  }
+  composedPath() { return [this.target, body, doc, win]; }
+  preventDefault() { this.defaultPrevented = true; }
+  stopImmediatePropagation() { this.stopped = true; }
+}
+const win = {
+  document: doc, location: { href: 'https://shop.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL, Date, Math, Number,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  Event: FakeEvent,
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  addEventListener(type, fn, capture) { if (capture) (captureListeners[type] ||= []).push(fn); },
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win; win.top = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const nextRef = snap.value.nodes.find(n => n.role === 'button' && n.name === 'Next').ref_id;
+const nextFacts = drv.actionFacts(nextRef).value;
+hitStack = [nextBtn];
+if (!drv.prepareTrusted(nextRef, nextFacts).ok) throw new Error('prepareTrusted failed');
+
+const fire = (ev) => { for (const fn of (captureListeners[ev.type] || [])) fn(ev); return ev; };
+
+// 1) pointerdown fires before mousedown on real clicks, yet GUARD_EVENTS omits pointerdown.
+const ptrDown = fire(new FakeEvent('pointerdown', payBtn, { clientX: 150, clientY: 120 }));
+// 2) If a frame/page shifts by 10 px after prepareTrusted, clientY shifts from 120 -> 130 (> 2 px)
+//    and the guard silently lets mousedown/click hit payBtn unblocked.
+const shiftedClick = fire(new FakeEvent('click', payBtn, { clientX: 150, clientY: 130 }));
+if (!ptrDown.defaultPrevented || !ptrDown.stopped) {
+  throw new Error('VULN: capture guard missed trusted pointerdown on swapped payBtn');
+}
+if (!shiftedClick.defaultPrevented || !shiftedClick.stopped) {
+  throw new Error('VULN: capture guard bypassed by >2px coordinate shift onto payBtn');
+}
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "capture guard bypassed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn adversarial2_false_refusal_checkbox_inside_label_and_contenteditable_with_link() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.value = attrs.value || ''; this.type = attrs.type || '';
+    this.isContentEditable = attrs.contenteditable === 'true';
+    this.ownerDocument = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 140, height: 30 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() { this.ownerDocument.activeElement = this; }
+  contains(o) { return o === this || this.children.some(c => c.contains(o)); }
+  closest(sel) {
+    if (sel.includes('contenteditable') && this.isContentEditable) return this;
+    return this.parentElement ? this.parentElement.closest(sel) : null;
+  }
+  querySelector(sel) {
+    if (sel.includes('input')) return this.children.find(c => c.tagName === 'INPUT') || null;
+    return null;
+  }
+  dispatchEvent() { return true; }
+  addEventListener() {}
+}
+let hitStack = [];
+const doc = {
+  nodeType: 9, baseURI: 'https://app.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return hitStack; },
+  createRange() { return { selectNodeContents() {} }; },
+  execCommand(cmd, _, val) { if (cmd === 'insertText' && this.activeElement) this.activeElement.textContent = val; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+// 1) Ordinary <label><input type="checkbox"> Remember me</label>
+const lbl = body.appendChild(new El('label', { tabindex: '0' }, 'Remember me'));
+const cb = lbl.appendChild(new El('input', { type: 'checkbox' }));
+lbl.control = cb;
+// 2) Ordinary contenteditable editor containing a link at its centre
+const editor = body.appendChild(new El('div', { contenteditable: 'true', role: 'textbox', 'aria-label': 'Notes' }, 'See link'));
+const link = editor.appendChild(new El('a', { href: 'https://example.com' }, 'link'));
+
+const win = {
+  document: doc, location: { href: 'https://app.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL, Date, Math, Number,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  MouseEvent: class { constructor(t) { this.type = t; } },
+  PointerEvent: class { constructor(t) { this.type = t; } },
+  Event: class { constructor(t) { this.type = t; } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+  addEventListener() {},
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win; win.top = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const lblRef = snap.value.nodes.find(n => n.role === 'generic' && n.name === 'Remember me').ref_id;
+const edRef = snap.value.nodes.find(n => n.role === 'textbox' && n.name === 'Notes').ref_id;
+
+// Clicking the label when centre hits its own checkbox child must NOT fail with action_changed.
+hitStack = [cb, lbl];
+const rLbl = drv.click(lblRef, drv.actionFacts(lblRef).value);
+if (!rLbl.ok) throw new Error('FALSE REFUSAL on <label><input type="checkbox">: ' + JSON.stringify(rLbl));
+
+// Typing in contenteditable when centre hits a child <a> must NOT fail with action_changed.
+hitStack = [link, editor];
+const rEd = drv.fill(edRef, 'Updated notes', drv.actionFacts(edRef).value);
+if (!rEd.ok) throw new Error('FALSE REFUSAL on contenteditable with <a>: ' + JSON.stringify(rEd));
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "false refusal on ordinary label/contenteditable:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn adversarial2_false_refusal_search_box_dropdown_and_placeholder_on_focus() {
+        let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+class El {
+  constructor(tag, attrs = {}, text = '') {
+    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = {};
+    this.children = []; this.parentElement = null; this.parentNode = null;
+    this.isConnected = true; this.textContent = text; this.innerText = text;
+    this.value = attrs.value || ''; this.type = attrs.type || '';
+    this.ownerDocument = null; this.onfocus = null;
+    for (const [k, v] of Object.entries(attrs)) this.attrs[k] = String(v);
+  }
+  appendChild(c) { c.parentElement = this; c.parentNode = this; c.ownerDocument = this.ownerDocument; this.children.push(c); return c; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getRootNode() { return this.ownerDocument; }
+  getBoundingClientRect() { return { x: 10, y: 10, width: 200, height: 32 }; }
+  getClientRects() { return [this.getBoundingClientRect()]; }
+  scrollIntoView() {}
+  focus() { this.ownerDocument.activeElement = this; if (this.onfocus) this.onfocus(); }
+  contains(o) { return o === this; }
+  closest() { return null; }
+  dispatchEvent() { return true; }
+  addEventListener() {}
+}
+let hitStack = [];
+const doc = {
+  nodeType: 9, baseURI: 'https://search.example/', activeElement: null,
+  body: null, documentElement: null,
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; },
+  elementsFromPoint() { return hitStack; },
+};
+const body = new El('body'); body.ownerDocument = doc; doc.body = body; doc.documentElement = body;
+const search = body.appendChild(new El('input', { type: 'search', placeholder: 'Search' }));
+search.placeholder = 'Search';
+// Ordinary UX: focusing a search box updates its placeholder hint (no aria-label).
+search.onfocus = () => {
+  search.setAttribute('placeholder', 'Type to search...');
+  search.placeholder = 'Type to search...';
+};
+const win = {
+  document: doc, location: { href: 'https://search.example/' },
+  innerWidth: 1024, innerHeight: 768,
+  Map, Set, WeakSet, String, Array, Object, URL, Date, Math, Number,
+  MutationObserver: class { observe() {} },
+  Element: { prototype: { getBoundingClientRect: El.prototype.getBoundingClientRect } },
+  HTMLElement: { prototype: { click() {}, focus: El.prototype.focus } },
+  HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} },
+  Document: { prototype: { elementsFromPoint: doc.elementsFromPoint } },
+  Event: class { constructor(t) { this.type = t; } },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  addEventListener() {},
+};
+Object.defineProperty(win.HTMLInputElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+Object.defineProperty(win.HTMLTextAreaElement.prototype, 'value', { set(v) { this.value = v; }, get() { return this.value; } });
+doc.defaultView = win; win.window = win; win.top = win;
+vm.runInNewContext(src, win);
+const drv = win.__lume_page_driver;
+const snap = drv.snapshot();
+const searchRef = snap.value.nodes.find(n => n.role === 'searchbox').ref_id;
+hitStack = [search];
+const r = drv.fill(searchRef, 'rust', drv.actionFacts(searchRef).value);
+if (!r.ok) throw new Error('FALSE REFUSAL on search box that updates placeholder on focus: ' + JSON.stringify(r));
+"#;
+        let prelude =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/browser/driver/prelude.js");
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .arg(&prelude)
+            .output()
+            .expect("node must be available");
+        assert!(
+            out.status.success(),
+            "false refusal on search box focus:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn adversarial2_joined_names_exceed_plain_label_tokens_bypass() {
+        // Joining visible text ("Pay") + aria-label ("Continue to next step") produces 5 tokens,
+        // exceeding PLAIN_LABEL_TOKENS (4) so is_button_like returns false on a <div> button.
+        let div_btn = ActionFacts {
+            tag: "div".into(),
+            role: "generic".into(),
+            name: "Pay Continue to next step".into(),
+            visible_name: "Pay".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_click(&div_btn),
+            Some(ActionClass::Pay),
+            "joining aria-label with visible text must not push a <div> Pay button past PLAIN_LABEL_TOKENS"
+        );
+    }
+
+    #[test]
+    fn adversarial2_fill_on_contenteditable_role_button_bypasses_gate() {
+        // `classify_fill` checks tag == "button" but not role == "button", so `type`
+        // can overwrite a contenteditable role="button" from "Pay $500" to "Next" with no gate.
+        let ce_btn = ActionFacts {
+            tag: "div".into(),
+            role: "button".into(),
+            name: "Pay $500".into(),
+            visible_name: "Pay $500".into(),
+            multiline: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_fill(&ce_btn, "Next", false),
+            Some(ActionClass::Pay),
+            "type on a contenteditable role=\"button\" must classify like a click on it"
+        );
+    }
 }
