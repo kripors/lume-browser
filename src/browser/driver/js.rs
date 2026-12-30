@@ -132,7 +132,7 @@ pub enum BridgeAccess {
 /// window.rs. `OpenBackground`/`CloseTab` are the release bridge path
 /// (ungated); `Open`/`Activate`/`SetZoom` are debug-harness only and
 /// stay cfg-gated on the variants.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum TabCmd {
     OpenBackground {
         owner_session: u64,
