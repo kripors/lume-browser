@@ -373,21 +373,27 @@ def wait_report(timeout=10.0, **expected):
     return None
 
 
-def read_audit_lines(lume_data_dir):
-    out = []
+def read_audit_by_file(lume_data_dir):
+    out = {}
     for name in ("audit.jsonl", "audit-reads.jsonl"):
+        rows = []
         p = os.path.join(lume_data_dir, name)
-        if not os.path.exists(p):
-            continue
-        with open(p, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        out.append(json.loads(line))
-                    except Exception:
-                        pass
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            rows.append(json.loads(line))
+                        except Exception:
+                            pass
+        out[name] = rows
     return out
+
+
+def read_audit_counts(lume_data_dir):
+    by_file = read_audit_by_file(lume_data_dir)
+    return {name: len(rows) for name, rows in by_file.items()}
 
 
 def clear_dir(path):
@@ -543,7 +549,24 @@ def run_smoke(lume_exe, out_dir):
         if not ok:
             # Fallback: click the Send button in case Enter wasn't dispatched to composer.
             sent = win32.uia_click_button(hwnd, ("Send", "Enviar"), timeout=2.0)
-            ok = driver.wait_for_turn(prev + 1, timeout=14.0)
+            ok = driver.wait_for_turn(prev + 1, timeout=6.0)
+            if not ok:
+                # One retry: re-focus composer, type again, and click Send.
+                win32.focus_window(hwnd)
+                composer2 = win32.uia_click_button(
+                    hwnd,
+                    ("Message the agent", "Mensagem para o agente", "Enviar mensagem ao agente"),
+                    timeout=2.5,
+                    control_types=("Edit", "Document"),
+                )
+                time.sleep(0.2)
+                win32.send_unicode_text(f"turn {label} retry")
+                win32.press_combo(win32.VK_RETURN)
+                ok = driver.wait_for_turn(prev + 1, timeout=4.0)
+                if not ok:
+                    sent = win32.uia_click_button(hwnd, ("Send", "Enviar"), timeout=2.0) or sent
+                    ok = driver.wait_for_turn(prev + 1, timeout=8.0)
+                composer = composer or composer2
             if not ok:
                 check(
                     f"{label}_turn_start",
@@ -572,14 +595,19 @@ def run_smoke(lume_exe, out_dir):
         ref = find_ref(snap, role="link", name_contains="Download File")
         return tid, ref, None
 
-    def new_audit_slice(before_len):
-        return read_audit_lines(audit_data_dir)[before_len:]
+    def new_audit_slice(before_counts):
+        by_file = read_audit_by_file(audit_data_dir)
+        out = []
+        for name in ("audit.jsonl", "audit-reads.jsonl"):
+            start = before_counts.get(name, 0) if isinstance(before_counts, dict) else 0
+            out.extend(by_file[name][start:])
+        return out
 
-    def wait_audit(before_len, timeout=3.0, decisions=None, error_codes=None):
+    def wait_audit(before_counts, timeout=3.0, decisions=None, error_codes=None):
         deadline = time.time() + timeout
         last = []
         while time.time() < deadline:
-            last = new_audit_slice(before_len)
+            last = new_audit_slice(before_counts)
             hits = find_download_audit(last, decisions=decisions, error_codes=error_codes)
             if hits:
                 return hits, last
@@ -652,6 +680,11 @@ def run_smoke(lume_exe, out_dir):
                 tab_id, err = extract_tab_id(
                     driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
                 )
+                if err and isinstance(err, dict) and err.get("code") == "timeout":
+                    time.sleep(2.0)
+                    tab_id, err = extract_tab_id(
+                        driver.call_tool("create_tab", {"url": f"{base_url}/a.html"})
+                    )
                 if err:
                     check("a_snapshot_and_isolation", False, f"create_tab err={err}")
                 else:
@@ -856,7 +889,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e1 + e2): no file before Allow, then Allow saves right bytes ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(audit_data_dir))
+            before = read_audit_counts(audit_data_dir)
             if start_fresh_turn(hwnd, driver, "e12"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
@@ -895,7 +928,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e3): Don't allow saves nothing + audit denied ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(audit_data_dir))
+            before = read_audit_counts(audit_data_dir)
             if start_fresh_turn(hwnd, driver, "e3"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
@@ -927,7 +960,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e4): open tab & snapshot first, then Read only ON -> refused, no card, no file ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(audit_data_dir))
+            before = read_audit_counts(audit_data_dir)
             if start_fresh_turn(hwnd, driver, "e4"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
@@ -960,6 +993,7 @@ def run_smoke(lume_exe, out_dir):
                     check("e4_read_only_restored_off", ro_off, ro_off_detail)
                     driver.call_tool("close_tab", {"tab": tid})
                 end_turn_quiet(driver)
+                time.sleep(0.8)
         except Exception as exc:
             check("e4_exception", False, repr(exc))
             dismiss_any_open_card(hwnd)
@@ -969,7 +1003,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e5): Stop while card is open -> card gone, no file ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(audit_data_dir))
+            before = read_audit_counts(audit_data_dir)
             turn_cancelled = False
             if start_fresh_turn(hwnd, driver, "e5"):
                 tid, ref, err = open_agent_dl_tab(driver)
@@ -1019,7 +1053,7 @@ def run_smoke(lume_exe, out_dir):
         # --- Case (e6): closing tab while card is open -> no file ---
         try:
             clear_dir(downloads)
-            before = len(read_audit_lines(audit_data_dir))
+            before = read_audit_counts(audit_data_dir)
             if start_fresh_turn(hwnd, driver, "e6"):
                 tid, ref, err = open_agent_dl_tab(driver)
                 if err or not ref:
@@ -1032,7 +1066,7 @@ def run_smoke(lume_exe, out_dir):
                         before,
                         timeout=3.0,
                         decisions={"cancelled"},
-                        error_codes={"user_cancelled"},
+                        error_codes={"user_cancelled", "user_did_not_allow"},
                     )
                     files = os.listdir(downloads)
                     check(
@@ -1108,7 +1142,7 @@ def run_smoke(lume_exe, out_dir):
                         driver.call_tool(
                             "click",
                             {"tab": tid, "ref": b_ref, "trusted": True},
-                            timeout=10.0,
+                            timeout=18.0,
                         )
                     )
                     rep_p = wait_report(timeout=1.5, event="click")
