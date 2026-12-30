@@ -1081,6 +1081,8 @@ struct State {
     /// Last blocker state sent to the toolbar; `None` sends it again.
     #[cfg(target_os = "macos")]
     blocker_sent: Option<Option<bool>>,
+    #[cfg(target_os = "macos")]
+    downloads_sent: Option<super::downloads::Summary>,
     window_id: String,
     writer_tx: Option<std::sync::mpsc::Sender<SessionSnapshot>>,
     debouncer: Debouncer,
@@ -1584,6 +1586,8 @@ impl Shared {
             private_store: make_private_store(kind),
             #[cfg(target_os = "macos")]
             blocker_sent: None,
+            #[cfg(target_os = "macos")]
+            downloads_sent: None,
             window_id: uuid::Uuid::new_v4().to_string(),
             writer_tx,
             debouncer: Debouncer::new(Duration::from_secs(1)),
@@ -2709,6 +2713,9 @@ impl Shared {
                 // No with_background_color: on macOS wry then turns off WebKit's own
                 // white canvas, and unstyled pages go black-on-dark in dark mode.
                 .with_navigation_handler(|url| page_may_load(&url))
+                // Never called: `downloads::install` takes over. Without it
+                // wry cancels instead of downloading.
+                .with_download_started_handler(|_, _| false)
                 .with_new_window_req_handler(move |url, features| {
                     linked.open_linked_tab(id, &url, features)
                 })
@@ -2759,6 +2766,7 @@ impl Shared {
                 install_driver_world(&view);
             }
             super::context_menu::install(&view.webview());
+            super::downloads::install(&view.webview());
             super::adblock::install(&view.webview());
             suppress_page_focus(&view.webview(), self.active_id() != Some(id));
             // Popup blocker: window.open needs a click or key press.
@@ -4953,6 +4961,113 @@ impl Shared {
         Some(id)
     }
 
+    /// Say who asked for new downloads in this window's tabs and keep the
+    /// toolbar button current.
+    #[cfg(target_os = "macos")]
+    fn run_downloads(&self) {
+        use super::downloads;
+        for wv in downloads::unclaimed() {
+            let Some(id) = self.tab_of_view(objc2::rc::Retained::into_super(wv.clone())) else {
+                // Another window's tab, or one already closed.
+                continue;
+            };
+            let origin = {
+                let state = self.0.lock().unwrap();
+                let agent_tab = state.model.get(id).is_none_or(|t| !t.owner.is_user());
+                // The agent acted here after the user last did: treat what
+                // the page does now as the agent's doing.
+                let agent_last = state
+                    .pages
+                    .get(&id)
+                    .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
+                downloads::Origin {
+                    private: state.kind == WindowKind::Private,
+                    agent: agent_tab || agent_last,
+                }
+            };
+            downloads::claim(&wv, origin);
+            self.settle_after_download(id);
+        }
+        downloads::decide_ready();
+        let now = {
+            let mut state = self.0.lock().unwrap();
+            let now = downloads::summary(state.kind == WindowKind::Private);
+            if state.downloads_sent == Some(now) {
+                return;
+            }
+            state.downloads_sent = Some(now);
+            now
+        };
+        self.emit(&ChromeEvent::DownloadsState {
+            any: now.any,
+            running: now.running,
+            progress: now.progress,
+        });
+    }
+
+    /// A load that became a download never commits. Without this the tab
+    /// would report a failed page, or stay blank if a link opened it.
+    #[cfg(target_os = "macos")]
+    fn settle_after_download(&self, id: TabId) {
+        use wry::WebViewExtMacOS;
+        let (shown, title, back, forward, opener) = {
+            let state = self.0.lock().unwrap();
+            let Some(page) = state.pages.get(&id) else {
+                return;
+            };
+            if page.committed || page.showing_error {
+                return;
+            }
+            let Some(view) = page.view.as_ref() else {
+                return;
+            };
+            let wv = view.webview();
+            let shown = unsafe { wv.backForwardList().currentItem() }
+                .and_then(|item| unsafe { item.URL() }.absoluteString())
+                .map(|s| s.to_string())
+                .filter(|u| u != "about:blank")
+                .unwrap_or_default();
+            (
+                shown,
+                unsafe { wv.title() }.map_or_else(String::new, |t| t.to_string()),
+                view.can_go_back().unwrap_or(false),
+                view.can_go_forward().unwrap_or(false),
+                page.opener,
+            )
+        };
+        if shown.is_empty()
+            && let Some(opener) = opener
+        {
+            if self.active_id() == Some(id) && self.tab(opener) {
+                self.activate_tab(opener);
+            }
+            self.close_tab(id);
+            return;
+        }
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(tab) = state.model.get_mut(id) {
+                tab.loading = false;
+                tab.secure = is_secure(&shown);
+                tab.url = shown;
+                tab.title = title;
+                tab.can_go_back = back;
+                tab.can_go_forward = forward;
+            }
+            if let Some(page) = state.pages.get_mut(&id) {
+                page.load_started = None;
+                page.committed = true;
+            }
+            state.driver_shared.note_load_failed(id);
+        }
+        self.emit_tabs();
+        if self.active_id() == Some(id) {
+            self.emit_active();
+            self.emit(&ChromeEvent::ProgressChanged { progress: None });
+        }
+        self.mark_dirty();
+    }
+
     /// Tell the toolbar when the blocker state of the active tab changed.
     #[cfg(target_os = "macos")]
     fn emit_blocker_state(&self) {
@@ -5620,7 +5735,11 @@ impl Shared {
                 self.emit(&ChromeEvent::LayoutChanged { side });
                 #[cfg(target_os = "macos")]
                 {
-                    self.0.lock().unwrap().blocker_sent = None;
+                    {
+                        let mut state = self.0.lock().unwrap();
+                        state.blocker_sent = None;
+                        state.downloads_sent = None;
+                    }
                     self.emit_blocker_state();
                     self.emit_extensions(super::extensions::buttons());
                 }
@@ -5701,8 +5820,26 @@ impl Shared {
                     );
                 }
             }
+            #[cfg(target_os = "macos")]
+            ChromeCommand::DownloadsMenu { rect } => {
+                use wry::WebViewExtMacOS;
+                let (toolbar, side, private) = {
+                    let state = self.0.lock().unwrap();
+                    (
+                        state.chrome.as_ref().map(|c| c.webview()),
+                        state.effective_layout() == TabLayout::Side,
+                        state.kind == WindowKind::Private,
+                    )
+                };
+                if let Some(toolbar) = toolbar {
+                    let toolbar = objc2::rc::Retained::into_super(toolbar);
+                    super::downloads::show_menu(toolbar, rect, side, private);
+                }
+            }
             #[cfg(not(target_os = "macos"))]
-            ChromeCommand::ExtensionClicked { .. } | ChromeCommand::ExtensionsMenu { .. } => {}
+            ChromeCommand::ExtensionClicked { .. }
+            | ChromeCommand::ExtensionsMenu { .. }
+            | ChromeCommand::DownloadsMenu { .. } => {}
             ChromeCommand::ToggleBlocker =>
             {
                 #[cfg(target_os = "macos")]
@@ -6279,7 +6416,10 @@ impl Shared {
         self.poll_audit_log();
         self.park_due_agent_tabs();
         #[cfg(target_os = "macos")]
-        self.close_page_closed_tabs();
+        {
+            self.close_page_closed_tabs();
+            self.run_downloads();
+        }
         self.run_driver_commands();
         #[cfg(debug_assertions)]
         if super::driver::harness::harness_enabled() && !self.0.lock().unwrap().harness_started {

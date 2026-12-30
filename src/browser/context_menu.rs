@@ -124,11 +124,6 @@ fn arrange(webview: &WKWebView, menu: &NSMenu) {
                     );
                 }
             }
-            // shortcut: Lume has no downloads yet and these would do nothing;
-            // keep them once it does (Phase 6).
-            "WKMenuItemIdentifierDownloadLinkedFile"
-            | "WKMenuItemIdentifierDownloadImage"
-            | "WKMenuItemIdentifierDownloadMedia" => menu.removeItem(&item),
             "WKMenuItemIdentifierOpenImageInNewWindow" => {
                 item.setTitle(&NSString::from_str(tr("Open Image in New Tab")));
             }

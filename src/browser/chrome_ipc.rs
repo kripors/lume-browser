@@ -56,6 +56,10 @@ pub enum ChromeCommand {
     ExtensionsMenu {
         rect: [f64; 4],
     },
+    /// Downloads button click: show the recent downloads.
+    DownloadsMenu {
+        rect: [f64; 4],
+    },
     /// Drag the window from empty space in the tab strip or toolbar.
     DragWindow,
     /// Double-click on empty space in the tab strip or toolbar.
@@ -164,6 +168,12 @@ pub enum ChromeEvent {
     /// here, or the lists are not loaded yet.
     BlockerState {
         on: Option<bool>,
+    },
+    /// Downloads button: hidden until `any`; a bar while one runs.
+    DownloadsState {
+        any: bool,
+        running: usize,
+        progress: Option<f64>,
     },
     /// Buttons of the extensions that are on.
     #[cfg(target_os = "macos")]

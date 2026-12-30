@@ -309,6 +309,8 @@ fn main() -> Result<()> {
             // revokes its conversation), the bridge (socket +
             // external.json removal), then the runtime.
             windows.clear();
+            #[cfg(target_os = "macos")]
+            browser::downloads::shutdown();
             bridge_server = None;
             // Bounded: a task that waits for this thread must not hang the quit.
             if let Some(runtime) = acp_runtime.take() {
@@ -562,6 +564,11 @@ fn main() -> Result<()> {
                         continue;
                     }
                     #[cfg(target_os = "macos")]
+                    if let Some(what) = ev.id.0.strip_prefix(browser::downloads::MENU_PREFIX) {
+                        browser::downloads::menu_action(what);
+                        continue;
+                    }
+                    #[cfg(target_os = "macos")]
                     if let Some(id) = ev.id.0.strip_prefix(MENU_EXTENSION_PREFIX) {
                         use browser::extensions;
                         let Some((id, name)) = extensions::KNOWN.iter().find(|k| k.0 == id) else {
@@ -652,6 +659,10 @@ fn main() -> Result<()> {
                     } else {
                         idx += 1;
                     }
+                }
+                #[cfg(target_os = "macos")]
+                if !windows.iter().any(|w| w.is_private()) {
+                    browser::downloads::forget_private();
                 }
                 if windows.is_empty() {
                     *control_flow = ControlFlow::Exit;

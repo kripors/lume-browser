@@ -22,6 +22,7 @@ const externalPill = $("external-pill");
 const chatBtn = $("chat-btn");
 const blockerBtn = $("blocker-btn");
 const extensionsBtn = $("extensions-btn");
+const downloadsBtn = $("downloads-btn");
 const summarizeBtn = $("summarize-btn");
 const summarizeReason = $("summarize-reason");
 const chatReason = $("chat-reason");
@@ -446,6 +447,20 @@ window.__lume_receive = (event) => {
       panelWaiting = !!event.waiting;
       applyPanelWaiting();
       break;
+    case "downloads_state": {
+      const percent = event.progress == null ? null : Math.floor(event.progress * 100);
+      const text = !event.running ? tr("Downloads")
+        : percent == null ? tr("Downloading")
+        : tr("Downloading: {percent}%", { percent });
+      downloadsBtn.hidden = !event.any;
+      downloadsBtn.title = text;
+      downloadsBtn.setAttribute("aria-label", text);
+      const bar = $("downloads-bar");
+      bar.hidden = !event.running;
+      // No size known: a full bar says "busy" without inventing a number.
+      bar.firstElementChild.style.width = `${percent == null ? 100 : percent}%`;
+      break;
+    }
     case "extensions_changed":
       renderExtensions(event.items);
       break;
@@ -546,7 +561,7 @@ if (summarizeBtn) {
   });
 }
 // The address bar keeps its focus, so closing the panel or switching layout can stay there.
-for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn]) {
+for (const btn of [layoutBtn, chatBtn, summarizeBtn, blockerBtn, extensionsBtn, downloadsBtn]) {
   if (btn) btn.addEventListener("mousedown", (e) => e.preventDefault());
 }
 if (layoutBtn) layoutBtn.addEventListener("click", () => send({ type: "toggle_tab_layout" }));
@@ -554,6 +569,10 @@ extensionsBtn.addEventListener("click", () => {
   if (extensionsBtn.getAttribute("aria-disabled") === "true") return;
   const r = extensionsBtn.getBoundingClientRect();
   send({ type: "extensions_menu", rect: [r.x, r.y, r.width, r.height] });
+});
+downloadsBtn.addEventListener("click", () => {
+  const r = downloadsBtn.getBoundingClientRect();
+  send({ type: "downloads_menu", rect: [r.x, r.y, r.width, r.height] });
 });
 blockerBtn.addEventListener("click", () => {
   if (blockerBtn.getAttribute("aria-disabled") !== "true") send({ type: "toggle_blocker" });

@@ -67,7 +67,8 @@ fn error_line(e: &DriverError) -> String {
 pub fn run_harness(driver: JsPageDriver) {
     serve_fixtures();
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
+    // Not locked: the log writes there too and would block the main thread.
+    let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let req: serde_json::Value = match serde_json::from_str(&line) {

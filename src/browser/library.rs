@@ -149,6 +149,7 @@ enum Job {
         url: String,
         reply: mpsc::Sender<Option<i64>>,
     },
+    Flush(mpsc::Sender<()>),
     Import {
         path: PathBuf,
         reply: mpsc::Sender<Result<usize>>,
@@ -190,6 +191,15 @@ enum Job {
 pub struct LibraryStore {
     tx: Option<mpsc::Sender<Job>>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// The one store of the app. It is never dropped: `flush` before quitting.
+pub fn shared() -> &'static LibraryStore {
+    static STORE: std::sync::OnceLock<LibraryStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        let dir = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
+        LibraryStore::spawn(dir.join("lume").join("library.db"))
+    })
 }
 
 impl LibraryStore {
@@ -239,6 +249,11 @@ impl LibraryStore {
         let (reply, rx) = mpsc::channel();
         self.send(make(reply));
         rx.recv().unwrap_or(default)
+    }
+
+    /// Wait until everything asked so far is in the file.
+    pub fn flush(&self) {
+        self.ask(Job::Flush, ());
     }
 
     pub fn visit(&self, url: &str, title: &str) {
@@ -469,6 +484,9 @@ fn run(conn: &Connection, job: Job) -> Result<()> {
         Job::Bookmarked { url, reply } => {
             let result = bookmarked(conn, &url)?;
             let _ = reply.send(result);
+        }
+        Job::Flush(reply) => {
+            let _ = reply.send(());
         }
         Job::Import { path, reply } => {
             let result = import_chromium(conn, &path);

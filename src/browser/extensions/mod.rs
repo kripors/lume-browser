@@ -860,8 +860,6 @@ pub fn click(id: &str, toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool)
 /// The list under the puzzle-piece button. Its items carry the same ids as
 /// the Extensions menu, so the same code answers both.
 pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool) {
-    use muda::ContextMenu;
-    let [x, y, _, h] = rect;
     // The menu runs its own event loop, so it opens after this event ends.
     let show = RcBlock::new(move || {
         let menu = muda::Menu::new();
@@ -875,22 +873,30 @@ pub fn show_menu(toolbar: Retained<WKWebView>, rect: [f64; 4], side: bool) {
             );
             let _ = menu.append(&item);
         }
-        // muda subtracts `up` from the view height; on a flipped WKWebView
-        // `frame_h - target_y` places the menu's top edge at `target_y`.
-        let frame_h = toolbar.frame().size.height;
-        let target_y = if side {
-            let ns_menu = unsafe { &*(menu.ns_menu() as *const objc2_app_kit::NSMenu) };
-            (y - ns_menu.size().height - 4.0).max(4.0)
-        } else {
-            y + h + 4.0
-        };
-        let up = frame_h - target_y;
-        let at = muda::dpi::LogicalPosition::new(x, up);
-        unsafe {
-            menu.show_context_menu_for_nsview(Retained::as_ptr(&toolbar).cast(), Some(at.into()));
-        }
+        pop_up(&menu, &toolbar, rect, side);
     });
     unsafe { NSRunLoop::mainRunLoop().performBlock(&show) };
+}
+
+/// Show `menu` under the toolbar button at `rect`, or above it in the side
+/// column, and wait until it closes.
+pub fn pop_up(menu: &muda::Menu, toolbar: &WKWebView, rect: [f64; 4], side: bool) {
+    use muda::ContextMenu;
+    let [x, y, _, h] = rect;
+    // muda subtracts `up` from the view height; on a flipped WKWebView
+    // `frame_h - target_y` places the menu's top edge at `target_y`.
+    let frame_h = toolbar.frame().size.height;
+    let target_y = if side {
+        let ns_menu = unsafe { &*(menu.ns_menu() as *const objc2_app_kit::NSMenu) };
+        (y - ns_menu.size().height - 4.0).max(4.0)
+    } else {
+        y + h + 4.0
+    };
+    let up = frame_h - target_y;
+    let at = muda::dpi::LogicalPosition::new(x, up);
+    unsafe {
+        menu.show_context_menu_for_nsview(std::ptr::from_ref(toolbar).cast(), Some(at.into()));
+    }
 }
 
 // ---- files ----
