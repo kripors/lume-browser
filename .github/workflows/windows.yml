@@ -100,10 +100,26 @@ jobs:
             Send '^l' 1; Write-Host "after ctrl+l $([D]::Dump($p.Id))"; Send 'https://example.com' 1; Shot "12b-typed-$i"; Send '{ENTER}' 6; Shot "12c-private-$i"
             Send '^w' 5; $np = ([regex]::Matches([D]::Dump($p.Id), 'Private;')).Count; Write-Host "$(if ($np -eq 0) {'PASS'} else {'FAIL'}) private window closed: $np left"; Write-Host "after ctrl+w $([D]::Dump($p.Id))"; Shot "13-private-closed-$i"
           }
-          Get-ChildItem "$env:LOCALAPPDATA/lume" | Select-Object Name
+          function PrivDirs { @(Get-ChildItem "$env:LOCALAPPDATA/lume" -Directory -Filter 'private-*' -ErrorAction SilentlyContinue) }
+          foreach ($t in 0..14) {
+            $d = PrivDirs; Write-Host "t=$($t*4)s private dirs=$($d.Count)"
+            if ($d.Count -eq 0) { break }
+            foreach ($x in $d) {
+              $files = @(Get-ChildItem $x.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)
+              $hits = @($files | Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'example\.com' -Quiet -ErrorAction SilentlyContinue })
+              $holders = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object { $_.CommandLine -like "*$($x.Name)*" })
+              Write-Host "  $($x.Name) files=$($files.Count) mention-site=$($hits.Count) processes=$($holders.Count)"
+              $hits | Select-Object -First 5 | ForEach-Object { Write-Host "    hit $($_.FullName)" }
+            }
+            Start-Sleep 4
+          }
+          Write-Host "$(if ((PrivDirs).Count -eq 0) {'PASS'} else {'FAIL'}) private folders erased while Lume runs"
+          Send '^+n' 9; Send '^l' 1; Send 'https://example.com' 1; Send '{ENTER}' 5; Send '^w' 1
           [void](Get-Process -Id $p.Id).CloseMainWindow(); Start-Sleep 5
+          Write-Host "after quit private dirs=$((PrivDirs).Count)"
           Write-Host "exited=$($p.HasExited) code=$($p.ExitCode) leftover=$((Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count)"
           Run; Start-Sleep 5; Shot '14-reopened'
+          Write-Host "$(if ((PrivDirs).Count -eq 0) {'PASS'} else {'FAIL'}) no private folder after reopening"
           Send '^1' 8; Shot '15-first-tab'; Send '^2' 8; Shot '16-second-tab'
           Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 3 -ErrorAction SilentlyContinue | Format-List Message
       - uses: actions/upload-artifact@v4
