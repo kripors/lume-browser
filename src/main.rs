@@ -757,6 +757,7 @@ fn main() -> Result<()> {
             Event::MainEventsCleared => {
                 #[cfg(windows)]
                 {
+                    browser::windows::run_deferred();
                     browser::windows::run_pending_popups(&menu);
                     BrowserWindow::poll_folder_pickers();
                     for (wid, action) in browser::windows::drain_shortcut_actions() {

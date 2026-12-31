@@ -1707,6 +1707,16 @@ pub(crate) fn wake_loop() {
     }
 }
 
+/// WebView2 runs no other handler or completion while one of its handlers
+/// is on the stack, so a webview created from inside one never finishes and
+/// the window stops answering. Windows runs `f` on the main loop instead.
+fn on_main_loop(f: impl FnOnce() + 'static) {
+    #[cfg(windows)]
+    super::windows::defer(f);
+    #[cfg(not(windows))]
+    f();
+}
+
 fn settings_file_path() -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|d| d.join("lume").join("settings.json"))
 }
@@ -4433,7 +4443,9 @@ impl Shared {
                     }
                 })
                 .with_ipc_handler(move |request: Request<String>| {
-                    ipc.on_page_message(id, request.body());
+                    let ipc = ipc.clone();
+                    let body = request.into_body();
+                    on_main_loop(move || ipc.on_page_message(id, &body));
                 }),
             window,
             bounds,
@@ -4465,7 +4477,10 @@ impl Shared {
                 id,
                 nav_flags.clone(),
                 block_autoplay,
-                Box::new(move || finished.on_finished(id)),
+                Box::new(move || {
+                    let finished = finished.clone();
+                    on_main_loop(move || finished.on_finished(id));
+                }),
             );
             let weak_dl = Arc::downgrade(&self.0);
             super::downloads::install(
@@ -4982,7 +4997,8 @@ impl Shared {
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_ipc_handler(move |request: Request<String>| {
                 if let Some(cmd) = pages_ipc::parse_command(request.body()) {
-                    ipc.handle_page_command(id, cmd);
+                    let ipc = ipc.clone();
+                    on_main_loop(move || ipc.handle_page_command(id, cmd));
                 }
             });
         #[cfg(windows)]
@@ -8640,7 +8656,8 @@ impl Shared {
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_ipc_handler(move |request: Request<String>| {
                 if let Some(cmd) = super::panel_ipc::parse_panel_command(request.body()) {
-                    panel_ipc.handle_panel_command(cmd);
+                    let panel_ipc = panel_ipc.clone();
+                    on_main_loop(move || panel_ipc.handle_panel_command(cmd));
                 }
             });
         #[cfg(windows)]
@@ -12339,7 +12356,8 @@ impl BrowserWindow {
             .with_transparent(true)
             .with_ipc_handler(move |request: Request<String>| {
                 if let Some(cmd) = parse_command(request.body()) {
-                    ipc.handle_command(cmd);
+                    let ipc = ipc.clone();
+                    on_main_loop(move || ipc.handle_command(cmd));
                 }
             });
         #[cfg(windows)]

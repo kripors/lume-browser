@@ -169,6 +169,7 @@ mod platform {
         static FULLSCREEN_QUEUE: RefCell<Vec<(WindowId, TabId, bool)>> = const { RefCell::new(Vec::new()) };
         static PAGE_CLOSED_QUEUE: RefCell<Vec<(WindowId, TabId)>> = const { RefCell::new(Vec::new()) };
         static DOWNLOAD_SETTLE_QUEUE: RefCell<Vec<(WindowId, TabId)>> = const { RefCell::new(Vec::new()) };
+        static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
         /// The webview that last had the keyboard, per window.
         static LAST_FOCUS: RefCell<Vec<(WindowId, ICoreWebView2Controller)>> = const { RefCell::new(Vec::new()) };
     }
@@ -431,6 +432,19 @@ mod platform {
     /// True also while a webview inside the window has the keyboard.
     pub fn is_foreground(hwnd: isize) -> bool {
         unsafe { GetForegroundWindow() }.0 as isize == hwnd
+    }
+
+    /// Queue `f` for the main loop, outside every WebView2 handler.
+    pub fn defer(f: impl FnOnce() + 'static) {
+        DEFERRED.with_borrow_mut(|q| q.push(Box::new(f)));
+        wake_loop();
+    }
+
+    pub fn run_deferred() {
+        let pending = DEFERRED.with_borrow_mut(std::mem::take);
+        for f in pending {
+            f();
+        }
     }
 
     pub fn drain_shortcut_actions() -> Vec<(WindowId, ShortcutAction)> {
