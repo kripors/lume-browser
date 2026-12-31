@@ -753,10 +753,11 @@ mod platform {
         };
         drop(env);
         // msedgewebview2.exe can hold file locks briefly while shutting down;
-        // remove immediately and retry asynchronously for a few seconds if busy.
+        // remove immediately and keep trying for a minute if busy. What is
+        // left after that, or at quit, goes away on the next start.
         if std::fs::remove_dir_all(&dir).is_err() && dir.exists() {
             std::thread::spawn(move || {
-                for _ in 0..20 {
+                for _ in 0..240 {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
                         break;
