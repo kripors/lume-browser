@@ -448,6 +448,8 @@ fn main() -> Result<()> {
             // external.json removal), then the runtime.
             windows.clear();
             #[cfg(any(target_os = "macos", windows))]
+            #[cfg(windows)]
+            browser::windows::cancel_all_script_dialogs();
             browser::downloads::shutdown();
             #[cfg(windows)]
             browser::windows::forget_private_environment();
@@ -758,6 +760,7 @@ fn main() -> Result<()> {
                 #[cfg(windows)]
                 {
                     browser::windows::run_pending_popups(&menu);
+                    browser::windows::run_pending_script_dialogs();
                     BrowserWindow::poll_folder_pickers();
                     for (wid, action) in browser::windows::drain_shortcut_actions() {
                         if action == ShortcutAction::NewPrivateWindow {

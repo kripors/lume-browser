@@ -657,6 +657,15 @@ impl JsPageDriver {
     }
 
     fn wake_window(&self) {
+        #[cfg(windows)]
+        {
+            // On Windows, `Window::request_redraw()` only schedules WM_PAINT
+            // and does not reliably wake `Event::MainEventsCleared` under
+            // `ControlFlow::Wait` / `WaitUntil`, causing driver commands to
+            // stall until the next OS event or the 10 s park deadline.
+            crate::browser::window::wake_loop();
+        }
+        #[cfg(not(windows))]
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -895,7 +904,10 @@ impl JsPageDriver {
                 Some(exp) => format!("focusTrusted({ref_arg}, {exp})"),
                 None => format!("focusTrusted({ref_arg})"),
             };
-            let body = self.dispatch(tab, self.verb_script(call))?;
+            let body = self.dispatch(tab, self.verb_script(call)).map_err(|e| {
+                tracing::warn!("trusted fill focusTrusted failed: {e:?}");
+                e
+            })?;
             let v = decode_envelope(&body)?;
             let multiline = v
                 .get("multiline")
@@ -915,6 +927,7 @@ impl JsPageDriver {
             if let Err(e) =
                 self.dispatch_trusted_post(tab, trusted_fill_post(&effective, multiline))
             {
+                tracing::warn!("trusted fill post failed (multiline={multiline}): {e:?}");
                 let blocked = self.disarm_trusted(tab);
                 return Err(if blocked {
                     DriverError::ActionChanged

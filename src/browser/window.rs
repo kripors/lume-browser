@@ -33,8 +33,12 @@ use super::chrome_ipc::{
     TabInfo, parse_command,
 };
 #[cfg(target_os = "macos")]
-use super::driver::js::{CONTENT_WORLD_NAME, RECORDER_JS};
-use super::driver::js::{DriverCommand, PRELUDE_JS};
+use super::driver::js::CONTENT_WORLD_NAME;
+use super::driver::js::DriverCommand;
+#[cfg(not(windows))]
+use super::driver::js::PRELUDE_JS;
+#[cfg(any(target_os = "macos", windows))]
+use super::driver::js::RECORDER_JS;
 use super::pages_ipc::{
     self, AgentItem, ApiConnectionItem, BookmarkItem, DownloadAction, ExtensionItem, PageCommand,
     PageEvent, Section,
@@ -4380,13 +4384,13 @@ impl Shared {
         } else {
             builder
         };
-        // macOS: page world gets ONLY the minimal closed-shadow
-        // recorder; the driver prelude runs in the isolated content
-        // world installed below. Elsewhere the frozen prelude is the
-        // init script (page world; closure state still applies).
-        #[cfg(target_os = "macos")]
+        // macOS & Windows: page world gets ONLY the minimal closed-shadow
+        // recorder; the driver prelude runs in the isolated content world
+        // (WKContentWorld on macOS, CDP isolated world on Windows). Elsewhere
+        // the frozen prelude is the init script (page world; closure state).
+        #[cfg(any(target_os = "macos", windows))]
         let init_js = RECORDER_JS;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let init_js = PRELUDE_JS;
         #[cfg(windows)]
         let bounds = self.0.lock().unwrap().windows_rects().1;
@@ -4459,6 +4463,7 @@ impl Shared {
                         .is_some_and(|s| s.lock().unwrap().cheat_open)
                 }),
             );
+            let weak_dlg = Arc::downgrade(&self.0);
             super::windows::attach_page_events(
                 &wv,
                 win_id,
@@ -4466,6 +4471,54 @@ impl Shared {
                 nav_flags.clone(),
                 block_autoplay,
                 Box::new(move || finished.on_finished(id)),
+                Box::new(move || {
+                    let arc = weak_dlg.upgrade()?;
+                    let (hwnd, agent_tab, driven, bridge_acted_last, hub, page_conv) = {
+                        let state = arc.lock().unwrap();
+                        let tab = state.model.get(id)?;
+                        let hwnd = state.window.as_ref()?.hwnd();
+                        let agent_tab = !tab.owner.is_user();
+                        let driven = state.driver_shared.is_driven(id)
+                            || state.driver_pending.iter().any(|p| p.cmd.tab == id);
+                        let page = state.pages.get(&id);
+                        let bridge_acted_last = page
+                            .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
+                        let page_conv = page.and_then(|p| p.bridge_conversation);
+                        (
+                            hwnd,
+                            agent_tab,
+                            driven,
+                            bridge_acted_last,
+                            state.bridge_hub.clone(),
+                            page_conv,
+                        )
+                    };
+                    let turn_active = if bridge_acted_last {
+                        hub.zip(page_conv).map(|(h, c)| h.active_turn(c).is_some())
+                    } else {
+                        Some(false)
+                    };
+                    let weak_alive = Arc::downgrade(&arc);
+                    let tab_alive: Box<dyn Fn() -> bool> = Box::new(move || {
+                        let Some(arc) = weak_alive.upgrade() else {
+                            return false;
+                        };
+                        let state = arc.lock().unwrap();
+                        state.window.is_some()
+                            && state.model.get(id).is_some()
+                            && state.pages.get(&id).is_some_and(|p| p.view.is_some())
+                    });
+                    Some(super::windows::ScriptDialogContext {
+                        facts: super::windows::ScriptDialogFacts {
+                            agent_tab,
+                            driven,
+                            bridge_acted_last,
+                            turn_active,
+                        },
+                        hwnd,
+                        tab_alive,
+                    })
+                }),
             );
             let weak_dl = Arc::downgrade(&self.0);
             super::downloads::install(
@@ -4475,23 +4528,109 @@ impl Shared {
                 nav_flags,
                 Box::new(move || {
                     let arc = weak_dl.upgrade()?;
-                    let state = arc.lock().unwrap();
-                    let tab = state.model.get(id)?;
-                    let hwnd = state.window.as_ref()?.hwnd();
-                    let agent_tab = !tab.owner.is_user();
-                    let agent_last = state
-                        .pages
-                        .get(&id)
-                        .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
-                    let driven = state.driver_shared.is_driven(id)
-                        || state.driver_pending.iter().any(|p| p.cmd.tab == id);
-                    Some((
-                        super::downloads::Origin {
+                    let (origin, hwnd, shown_in, raw) = {
+                        let state = arc.lock().unwrap();
+                        let tab = state.model.get(id)?;
+                        let hwnd = state.window.as_ref()?.hwnd();
+                        let opener = state
+                            .pages
+                            .get(&id)
+                            .filter(|p| !p.committed && !p.showing_error)
+                            .and_then(|p| p.opener);
+                        let opener_has_view = opener
+                            .and_then(|o| state.pages.get(&o))
+                            .is_some_and(|p| p.view.is_some());
+                        let shown_in = opener.filter(|_| opener_has_view).unwrap_or(id);
+                        let agent_tab = !tab.owner.is_user();
+                        let agent_last = state
+                            .pages
+                            .get(&id)
+                            .is_none_or(|p| p.bridge_last.is_some() && p.bridge_last > p.user_last);
+                        let driven = state.driver_shared.is_driven(id)
+                            || state.driver_pending.iter().any(|p| p.cmd.tab == id);
+                        let agent = agent_tab || agent_last || driven;
+                        let origin = super::downloads::Origin {
                             private: state.kind == WindowKind::Private,
-                            agent: agent_tab || agent_last || driven,
-                        },
+                            agent,
+                        };
+                        let raw = if agent {
+                            let owner_session = match tab.owner {
+                                super::tabs::TabOwner::Agent(session) => Some(session),
+                                _ => None,
+                            };
+                            let page_conv =
+                                state.pages.get(&id).and_then(|p| p.bridge_conversation);
+                            let title = state
+                                .model
+                                .get(shown_in)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_default();
+                            let current_conv = state
+                                .acp_client
+                                .as_ref()
+                                .filter(|c| !c.is_ended())
+                                .and_then(|c| c.conversation());
+                            Some((
+                                state.bridge_hub.clone(),
+                                current_conv,
+                                owner_session,
+                                page_conv,
+                                title,
+                            ))
+                        } else {
+                            None
+                        };
+                        (origin, hwnd, shown_in, raw)
+                    };
+                    let agent = if origin.agent {
+                        match raw {
+                            Some((Some(hub), current_conv, owner_session, page_conv, title)) => {
+                                let resolved = match owner_session {
+                                    Some(session) => hub.conversation_for(session),
+                                    None => page_conv,
+                                };
+                                // Only the live conversation of this window may ask.
+                                let conversation = resolved.filter(|c| Some(*c) == current_conv);
+                                let agent_name = conversation
+                                    .map(|c| hub.agent_name(c))
+                                    .unwrap_or_else(|| Shared(arc.clone()).current_agent().1);
+                                let stops = conversation.and_then(|c| hub.stops(c)).unwrap_or(0);
+                                Some(super::downloads::AgentDownload {
+                                    hub,
+                                    conversation,
+                                    stops,
+                                    tab: shown_in,
+                                    title,
+                                    agent: agent_name,
+                                })
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let weak_alive = Arc::downgrade(&arc);
+                    let tab_alive: Box<dyn Fn() -> bool> = Box::new(move || {
+                        let Some(arc) = weak_alive.upgrade() else {
+                            return false;
+                        };
+                        let state = arc.lock().unwrap();
+                        if state.window.is_none() {
+                            return false;
+                        }
+                        let shown_ok = state.model.get(shown_in).is_some()
+                            && state.pages.get(&shown_in).is_some_and(|p| p.view.is_some());
+                        let source_ok = id == shown_in
+                            || (state.model.get(id).is_some()
+                                && state.pages.get(&id).is_some_and(|p| p.view.is_some()));
+                        shown_ok && source_ok
+                    });
+                    Some(super::windows::downloads::DownloadClassification {
+                        origin,
                         hwnd,
-                    ))
+                        agent,
+                        tab_alive,
+                    })
                 }),
             );
             let _ = size;
@@ -6666,6 +6805,8 @@ impl Shared {
                 if let Some(hub) = hub {
                     hub.forget_gate_tab(id);
                 }
+                #[cfg(windows)]
+                wake_loop();
                 let should_close =
                     close_window_keep_pins || self.0.lock().unwrap().model.should_close_window();
                 if should_close {
@@ -10970,6 +11111,7 @@ impl Shared {
     /// here immediately before delivery; never wakes a sleeping tab).
     /// macOS delivery is direct NSEvents on the page WKWebView —
     /// no activation, no window raising, no Accessibility.
+    #[cfg(not(windows))]
     fn execute_trusted_post(
         &self,
         tab: TabId,
@@ -11001,6 +11143,75 @@ impl Shared {
         }
         #[cfg(target_os = "macos")]
         self.execute_trusted_post_macos(tab, post, zoom_percent, window, window_id)
+    }
+
+    /// Windows: deliver one trusted post asynchronously through CDP
+    /// `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, and
+    /// `Input.insertText` on the page's own `ICoreWebView2`, off any lock.
+    #[cfg(windows)]
+    fn execute_trusted_post_windows(
+        &self,
+        tab: TabId,
+        post: &super::driver::js::TrustedPost,
+        deadline: Instant,
+        reply: std::sync::mpsc::Sender<Result<String, super::driver::DriverError>>,
+    ) {
+        use super::driver::DriverError;
+        use super::driver::js::TrustedPost;
+        use wry::WebViewExtWindows;
+
+        if matches!(post, TrustedPost::RestoreResponder) {
+            let _ = reply.send(Ok("trusted:posted".into()));
+            return;
+        }
+        let (visible_active, loading, zoom_percent, window, pair) = {
+            let state = self.0.lock().unwrap();
+            let tab_state = state.model.get(tab);
+            let page = state.pages.get(&tab);
+            let visible = state.model.active_id() == Some(tab)
+                && tab_state.is_some_and(|t| !t.sleeping)
+                && page.is_some_and(|pg| pg.view.is_some());
+            let loading = tab_state.is_some_and(|t| t.loading)
+                || page.is_some_and(|pg| pg.nav_flags.is_loading());
+            let pair = page
+                .and_then(|pg| pg.view.as_ref())
+                .map(|v| (v.webview(), v.controller()));
+            (
+                visible,
+                loading,
+                tab_state.map(|t| t.zoom).unwrap_or(100.0),
+                state.window.clone(),
+                pair,
+            )
+        };
+        if let Err(e) = super::driver::js::trusted_gate(true, visible_active) {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        let Some(window) = window else {
+            let _ = reply.send(Err(DriverError::TabNotVisible));
+            return;
+        };
+        if !window.is_visible() || window.is_minimized() {
+            let _ = reply.send(Err(DriverError::TabNotVisible));
+            return;
+        }
+        if loading {
+            let _ = reply.send(Err(DriverError::ActionChanged));
+            return;
+        }
+        let Some((wv, ctrl)) = pair else {
+            let _ = reply.send(Err(DriverError::TabNotVisible));
+            return;
+        };
+        super::windows::deliver_trusted_post(
+            &wv,
+            &ctrl,
+            zoom_factor(zoom_percent),
+            post,
+            deadline,
+            reply,
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -11383,13 +11594,27 @@ impl Shared {
             let _ = cmd.reply.send(result);
         }
         for cmd in trusted_ready {
-            let result = match &cmd.trusted {
-                Some(post) => self.execute_trusted_post(cmd.tab, post),
-                None => Err(super::driver::DriverError::TabNotFound),
-            };
-            let _ = cmd
-                .reply
-                .send(result.map(|()| "trusted:posted".to_string()));
+            #[cfg(windows)]
+            {
+                match &cmd.trusted {
+                    Some(post) => {
+                        self.execute_trusted_post_windows(cmd.tab, post, cmd.deadline, cmd.reply)
+                    }
+                    None => {
+                        let _ = cmd.reply.send(Err(super::driver::DriverError::TabNotFound));
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let result = match &cmd.trusted {
+                    Some(post) => self.execute_trusted_post(cmd.tab, post),
+                    None => Err(super::driver::DriverError::TabNotFound),
+                };
+                let _ = cmd
+                    .reply
+                    .send(result.map(|()| "trusted:posted".to_string()));
+            }
         }
         for cmd in ready {
             if let Some(nav) = &cmd.nav {
@@ -11419,16 +11644,15 @@ impl Shared {
                         #[cfg(windows)]
                         {
                             use wry::WebViewExtWindows;
-                            let wv = self
-                                .0
-                                .lock()
-                                .unwrap()
-                                .pages
-                                .get(&cmd.tab)
-                                .and_then(|p| p.view.as_ref())
-                                .map(|v| v.webview());
-                            if let Some(wv) = wv {
-                                super::windows::eval_script(&wv, &script);
+                            let target = {
+                                let state = self.0.lock().unwrap();
+                                state.pages.get(&cmd.tab).and_then(|p| {
+                                    p.view.as_ref().map(|v| (v.webview(), p.nav_flags.clone()))
+                                })
+                            };
+                            if let Some((wv, nav_flags)) = target {
+                                let (tx, _rx) = std::sync::mpsc::channel();
+                                super::windows::eval_in_isolated_world(&wv, nav_flags, script, tx);
                             }
                         }
                         #[cfg(not(any(target_os = "macos", windows)))]
@@ -11501,9 +11725,18 @@ impl Shared {
             #[cfg(windows)]
             {
                 if !cmd.page_world {
-                    let _ = err_tx.send(Err(super::driver::DriverError::Js(
-                        "isolated script world is not available on Windows yet".into(),
-                    )));
+                    use wry::WebViewExtWindows;
+                    let target = {
+                        let state = self.0.lock().unwrap();
+                        state.pages.get(&cmd.tab).and_then(|p| {
+                            p.view.as_ref().map(|v| (v.webview(), p.nav_flags.clone()))
+                        })
+                    };
+                    if let Some((wv, nav_flags)) = target {
+                        super::windows::eval_in_isolated_world(&wv, nav_flags, cmd.script, reply);
+                    } else {
+                        let _ = err_tx.send(Err(super::driver::DriverError::TabNotFound));
+                    }
                     continue;
                 }
                 if !self.with_cloned_webview2(cmd.tab, |wv| {
@@ -12142,7 +12375,11 @@ impl Drop for BrowserWindow {
         #[cfg(target_os = "macos")]
         drop(self.appearance_observer.take());
         #[cfg(windows)]
-        super::windows::forget_keyboard_focus(self.window.id());
+        {
+            super::windows::cancel_script_dialogs_for_window(self.window.id());
+            super::windows::downloads::cancel_for_window(self.window.id());
+            super::windows::forget_keyboard_focus(self.window.id());
+        }
         // Quit path: flush the debounced snapshot before the writer joins,
         // so relaunch sees the last state (kill -9 bound: ~1s, see session.rs).
         self.shared.flush_pending();

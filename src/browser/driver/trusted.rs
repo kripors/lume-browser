@@ -7,6 +7,7 @@
 //! posted only to Lume's own page webview, only for the visible
 //! active tab (rechecked by the caller on the main thread).
 
+#[cfg(target_os = "macos")]
 use super::DriverError;
 
 /// Strip every control character and Unicode line/paragraph separator from

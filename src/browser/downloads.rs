@@ -11,9 +11,7 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::ptr::null_mut;
-#[cfg(target_os = "macos")]
 use std::sync::Mutex;
-#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "macos")]
@@ -35,9 +33,9 @@ use objc2_foundation::{
 use objc2_web_kit::{WKDownload, WKDownloadDelegate, WKWebView};
 
 use super::audit::{AuditRecord, AuditStream, Phase};
-use super::bridge::{AuditDecision, BridgeError, ConversationHub, now_epoch_ms};
+use super::bridge::{AuditDecision, BridgeError, ConversationHub, ConversationId, now_epoch_ms};
 #[cfg(target_os = "macos")]
-use super::bridge::{ConversationId, DownloadAsk, next_audit_call_id};
+use super::bridge::{DownloadAsk, next_audit_call_id};
 use super::tabs::TabId;
 #[cfg(target_os = "macos")]
 use crate::i18n::tr;
@@ -60,7 +58,6 @@ pub struct Origin {
 }
 
 /// The conversation that caused an agent download, snapshotted at claim.
-#[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub struct AgentDownload {
     pub hub: ConversationHub,
@@ -81,16 +78,15 @@ struct Offer {
 }
 
 /// Audit metadata kept on the main thread while the gate waits elsewhere.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone)]
-struct AuditInfo {
-    hub: ConversationHub,
-    tab: TabId,
-    title: String,
-    host: String,
-    file_name: String,
-    agent: String,
-    call_id: u64,
+pub(crate) struct AuditInfo {
+    pub(crate) hub: ConversationHub,
+    pub(crate) tab: TabId,
+    pub(crate) title: String,
+    pub(crate) host: String,
+    pub(crate) file_name: String,
+    pub(crate) agent: String,
+    pub(crate) call_id: u64,
 }
 
 #[cfg(target_os = "macos")]
@@ -102,12 +98,141 @@ struct Pending {
     info: AuditInfo,
 }
 
-#[cfg(target_os = "macos")]
-type AskResult = Result<AuditDecision, (BridgeError, AuditDecision)>;
-#[cfg(target_os = "macos")]
+pub(crate) type AskResult = Result<AuditDecision, (BridgeError, AuditDecision)>;
 static NEXT_ASK: AtomicU64 = AtomicU64::new(1);
-#[cfg(target_os = "macos")]
 static RESULTS: Mutex<Vec<(u64, AskResult)>> = Mutex::new(Vec::new());
+
+pub(crate) fn next_ask_id() -> u64 {
+    NEXT_ASK.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn push_ask_result(ask_id: u64, result: AskResult) {
+    RESULTS.lock().unwrap().push((ask_id, result));
+}
+
+pub(crate) fn take_ask_results() -> Vec<(u64, AskResult)> {
+    let mut guard = RESULTS.lock().unwrap();
+    std::mem::take(&mut *guard)
+}
+
+/// Pure initial classification for a download offer (shared by macOS and Windows).
+#[derive(Debug)]
+pub(crate) enum DownloadStartDecision {
+    /// Unclear origin or user download over `MAX_RUNNING`: cancel silently.
+    RefuseSilent,
+    /// User-initiated download within running limit: proceed to save.
+    AcceptUser,
+    /// Agent download refused before showing a card (closed tab or no live
+    /// conversation): cancel and audit refusal.
+    RefuseAgent {
+        decision: AuditDecision,
+        error: BridgeError,
+    },
+    /// Agent download with a live conversation: ask the user off-lock.
+    AskAgent { conversation: ConversationId },
+}
+
+/// Pure start-of-download decision shared by macOS and Windows.
+pub(crate) fn decide_download_start(
+    origin: Option<Origin>,
+    tab_alive: bool,
+    running: usize,
+    agent: Option<&AgentDownload>,
+) -> DownloadStartDecision {
+    let Some(origin) = origin else {
+        return DownloadStartDecision::RefuseSilent;
+    };
+    if !origin.agent {
+        return if running >= MAX_RUNNING {
+            DownloadStartDecision::RefuseSilent
+        } else {
+            DownloadStartDecision::AcceptUser
+        };
+    }
+    let Some(ctx) = agent else {
+        return DownloadStartDecision::RefuseSilent;
+    };
+    if !tab_alive {
+        return DownloadStartDecision::RefuseAgent {
+            decision: AuditDecision::Cancelled,
+            error: BridgeError::user_cancelled(),
+        };
+    }
+    match ctx.conversation {
+        Some(conversation) => DownloadStartDecision::AskAgent { conversation },
+        None => DownloadStartDecision::RefuseAgent {
+            decision: AuditDecision::Refused,
+            error: BridgeError::approval_unavailable(),
+        },
+    }
+}
+
+/// Pure post-approval decision for an agent download (shared by macOS and Windows).
+#[derive(Debug)]
+pub(crate) enum AgentFinishDecision {
+    Allow(AuditDecision),
+    Refuse {
+        decision: AuditDecision,
+        error: BridgeError,
+    },
+}
+
+/// Re-check every gate after `gate_wait_download` finishes, in the exact
+/// macOS order: Stop, summary read-only, read-only, pause/takeover, running
+/// download limit, and tab-still-open.
+pub(crate) fn decide_agent_download_finish(
+    gate_result: AskResult,
+    hub: &ConversationHub,
+    conversation: ConversationId,
+    expected_stops: u64,
+    expected_pause_epoch: u64,
+    running: usize,
+    tab_alive: bool,
+) -> AgentFinishDecision {
+    let decision = match gate_result {
+        Ok(decision) => decision,
+        Err((error, decision)) => {
+            return AgentFinishDecision::Refuse { decision, error };
+        }
+    };
+    if hub.stops(conversation) != Some(expected_stops) {
+        return AgentFinishDecision::Refuse {
+            decision: AuditDecision::Cancelled,
+            error: BridgeError::user_cancelled(),
+        };
+    }
+    if hub.is_summary_turn(conversation) {
+        return AgentFinishDecision::Refuse {
+            decision: AuditDecision::Refused,
+            error: BridgeError::summary_read_only(),
+        };
+    }
+    if hub.is_read_only(conversation) {
+        return AgentFinishDecision::Refuse {
+            decision: AuditDecision::Refused,
+            error: BridgeError::read_only(),
+        };
+    }
+    if hub.is_paused(conversation) || hub.pause_epoch(conversation) != expected_pause_epoch {
+        return AgentFinishDecision::Refuse {
+            decision: AuditDecision::Cancelled,
+            error: BridgeError::user_took_over(),
+        };
+    }
+    if running >= MAX_RUNNING {
+        return AgentFinishDecision::Refuse {
+            decision: AuditDecision::Refused,
+            error: BridgeError::new("download_limit", "too many downloads are running"),
+        };
+    }
+    if !tab_alive {
+        return AgentFinishDecision::Refuse {
+            decision: AuditDecision::Cancelled,
+            error: BridgeError::user_cancelled(),
+        };
+    }
+    AgentFinishDecision::Allow(decision)
+}
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -371,7 +496,6 @@ fn discard(entries: Vec<Entry>) {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn audit_record(
     info: &AuditInfo,
     phase: Phase,
@@ -396,14 +520,12 @@ fn audit_record(
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn audit_start(info: &AuditInfo, decision: AuditDecision) -> bool {
+pub(crate) fn audit_start(info: &AuditInfo, decision: AuditDecision) -> bool {
     let record = audit_record(info, Phase::Start, decision, "", "");
     info.hub.audit_append_to(AuditStream::Changing, &record)
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn audit_allowed_end(info: &AuditInfo, decision: AuditDecision, ok: bool) {
+pub(crate) fn audit_allowed_end(info: &AuditInfo, decision: AuditDecision, ok: bool) {
     let (outcome, error) = if ok {
         ("ok", "")
     } else {
@@ -413,8 +535,11 @@ fn audit_allowed_end(info: &AuditInfo, decision: AuditDecision, ok: bool) {
     info.hub.audit_append_to(AuditStream::Changing, &record);
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn audit_refusal(info: &AuditInfo, decision: AuditDecision, error: Option<&BridgeError>) {
+pub(crate) fn audit_refusal(
+    info: &AuditInfo,
+    decision: AuditDecision,
+    error: Option<&BridgeError>,
+) {
     let stream = if decision == AuditDecision::Denied {
         AuditStream::Changing
     } else {
@@ -434,13 +559,8 @@ fn running_count() -> usize {
 /// Called from the window's poll; never blocks on the main thread.
 #[cfg(target_os = "macos")]
 pub fn decide_ready() {
-    let results = {
-        let mut guard = RESULTS.lock().unwrap();
-        std::mem::take(&mut *guard)
-    };
-    let mut allowed_ready = Vec::new();
-    let mut drop_refused = Vec::new();
-    let mut audit_refused = Vec::new();
+    let results = take_ask_results();
+    let mut finished_asks = Vec::new();
     if !results.is_empty() {
         LIST.with_borrow_mut(|list| {
             for (ask_id, result) in results {
@@ -451,24 +571,11 @@ pub fn decide_ready() {
                     continue;
                 };
                 let pending = list[i].pending.take().expect("pending checked");
-                match result {
-                    Ok(decision) => {
-                        let origin = list[i].origin.expect("claimed download");
-                        let download = list[i].download.clone();
-                        allowed_ready.push((download, pending, decision, origin));
-                    }
-                    Err((err, audit)) => {
-                        let entry = list.remove(i);
-                        drop_refused.push(entry);
-                        audit_refused.push((pending.info, audit, Some(err)));
-                    }
-                }
+                let origin = list[i].origin.expect("claimed download");
+                let download = list[i].download.clone();
+                finished_asks.push((download, pending, result, origin));
             }
         });
-    }
-    discard(drop_refused);
-    for (info, audit, err) in audit_refused {
-        audit_refusal(&info, audit, err.as_ref());
     }
 
     let mut spawned = Vec::new();
@@ -476,73 +583,38 @@ pub fn decide_ready() {
     let mut immediate_audit = Vec::new();
     let mut drop_entries = Vec::new();
 
-    for (download, pending, decision, origin) in allowed_ready {
+    for (download, pending, result, origin) in finished_asks {
         let info = pending.info;
-        let hub = &info.hub;
-        let refusal = if hub.stops(pending.conversation) != Some(pending.stops) {
-            Some((BridgeError::user_cancelled(), AuditDecision::Cancelled))
-        } else if hub.is_summary_turn(pending.conversation) {
-            Some((BridgeError::summary_read_only(), AuditDecision::Refused))
-        } else if hub.is_read_only(pending.conversation) {
-            Some((BridgeError::read_only(), AuditDecision::Refused))
-        } else if hub.is_paused(pending.conversation)
-            || hub.pause_epoch(pending.conversation) != pending.pause_epoch
-        {
-            Some((BridgeError::user_took_over(), AuditDecision::Cancelled))
-        } else {
-            None
-        };
-        if let Some((err, audit)) = refusal {
-            let mut removed = Vec::new();
-            LIST.with_borrow_mut(|list| {
-                if let Some(i) = list
-                    .iter()
-                    .position(|e| std::ptr::eq(&*e.download, &*download))
-                {
-                    removed.push(list.remove(i));
-                }
-            });
-            discard(removed);
-            audit_refusal(&info, audit, Some(&err));
-            continue;
-        }
-        if running_count() >= MAX_RUNNING {
-            let mut removed = Vec::new();
-            LIST.with_borrow_mut(|list| {
-                if let Some(i) = list
-                    .iter()
-                    .position(|e| std::ptr::eq(&*e.download, &*download))
-                {
-                    removed.push(list.remove(i));
-                }
-            });
-            discard(removed);
-            let err = BridgeError::new("download_limit", "too many downloads are running");
-            audit_refusal(&info, AuditDecision::Refused, Some(&err));
-            continue;
-        }
-        // The tab or window closed while the card was showing: save nothing.
-        let closed = LIST.with_borrow_mut(|list| {
-            let found = list.iter().position(|e| {
+        let tab_alive = LIST.with_borrow(|list| {
+            list.iter().any(|e| {
                 std::ptr::eq(&*e.download, &*download) && e.state == State::Waiting && e.in_window()
-            });
-            if found.is_some() {
-                None
-            } else {
-                list.iter()
-                    .position(|e| std::ptr::eq(&*e.download, &*download))
-                    .map(|i| list.remove(i))
-            }
+            })
         });
-        if let Some(entry) = closed {
-            discard(vec![entry]);
-            audit_refusal(
-                &info,
-                AuditDecision::Cancelled,
-                Some(&BridgeError::user_cancelled()),
-            );
-            continue;
-        }
+        let decision = match decide_agent_download_finish(
+            result,
+            &info.hub,
+            pending.conversation,
+            pending.stops,
+            pending.pause_epoch,
+            running_count(),
+            tab_alive,
+        ) {
+            AgentFinishDecision::Allow(decision) => decision,
+            AgentFinishDecision::Refuse { decision, error } => {
+                let mut removed = Vec::new();
+                LIST.with_borrow_mut(|list| {
+                    if let Some(i) = list
+                        .iter()
+                        .position(|e| std::ptr::eq(&*e.download, &*download))
+                    {
+                        removed.push(list.remove(i));
+                    }
+                });
+                discard(removed);
+                audit_refusal(&info, decision, Some(&error));
+                continue;
+            }
+        };
         if !audit_start(&info, decision) {
             let mut removed = Vec::new();
             LIST.with_borrow_mut(|list| {
@@ -594,89 +666,86 @@ pub fn decide_ready() {
                 continue;
             }
             if origin.agent {
-                let closed = !list[i].in_window();
-                if closed && list[i].pending.is_none() {
-                    if let (Some(ctx), Some(offer)) = (list[i].agent.take(), list[i].offer.as_ref())
-                    {
-                        let info = AuditInfo {
-                            hub: ctx.hub.clone(),
-                            tab: ctx.tab,
-                            title: ctx.title.clone(),
-                            host: offer.host.clone(),
-                            file_name: offer.name.clone(),
-                            agent: ctx.agent.clone(),
-                            call_id: next_audit_call_id(),
-                        };
-                        immediate_audit.push((
-                            info,
-                            AuditDecision::Cancelled,
-                            Some(BridgeError::user_cancelled()),
-                        ));
-                    }
+                let alive = list[i].in_window();
+                if list[i].pending.is_none() && !alive && list[i].offer.is_none() {
                     let entry = list.remove(i);
                     drop_entries.push(entry);
                     continue;
                 }
                 if list[i].pending.is_none() && list[i].offer.is_some() {
+                    let decision =
+                        decide_download_start(Some(origin), alive, running, list[i].agent.as_ref());
                     let ctx = list[i].agent.take();
-                    let Some(ctx) = ctx else {
-                        let entry = list.remove(i);
-                        drop_entries.push(entry);
-                        continue;
-                    };
                     let (host, file_name) = {
                         let offer = list[i].offer.as_ref().expect("offer checked");
                         (offer.host.clone(), offer.name.clone())
                     };
-                    let info = AuditInfo {
-                        hub: ctx.hub.clone(),
-                        tab: ctx.tab,
-                        title: ctx.title.clone(),
-                        host: host.clone(),
-                        file_name: file_name.clone(),
-                        agent: ctx.agent.clone(),
-                        call_id: next_audit_call_id(),
-                    };
-                    if let Some(conversation) = ctx.conversation {
-                        let ask_id = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
-                        let pause_epoch = ctx.hub.pause_epoch(conversation);
-                        let ask = DownloadAsk {
-                            conversation,
-                            stops: ctx.stops,
-                            tab: ctx.tab,
-                            title: ctx.title.clone(),
-                            host,
-                            file_name,
-                        };
-                        list[i].pending = Some(Pending {
-                            ask_id,
-                            conversation,
-                            stops: ctx.stops,
-                            pause_epoch,
-                            info,
-                        });
-                        spawned.push((ask_id, ctx.hub.clone(), ask));
-                    } else {
-                        immediate_audit.push((
-                            info,
-                            AuditDecision::Refused,
-                            Some(BridgeError::approval_unavailable()),
-                        ));
+                    match (decision, ctx) {
+                        (DownloadStartDecision::AskAgent { conversation }, Some(ctx)) => {
+                            let info = AuditInfo {
+                                hub: ctx.hub.clone(),
+                                tab: ctx.tab,
+                                title: ctx.title.clone(),
+                                host: host.clone(),
+                                file_name: file_name.clone(),
+                                agent: ctx.agent.clone(),
+                                call_id: next_audit_call_id(),
+                            };
+                            let ask_id = next_ask_id();
+                            let pause_epoch = ctx.hub.pause_epoch(conversation);
+                            let ask = DownloadAsk {
+                                conversation,
+                                stops: ctx.stops,
+                                tab: ctx.tab,
+                                title: ctx.title.clone(),
+                                host,
+                                file_name,
+                            };
+                            list[i].pending = Some(Pending {
+                                ask_id,
+                                conversation,
+                                stops: ctx.stops,
+                                pause_epoch,
+                                info,
+                            });
+                            spawned.push((ask_id, ctx.hub.clone(), ask));
+                        }
+                        (DownloadStartDecision::RefuseAgent { decision, error }, Some(ctx)) => {
+                            let info = AuditInfo {
+                                hub: ctx.hub.clone(),
+                                tab: ctx.tab,
+                                title: ctx.title.clone(),
+                                host,
+                                file_name,
+                                agent: ctx.agent.clone(),
+                                call_id: next_audit_call_id(),
+                            };
+                            immediate_audit.push((info, decision, Some(error)));
+                            let entry = list.remove(i);
+                            drop_entries.push(entry);
+                            continue;
+                        }
+                        _ => {
+                            let entry = list.remove(i);
+                            drop_entries.push(entry);
+                            continue;
+                        }
+                    }
+                }
+            } else if list[i].offer.is_some() {
+                match decide_download_start(Some(origin), true, running, None) {
+                    DownloadStartDecision::AcceptUser => {
+                        running += 1;
+                        list[i].state = State::Running;
+                        let offer = list[i].offer.take().expect("offer checked");
+                        ready_user.push((list[i].download.clone(), offer, origin));
+                    }
+                    _ => {
                         let entry = list.remove(i);
                         drop_entries.push(entry);
                         continue;
                     }
                 }
-            } else if list[i].offer.is_some() {
-                if running >= MAX_RUNNING {
-                    let entry = list.remove(i);
-                    drop_entries.push(entry);
-                    continue;
-                }
-                running += 1;
-                list[i].state = State::Running;
-                let offer = list[i].offer.take().expect("offer checked");
-                ready_user.push((list[i].download.clone(), offer, origin));
             }
             i += 1;
         }
@@ -685,7 +754,7 @@ pub fn decide_ready() {
     for (ask_id, hub, ask) in spawned {
         std::thread::spawn(move || {
             let result = hub.gate_wait_download(&ask);
-            RESULTS.lock().unwrap().push((ask_id, result));
+            push_ask_result(ask_id, result);
             super::window::wake_loop();
         });
     }
@@ -1569,5 +1638,256 @@ mod tests {
         assert_eq!(reads[0].decision, "refused");
         assert_eq!(reads[0].error_code, "read_only");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn agent_download_start_and_finish_decisions_enforce_every_gate() {
+        let hub = ConversationHub::default();
+        let (conv, _tok) = hub.mint_launched();
+        hub.begin_turn(conv, crate::browser::bridge::TurnKind::Message)
+            .unwrap();
+        let stops = hub.stops(conv).unwrap();
+        let pause_epoch = hub.pause_epoch(conv);
+        let agent_origin = Origin {
+            private: false,
+            agent: true,
+        };
+        let user_origin = Origin {
+            private: false,
+            agent: false,
+        };
+        let ctx = AgentDownload {
+            hub: hub.clone(),
+            conversation: Some(conv),
+            stops,
+            tab: TabId(3),
+            title: "Docs".into(),
+            agent: "Claude".into(),
+        };
+
+        // Unclear origin (None) or agent origin with missing context -> refused silently.
+        assert!(matches!(
+            decide_download_start(None, true, 0, None),
+            DownloadStartDecision::RefuseSilent
+        ));
+        assert!(matches!(
+            decide_download_start(Some(agent_origin), true, 0, None),
+            DownloadStartDecision::RefuseSilent
+        ));
+
+        // User download respects MAX_RUNNING.
+        assert!(matches!(
+            decide_download_start(Some(user_origin), true, 0, None),
+            DownloadStartDecision::AcceptUser
+        ));
+        assert!(matches!(
+            decide_download_start(Some(user_origin), true, MAX_RUNNING, None),
+            DownloadStartDecision::RefuseSilent
+        ));
+
+        // Agent download: live tab + live conversation -> ask user.
+        assert!(matches!(
+            decide_download_start(Some(agent_origin), true, 0, Some(&ctx)),
+            DownloadStartDecision::AskAgent { conversation } if conversation == conv
+        ));
+
+        // Agent download: tab already closed -> cancelled.
+        assert!(matches!(
+            decide_download_start(Some(agent_origin), false, 0, Some(&ctx)),
+            DownloadStartDecision::RefuseAgent {
+                decision: AuditDecision::Cancelled,
+                error,
+            } if error.code == "user_cancelled"
+        ));
+
+        // Agent download: ended / missing conversation -> approval_unavailable.
+        let no_conv = AgentDownload {
+            conversation: None,
+            ..ctx.clone()
+        };
+        assert!(matches!(
+            decide_download_start(Some(agent_origin), true, 0, Some(&no_conv)),
+            DownloadStartDecision::RefuseAgent {
+                decision: AuditDecision::Refused,
+                error,
+            } if error.code == "approval_unavailable"
+        ));
+
+        // Finish: allowed once passes when all invariants hold.
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops,
+                pause_epoch,
+                0,
+                true,
+            ),
+            AgentFinishDecision::Allow(AuditDecision::AllowedOnce)
+        ));
+
+        // Finish: denied at card -> Denied.
+        assert!(matches!(
+            decide_agent_download_finish(
+                Err((BridgeError::new("user_did_not_allow", "no"), AuditDecision::Denied)),
+                &hub,
+                conv,
+                stops,
+                pause_epoch,
+                0,
+                true,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Denied,
+                error,
+            } if error.code == "user_did_not_allow"
+        ));
+
+        // Finish: tab closed while card was open -> Cancelled.
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops,
+                pause_epoch,
+                0,
+                false,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Cancelled,
+                error,
+            } if error.code == "user_cancelled"
+        ));
+
+        // Finish: running download limit reached -> Refused.
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops,
+                pause_epoch,
+                MAX_RUNNING,
+                true,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Refused,
+                error,
+            } if error.code == "download_limit"
+        ));
+
+        // Finish: read-only turned on before completion -> Refused.
+        hub.set_read_only(conv, true);
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops,
+                pause_epoch,
+                0,
+                true,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Refused,
+                error,
+            } if error.code == "read_only"
+        ));
+        hub.set_read_only(conv, false);
+
+        // Finish: summary turn read-only -> Refused.
+        hub.set_summary_flag(conv, true);
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops,
+                pause_epoch,
+                0,
+                true,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Refused,
+                error,
+            } if error.code == "summary_read_only"
+        ));
+        hub.set_summary_flag(conv, false);
+
+        // Finish: paused / took over -> Cancelled (user_took_over).
+        assert!(hub.pause_agent(conv));
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops,
+                pause_epoch,
+                0,
+                true,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Cancelled,
+                error,
+            } if error.code == "user_took_over"
+        ));
+        assert!(hub.resume_agent(conv));
+        // Even after resuming, stale pause_epoch stays refused.
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops,
+                pause_epoch,
+                0,
+                true,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Cancelled,
+                error,
+            } if error.code == "user_took_over"
+        ));
+
+        // Finish: Stop pressed -> Cancelled (user_cancelled).
+        let pause_epoch2 = hub.pause_epoch(conv);
+        hub.clear_turn_on_stop(conv);
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops,
+                pause_epoch2,
+                0,
+                true,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Cancelled,
+                error,
+            } if error.code == "user_cancelled"
+        ));
+
+        // Finish: ended/revoked conversation -> Cancelled (stops is None != Some(stops)).
+        let stops_after = hub.stops(conv).unwrap();
+        let pause_epoch3 = hub.pause_epoch(conv);
+        hub.revoke_full(conv);
+        assert!(matches!(
+            decide_agent_download_finish(
+                Ok(AuditDecision::AllowedOnce),
+                &hub,
+                conv,
+                stops_after,
+                pause_epoch3,
+                0,
+                true,
+            ),
+            AgentFinishDecision::Refuse {
+                decision: AuditDecision::Cancelled,
+                error,
+            } if error.code == "user_cancelled"
+        ));
     }
 }
