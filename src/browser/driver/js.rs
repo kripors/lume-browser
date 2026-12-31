@@ -659,9 +659,17 @@ impl JsPageDriver {
     }
 
     fn wake_window(&self) {
-        crate::diag_tmp::log("WAKE_REQ request_redraw");
-        if let Some(w) = &self.window {
-            w.request_redraw();
+        #[cfg(windows)]
+        {
+            crate::diag_tmp::log("WAKE_REQ wake_loop");
+            crate::browser::window::wake_loop();
+        }
+        #[cfg(not(windows))]
+        {
+            crate::diag_tmp::log("WAKE_REQ request_redraw");
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
     }
 
