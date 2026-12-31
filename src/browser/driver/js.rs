@@ -657,6 +657,15 @@ impl JsPageDriver {
     }
 
     fn wake_window(&self) {
+        #[cfg(windows)]
+        {
+            // On Windows, `Window::request_redraw()` only schedules WM_PAINT
+            // and does not reliably wake `Event::MainEventsCleared` under
+            // `ControlFlow::Wait` / `WaitUntil`, causing driver commands to
+            // stall until the next OS event or the 10 s park deadline.
+            crate::browser::window::wake_loop();
+        }
+        #[cfg(not(windows))]
         if let Some(w) = &self.window {
             w.request_redraw();
         }
